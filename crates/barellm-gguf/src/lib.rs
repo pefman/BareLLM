@@ -5,6 +5,10 @@
 //! (`TENSOR_ALIGNMENT = 32`), metadata KV pairs, the tensor-info table, the
 //! HF↔GGUF weight-name map for Qwen4Exp, and Q4_K / NVFP4 tensor dequant into
 //! `barellm-core` tensors.
+//!
+//! Phase B entry: `Reader::from_bytes` and `reader::*` sub-module.
+
+pub mod reader;
 
 /// Little-endian magic word `"GGUF"` as a `u32`.
 pub const GGUF_MAGIC: u32 = 0x4655_4747;
@@ -15,6 +19,12 @@ pub const GGUF_VERSION_MIN: u32 = 2;
 pub const GGUF_VERSION_MAX: u32 = 3;
 /// Tensor data offsets align to this byte boundary (ggml `TENSOR_ALIGNMENT`).
 pub const TENSOR_ALIGNMENT: usize = 32;
+
+// Re-export Reader and key types
+pub use reader::{
+    Cursor, Field, GgufValue, GgufValueType, Info, Reader, ReaderError, TensorInfo,
+    quant_shape_to_byte_shape,
+};
 
 /// Error parsing the GGUF file header.
 #[derive(Debug, PartialEq, Eq)]
