@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/barellm-core",
+    "crates/barellm-gguf",
+    "crates/barellm-tok",
+    "crates/barellm-hf",
+    "crates/barellm-cli",
+    "crates/barellm-testkit",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["pefman"]
+repository = "https://github.com/pefman/BareLLM"
+
+[workspace.dependencies]
+barellm-core = { path = "crates/barellm-core" }
+barellm-gguf = { path = "crates/barellm-gguf" }
+barellm-tok = { path = "crates/barellm-tok" }
+barellm-hf = { path = "crates/barellm-hf" }
+barellm-testkit = { path = "crates/barellm-testkit" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

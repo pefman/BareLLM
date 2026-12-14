@@ -1,0 +1,9 @@
+[package]
+name = "barellm-tok"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BPE tokenizer matching HF Qwen4 encoding behavior"
+
+[dependencies]
+barellm-core.workspace = true

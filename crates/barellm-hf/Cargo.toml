@@ -1,0 +1,9 @@
+[package]
+name = "barellm-hf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SafeTensors loader and HF->GGUF weight-name mapping"
+
+[dependencies]
+barellm-core.workspace = true

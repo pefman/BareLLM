@@ -1,0 +1,16 @@
+[package]
+name = "barellm-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BareLLM command-line entrypoint"
+
+[[bin]]
+name = "barellm"
+path = "src/main.rs"
+
+[dependencies]
+barellm-core.workspace = true
+barellm-gguf.workspace = true
+barellm-tok.workspace = true
+barellm-hf.workspace = true

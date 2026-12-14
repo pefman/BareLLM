@@ -1,0 +1,123 @@
+//! GGUF container reader (Phase B stub).
+//!
+//! Phase A scope: fixed 24-byte header parsing, enough to pin the on-disk
+//! contract. Phase B adds: aligned mmap tensor views
+//! (`TENSOR_ALIGNMENT = 32`), metadata KV pairs, the tensor-info table, the
+//! HF↔GGUF weight-name map for Qwen4Exp, and Q4_K / NVFP4 tensor dequant into
+//! `barellm-core` tensors.
+
+/// Little-endian magic word `"GGUF"` as a `u32`.
+pub const GGUF_MAGIC: u32 = 0x4655_4747;
+/// The same magic spelled as file bytes (little-endian order: `G`,`G`,`U`,`F`).
+pub const GGUF_MAGIC_BYTES: [u8; 4] = *b"GGUF";
+/// Supported GGUF version range.
+pub const GGUF_VERSION_MIN: u32 = 2;
+pub const GGUF_VERSION_MAX: u32 = 3;
+/// Tensor data offsets align to this byte boundary (ggml `TENSOR_ALIGNMENT`).
+pub const TENSOR_ALIGNMENT: usize = 32;
+
+/// Error parsing the GGUF file header.
+#[derive(Debug, PartialEq, Eq)]
+pub enum GgufError {
+    /// File shorter than the 24-byte header.
+    TooShort,
+    /// Magic word mismatch.
+    BadMagic,
+    /// Version outside `[2, 3]`.
+    UnsupportedVersion,
+}
+
+/// Parsed GGUF file header.
+#[derive(Debug, PartialEq, Eq)]
+pub struct GgufHeader {
+    pub version: u32,
+    pub tensor_count: u64,
+    pub kv_count: u64,
+}
+
+/// Parse the fixed 24-byte GGUF header: magic (u32 LE), version (u32 LE),
+/// tensor_count (u64 LE), kv_count (u64 LE).
+pub fn parse_header(bytes: &[u8]) -> Result<GgufHeader, GgufError> {
+    if bytes.len() < 24 {
+        return Err(GgufError::TooShort);
+    }
+    let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    if magic != GGUF_MAGIC {
+        return Err(GgufError::BadMagic);
+    }
+    if !(GGUF_VERSION_MIN..=GGUF_VERSION_MAX).contains(&version) {
+        return Err(GgufError::UnsupportedVersion);
+    }
+    let tensor_count = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let kv_count = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+    Ok(GgufHeader {
+        version,
+        tensor_count,
+        kv_count,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header_bytes(version: u32, tensors: u64, kvs: u64) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        b.extend_from_slice(&version.to_le_bytes());
+        b.extend_from_slice(&tensors.to_le_bytes());
+        b.extend_from_slice(&kvs.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn valid_v3_header() {
+        let h = parse_header(&header_bytes(3, 42, 7)).unwrap();
+        assert_eq!(
+            h,
+            GgufHeader {
+                version: 3,
+                tensor_count: 42,
+                kv_count: 7,
+            }
+        );
+    }
+
+    #[test]
+    fn valid_v2_header() {
+        let h = parse_header(&header_bytes(2, 0, 0)).unwrap();
+        assert_eq!(h.version, 2);
+    }
+
+    #[test]
+    fn bad_magic_rejected() {
+        let mut b = header_bytes(3, 0, 0);
+        b[0] ^= 0xFF;
+        assert_eq!(parse_header(&b), Err(GgufError::BadMagic));
+    }
+
+    #[test]
+    fn too_short() {
+        assert_eq!(parse_header(&header_bytes(3, 0, 0)[..20]), Err(GgufError::TooShort));
+        assert_eq!(parse_header(&[]), Err(GgufError::TooShort));
+    }
+
+    #[test]
+    fn unsupported_version() {
+        assert_eq!(
+            parse_header(&header_bytes(1, 0, 0)),
+            Err(GgufError::UnsupportedVersion)
+        );
+        assert_eq!(
+            parse_header(&header_bytes(4, 0, 0)),
+            Err(GgufError::UnsupportedVersion)
+        );
+    }
+
+    #[test]
+    fn magic_bytes_match_magic() {
+        assert_eq!(GGUF_MAGIC_BYTES, *b"GGUF");
+        assert_eq!(u32::from_le_bytes(GGUF_MAGIC_BYTES), GGUF_MAGIC);
+    }
+}

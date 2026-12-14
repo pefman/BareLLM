@@ -1,0 +1,9 @@
+[package]
+name = "barellm-testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared deterministic test fixtures and assertion helpers"
+
+[dependencies]
+barellm-core.workspace = true
