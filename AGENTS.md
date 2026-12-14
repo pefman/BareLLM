@@ -55,4 +55,4 @@ crates/barellm-cli       binary: `barellm`
 
 - Arch x86_64, user `pefman`, 64 GB RAM, 28 cores, ~54 GB free disk.
   System Python is 3.14; use `uv` for isolated venvs (Python 3.10 where needed).
-- GPU: 1× RTX 4090 24 GB, shared — see basalt rule above.
+- GPU: 1× RTX 5080 16 GB, shared — see basalt rule above.
