@@ -1,2 +1,6 @@
 /target
 **/*.rs.bk
+# Model files (tens of GiB — never commit; lives at repo root while downloading)
+*.gguf
+*.gguf.part
+__pycache__/
