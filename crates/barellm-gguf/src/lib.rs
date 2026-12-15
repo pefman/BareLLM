@@ -10,6 +10,7 @@
 //! `kvfile` sub-module streams just the metadata KV pairs (the tokenizer
 //! loading path) — no tensor copies.
 
+pub mod decode;
 pub mod kvfile;
 pub mod reader;
 pub mod shards;
@@ -36,6 +37,9 @@ pub use kvfile::{KvFile, parse_kv, read_kv_file};
 // Lazy multi-shard reader (tensor table + per-shard data-region starts;
 // tensor bytes are read on demand, never copied eagerly)
 pub use shards::{LazyError, LazyGguf, LazyTensor};
+
+// Tensor byte decoding (BF16/F32 unquantized) → barellm_core::Tensor
+pub use decode::{decode_tensor, decode_tensor_explicit};
 
 /// Error parsing the GGUF file header.
 #[derive(Debug, PartialEq, Eq)]
