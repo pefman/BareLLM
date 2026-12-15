@@ -6,8 +6,11 @@
 //! HF↔GGUF weight-name map for Qwen4Exp, and Q4_K / NVFP4 tensor dequant into
 //! `barellm-core` tensors.
 //!
-//! Phase B entry: `Reader::from_bytes` and `reader::*` sub-module.
+//! Phase B entry: `Reader::from_bytes` and `reader::*` sub-module. The
+//! `kvfile` sub-module streams just the metadata KV pairs (the tokenizer
+//! loading path) — no tensor copies.
 
+pub mod kvfile;
 pub mod reader;
 
 /// Little-endian magic word `"GGUF"` as a `u32`.
@@ -25,6 +28,9 @@ pub use reader::{
     Cursor, Field, GgufValue, GgufValueType, Info, Reader, ReaderError, TensorInfo,
     quant_shape_to_byte_shape,
 };
+
+// KV-only streaming reader (metadata only; no tensor copies)
+pub use kvfile::{KvFile, parse_kv, read_kv_file};
 
 /// Error parsing the GGUF file header.
 #[derive(Debug, PartialEq, Eq)]
@@ -109,7 +115,10 @@ mod tests {
 
     #[test]
     fn too_short() {
-        assert_eq!(parse_header(&header_bytes(3, 0, 0)[..20]), Err(GgufError::TooShort));
+        assert_eq!(
+            parse_header(&header_bytes(3, 0, 0)[..20]),
+            Err(GgufError::TooShort)
+        );
         assert_eq!(parse_header(&[]), Err(GgufError::TooShort));
     }
 

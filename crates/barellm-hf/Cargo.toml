@@ -7,3 +7,6 @@ description = "SafeTensors loader and HF->GGUF weight-name mapping"
 
 [dependencies]
 barellm-core.workspace = true
+
+[lints]
+workspace = true

@@ -23,6 +23,13 @@ barellm-tok = { path = "crates/barellm-tok" }
 barellm-hf = { path = "crates/barellm-hf" }
 barellm-testkit = { path = "crates/barellm-testkit" }
 
+# Phase A/B stubs declare deps ahead of wiring (tok/hf → core, cli → tok/hf,
+# testkit's first consumer lands later); silence cargo's unused-dependency
+# lints until each phase actually uses them.
+[workspace.lints.cargo]
+unused_dependencies = "allow"
+unused_workspace_dependencies = "allow"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

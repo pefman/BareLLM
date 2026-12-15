@@ -7,3 +7,6 @@ description = "Shared deterministic test fixtures and assertion helpers"
 
 [dependencies]
 barellm-core.workspace = true
+
+[lints]
+workspace = true

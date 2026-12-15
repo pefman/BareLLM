@@ -5,6 +5,15 @@
 //! `tokenizer.json`), with exact encode/decode parity against the reference
 //! tokenizer.
 
+// Ports of llama.cpp's unicode helpers for Phase B; most aren't wired up yet.
+#[allow(dead_code)]
+mod unicode;
+#[allow(dead_code)]
+mod unicode_data;
+
+pub mod gguf_kv;
+pub mod vocab;
+
 /// Tokenizer family advertised by this workspace (BPE, byte-level).
 pub const TOKENIZER_KIND: &str = "bpe";
 

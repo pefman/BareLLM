@@ -314,8 +314,7 @@ mod tests {
         // Each value is exactly KVALUES[i] * 0.5 for some code i, so
         // quantize -> dequantize must return the input (bit-exact in f32).
         let exact: [f32; 16] = [
-            0.0, 0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.0, -2.0, 3.0, -3.0, 4.0, -4.0, 6.0, -6.0,
-            0.0,
+            0.0, 0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.0, -2.0, 3.0, -3.0, 4.0, -4.0, 6.0, -6.0, 0.0,
         ];
         let mut x = [0.0f32; 64];
         x[..16].copy_from_slice(&exact);

@@ -124,7 +124,10 @@ fn format_summary(path: &str, reader: &Reader<'_>) -> String {
     out.push_str(&format!("  file        : {path}\n"));
     out.push_str(&format!("  version     : v{}\n", reader.info.version));
     out.push_str(&format!("  alignment   : {}\n", reader.info.alignment));
-    out.push_str(&format!("  data offset : {} bytes\n", reader.info.data_offset));
+    out.push_str(&format!(
+        "  data offset : {} bytes\n",
+        reader.info.data_offset
+    ));
     out.push_str(&format!("  file size   : {} bytes\n", reader.info.nbytes));
     out.push_str(&format!("  tensors     : {}\n", reader.tensors.len()));
     out.push_str(&format!("  kv pairs    : {}\n", reader.fields.len()));
@@ -269,11 +272,7 @@ mod tests {
         );
         let arr = GgufValue::Array(
             4,
-            vec![
-                GgufValue::U32(1),
-                GgufValue::U32(2),
-                GgufValue::U32(3),
-            ],
+            vec![GgufValue::U32(1), GgufValue::U32(2), GgufValue::U32(3)],
         );
         let s = format_value(&arr);
         assert!(s.contains("u32"), "got {s}");

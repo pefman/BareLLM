@@ -7,7 +7,7 @@
 //! goldens (AGENTS.md: cross-check every quant/codec port against a small
 //! independent Python port of the reference C).
 use barellm_core::quant::q4_k::{
-    dequantize_row_q4_k, quantize_row_q4_k_ref, Q4_K_BLOCK_BYTES, QK_K,
+    Q4_K_BLOCK_BYTES, QK_K, dequantize_row_q4_k, quantize_row_q4_k_ref,
 };
 use barellm_core::test_helpers::det_f32s;
 

@@ -3,6 +3,8 @@ name = "barellm-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 description = "BareLLM command-line entrypoint"
 
 [[bin]]
@@ -12,5 +14,10 @@ path = "src/main.rs"
 [dependencies]
 barellm-core.workspace = true
 barellm-gguf.workspace = true
+# tok/hf get wired in during Phase B (tokenizer parity + HF checkpoint
+# helpers); keep them declared so the dependency graph is ready.
 barellm-tok.workspace = true
 barellm-hf.workspace = true
+
+[lints]
+workspace = true

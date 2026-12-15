@@ -7,3 +7,7 @@ description = "BPE tokenizer matching HF Qwen4 encoding behavior"
 
 [dependencies]
 barellm-core.workspace = true
+barellm-gguf.workspace = true
+
+[lints]
+workspace = true

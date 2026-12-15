@@ -68,8 +68,11 @@ mod tests {
             assert!(w[0] >= w[1]);
         }
         for w in i.windows(2) {
-            assert!(w[0] < w[1] || v[i.iter().position(|&x| x == w[0]).unwrap()] >
-                v[i.iter().position(|&x| x == w[1]).unwrap()]);
+            assert!(
+                w[0] < w[1]
+                    || v[i.iter().position(|&x| x == w[0]).unwrap()]
+                        > v[i.iter().position(|&x| x == w[1]).unwrap()]
+            );
         }
         // Every selected value must be >= every unselected value.
         let mut sel = v.clone();

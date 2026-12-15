@@ -11,7 +11,7 @@ pub mod softmax;
 pub mod topk;
 
 pub use matmul::{matmul_f32, matvec_f32};
-pub use rmsnorm::{rmsnorm_gated, rmsnorm_grouped, rmsnorm_1pw, silu};
+pub use rmsnorm::{rmsnorm_1pw, rmsnorm_gated, rmsnorm_grouped, silu};
 pub use rope::{apply_rotary, inv_freq, mrope_angles};
 pub use softmax::softmax;
 pub use topk::topk;

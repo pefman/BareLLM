@@ -516,15 +516,15 @@ mod tests {
         for (&o, &xi) in out.iter().zip(x.iter()) {
             max_err = max_err.max((o - xi).abs());
         }
-        assert!(
-            max_err <= 0.05,
-            "roundtrip max err {max_err} > 0.05"
-        );
+        assert!(max_err <= 0.05, "roundtrip max err {max_err} > 0.05");
     }
 
     #[test]
     fn roundtrip_wide_range_within_error_bound() {
-        let x: Vec<f32> = det_f32s(2 * QK_K, 7).iter().map(|&v| v * 4.0 - 2.0).collect();
+        let x: Vec<f32> = det_f32s(2 * QK_K, 7)
+            .iter()
+            .map(|&v| v * 4.0 - 2.0)
+            .collect();
         let mut bits = [0_u8; 2 * Q4_K_BLOCK_BYTES];
         assert_eq!(quantize_row_q4_k_ref(&mut bits, &x), 2);
         let mut out = [0_f32; 2 * QK_K];
@@ -608,7 +608,19 @@ mod tests {
         let mut l = [0_u8; 3];
         let mut laux = [0_u8; 3];
         let mut the_min = 7.0_f32;
-        let scale = make_qkx2_quants(3, 15, &x, &w, &mut l, &mut the_min, &mut laux, -1.0, 0.1, 0, false);
+        let scale = make_qkx2_quants(
+            3,
+            15,
+            &x,
+            &w,
+            &mut l,
+            &mut the_min,
+            &mut laux,
+            -1.0,
+            0.1,
+            0,
+            false,
+        );
         assert_eq!(l, [0, 8, 15]);
         assert_close(scale, 1.0 / 7.5, 1e-7);
         assert!(the_min == 0.0 || the_min == -0.0);
@@ -622,7 +634,19 @@ mod tests {
         let mut l = [9_u8; 4];
         let mut laux = [0_u8; 4];
         let mut the_min = 7.0_f32;
-        let scale = make_qkx2_quants(4, 15, &x, &w, &mut l, &mut the_min, &mut laux, -1.0, 0.1, 20, false);
+        let scale = make_qkx2_quants(
+            4,
+            15,
+            &x,
+            &w,
+            &mut l,
+            &mut the_min,
+            &mut laux,
+            -1.0,
+            0.1,
+            20,
+            false,
+        );
         // min = 1.5 -> clamped to 0 before the max == min check... but
         // max = 1.5 != 0, so actually NOT the zero path. Assert both cases:
         assert!(scale > 0.0, "min clamped to 0 but max = 1.5 != 0: {scale}");
@@ -638,7 +662,19 @@ mod tests {
         let mut l = [9_u8; 4];
         let mut laux = [0_u8; 4];
         let mut the_min = 7.0_f32;
-        let scale = make_qkx2_quants(4, 15, &x, &w, &mut l, &mut the_min, &mut laux, -1.0, 0.1, 20, false);
+        let scale = make_qkx2_quants(
+            4,
+            15,
+            &x,
+            &w,
+            &mut l,
+            &mut the_min,
+            &mut laux,
+            -1.0,
+            0.1,
+            20,
+            false,
+        );
         assert_eq!(scale, 0.0);
         assert_eq!(l, [0, 0, 0, 0]);
         assert!(the_min == 0.0 || the_min == -0.0);

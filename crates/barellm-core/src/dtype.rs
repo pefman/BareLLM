@@ -63,8 +63,9 @@ impl DType {
         match self {
             DType::F32 => 4,
             DType::F16 | DType::BF16 => 2,
-            DType::Q4_0 | DType::Q4_1 | DType::Q5_0 | DType::Q5_1 | DType::Nvfp4
-            | DType::Mxfp4 => 1,
+            DType::Q4_0 | DType::Q4_1 | DType::Q5_0 | DType::Q5_1 | DType::Nvfp4 | DType::Mxfp4 => {
+                1
+            }
             DType::Q8_0 | DType::Fp8E4M3 => 1,
             DType::Q4_K | DType::Q5_K | DType::Q6_K => 1,
         }
@@ -259,10 +260,10 @@ mod tests {
             1.0f32,
             -1.0,
             0.5,
-            3.140_625,          // exactly representable in f16
+            3.140_625, // exactly representable in f16
             65504.0,
-            2.0f32.powi(-14),            // smallest normal
-            1023.0 * 2.0f32.powi(-24),   // largest subnormal
+            2.0f32.powi(-14),          // smallest normal
+            1023.0 * 2.0f32.powi(-24), // largest subnormal
         ] {
             let bits = f32_to_f16_bits(v);
             let back = f16_bits_to_f32(bits);

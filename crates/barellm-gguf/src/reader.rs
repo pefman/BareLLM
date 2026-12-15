@@ -79,43 +79,82 @@ impl From<u32> for GgufValueType {
 
 impl GgufValue {
     pub fn as_u8(&self) -> Option<u8> {
-        match self { GgufValue::U8(x) => Some(*x), _ => None }
+        match self {
+            GgufValue::U8(x) => Some(*x),
+            _ => None,
+        }
     }
     pub fn as_i8(&self) -> Option<i8> {
-        match self { GgufValue::I8(x) => Some(*x), _ => None }
+        match self {
+            GgufValue::I8(x) => Some(*x),
+            _ => None,
+        }
     }
     pub fn as_u16(&self) -> Option<u16> {
-        match self { GgufValue::U16(x) => Some(*x), _ => None }
+        match self {
+            GgufValue::U16(x) => Some(*x),
+            _ => None,
+        }
     }
     pub fn as_i16(&self) -> Option<i16> {
-        match self { GgufValue::I16(x) => Some(*x), _ => None }
+        match self {
+            GgufValue::I16(x) => Some(*x),
+            _ => None,
+        }
     }
     pub fn as_u32(&self) -> Option<u32> {
-        match self { GgufValue::U32(x) => Some(*x), _ => None }
+        match self {
+            GgufValue::U32(x) => Some(*x),
+            _ => None,
+        }
     }
     pub fn as_i32(&self) -> Option<i32> {
-        match self { GgufValue::I32(x) => Some(*x), _ => None }
+        match self {
+            GgufValue::I32(x) => Some(*x),
+            _ => None,
+        }
     }
     pub fn as_u64(&self) -> Option<u64> {
-        match self { GgufValue::U64(x) => Some(*x), _ => None }
+        match self {
+            GgufValue::U64(x) => Some(*x),
+            _ => None,
+        }
     }
     pub fn as_i64(&self) -> Option<i64> {
-        match self { GgufValue::I64(x) => Some(*x), _ => None }
+        match self {
+            GgufValue::I64(x) => Some(*x),
+            _ => None,
+        }
     }
     pub fn as_f32(&self) -> Option<f32> {
-        match self { GgufValue::F32(x) => Some(*x), _ => None }
+        match self {
+            GgufValue::F32(x) => Some(*x),
+            _ => None,
+        }
     }
     pub fn as_f64(&self) -> Option<f64> {
-        match self { GgufValue::F64(x) => Some(*x), _ => None }
+        match self {
+            GgufValue::F64(x) => Some(*x),
+            _ => None,
+        }
     }
     pub fn as_str(&self) -> Option<&str> {
-        match self { GgufValue::Str(b) => std::str::from_utf8(b).ok(), _ => None }
+        match self {
+            GgufValue::Str(b) => std::str::from_utf8(b).ok(),
+            _ => None,
+        }
     }
     pub fn as_array(&self) -> Option<(u32, &[GgufValue])> {
-        match self { GgufValue::Array(ty, elems) => Some((*ty, elems.as_slice())), _ => None }
+        match self {
+            GgufValue::Array(ty, elems) => Some((*ty, elems.as_slice())),
+            _ => None,
+        }
     }
     pub fn as_bool(&self) -> Option<bool> {
-        match self { GgufValue::Bool(b) => Some(*b), _ => None }
+        match self {
+            GgufValue::Bool(b) => Some(*b),
+            _ => None,
+        }
     }
 }
 
@@ -142,43 +181,43 @@ pub struct TensorInfo {
 /// Source: /tmp/llref/constants.py @7970
 pub static GGML_QUANT_SIZES: [(u64, u64); 144] = {
     let mut tbl = [(0u64, 0u64); 144];
-    tbl[0] = (1, 4);       // F32
-    tbl[1] = (1, 2);       // F16
-    tbl[2] = (32, 18);     // Q4_0   (32, 2+16)
-    tbl[3] = (32, 20);     // Q4_1   (32, 2+2+16)
-    tbl[6] = (32, 22);     // Q5_0   (32, 2+4+16)
-    tbl[7] = (32, 24);     // Q5_1   (32, 2+2+4+16)
-    tbl[8] = (32, 34);     // Q8_0   (32, 2+32)
-    tbl[9] = (32, 36);     // Q8_1   (32, 2+2+32)
-    tbl[10] = (256, 84);   // Q2_K   (256, 2+2+QK_K/16+QK_K/4)
-    tbl[11] = (256, 110);  // Q3_K   (256, 2+QK_K/4+QK_K/8+12)
-    tbl[12] = (256, 144);  // Q4_K   (256, 2+2+QK_K/2+12) ✓
-    tbl[13] = (256, 176);  // Q5_K   (256, 2+2+QK_K/2+QK_K/8+12) ✓
-    tbl[14] = (256, 210);  // Q6_K   (256, 2+QK_K/2+QK_K/4+QK_K/16)
-    tbl[15] = (256, 292);  // Q8_K   (256, 4+QK_K+QK_K/8)
-    tbl[16] = (256, 66);   // IQ2_XXS (256, 2+QK_K/4)
-    tbl[17] = (256, 80);   // IQ2_XS  (256, 2+QK_K/4+QK_K/32)
-    tbl[18] = (256, 98);   // IQ3_XXS (256, 2+QK_K/4+QK_K/8)
-    tbl[19] = (256, 64);   // IQ1_S   (256, 2+QK_K/8+QK_K/16)
-    tbl[20] = (32, 18);    // IQ4_NL  (32, 2+16)
-    tbl[21] = (256, 110);  // IQ3_S   (256, 2+QK_K/4+QK_K/8+QK_K/32+4)
-    tbl[22] = (256, 82);   // IQ2_S   (256, 2+QK_K/4+QK_K/16)
-    tbl[23] = (256, 136);  // IQ4_XS  (256, 2+2+QK_K/2+QK_K/64)
-    tbl[24] = (1, 1);      // I8
-    tbl[25] = (1, 2);      // I16
-    tbl[26] = (1, 4);      // I32
-    tbl[27] = (1, 8);      // I64
-    tbl[28] = (1, 8);      // F64
-    tbl[29] = (256, 56);   // IQ1_M   (256, QK_K/8+QK_K/16+QK_K/32)
-    tbl[30] = (1, 2);      // BF16
-    tbl[34] = (256, 54);   // TQ1_0   (256, 2+4*13)
-    tbl[35] = (256, 66);   // TQ2_0   (256, 2+64)
-    tbl[39] = (32, 17);    // MXFP4   (32, 1+16)
-    tbl[40] = (64, 36);    // NVFP4   (64, 4+32) ✓
-    tbl[41] = (128, 18);   // Q1_0    (128, 2+16)
-    tbl[42] = (64, 18);    // Q2_0    (64, 2+16)
-    tbl[43] = (1, 1);      // F8_E4M3
-    tbl[143] = (128, 28);  // PTQ1_0  (128, 2+24+2)
+    tbl[0] = (1, 4); // F32
+    tbl[1] = (1, 2); // F16
+    tbl[2] = (32, 18); // Q4_0   (32, 2+16)
+    tbl[3] = (32, 20); // Q4_1   (32, 2+2+16)
+    tbl[6] = (32, 22); // Q5_0   (32, 2+4+16)
+    tbl[7] = (32, 24); // Q5_1   (32, 2+2+4+16)
+    tbl[8] = (32, 34); // Q8_0   (32, 2+32)
+    tbl[9] = (32, 36); // Q8_1   (32, 2+2+32)
+    tbl[10] = (256, 84); // Q2_K   (256, 2+2+QK_K/16+QK_K/4)
+    tbl[11] = (256, 110); // Q3_K   (256, 2+QK_K/4+QK_K/8+12)
+    tbl[12] = (256, 144); // Q4_K   (256, 2+2+QK_K/2+12) ✓
+    tbl[13] = (256, 176); // Q5_K   (256, 2+2+QK_K/2+QK_K/8+12) ✓
+    tbl[14] = (256, 210); // Q6_K   (256, 2+QK_K/2+QK_K/4+QK_K/16)
+    tbl[15] = (256, 292); // Q8_K   (256, 4+QK_K+QK_K/8)
+    tbl[16] = (256, 66); // IQ2_XXS (256, 2+QK_K/4)
+    tbl[17] = (256, 80); // IQ2_XS  (256, 2+QK_K/4+QK_K/32)
+    tbl[18] = (256, 98); // IQ3_XXS (256, 2+QK_K/4+QK_K/8)
+    tbl[19] = (256, 64); // IQ1_S   (256, 2+QK_K/8+QK_K/16)
+    tbl[20] = (32, 18); // IQ4_NL  (32, 2+16)
+    tbl[21] = (256, 110); // IQ3_S   (256, 2+QK_K/4+QK_K/8+QK_K/32+4)
+    tbl[22] = (256, 82); // IQ2_S   (256, 2+QK_K/4+QK_K/16)
+    tbl[23] = (256, 136); // IQ4_XS  (256, 2+2+QK_K/2+QK_K/64)
+    tbl[24] = (1, 1); // I8
+    tbl[25] = (1, 2); // I16
+    tbl[26] = (1, 4); // I32
+    tbl[27] = (1, 8); // I64
+    tbl[28] = (1, 8); // F64
+    tbl[29] = (256, 56); // IQ1_M   (256, QK_K/8+QK_K/16+QK_K/32)
+    tbl[30] = (1, 2); // BF16
+    tbl[34] = (256, 54); // TQ1_0   (256, 2+4*13)
+    tbl[35] = (256, 66); // TQ2_0   (256, 2+64)
+    tbl[39] = (32, 17); // MXFP4   (32, 1+16)
+    tbl[40] = (64, 36); // NVFP4   (64, 4+32) ✓
+    tbl[41] = (128, 18); // Q1_0    (128, 2+16)
+    tbl[42] = (64, 18); // Q2_0    (64, 2+16)
+    tbl[43] = (1, 1); // F8_E4M3
+    tbl[143] = (128, 28); // PTQ1_0  (128, 2+24+2)
     tbl
 };
 
@@ -230,7 +269,9 @@ impl<'a> Cursor<'a> {
     }
 
     pub fn read_u8(&mut self) -> Option<u8> {
-        if self.pos + 1 > self.bytes.len() { None } else {
+        if self.pos + 1 > self.bytes.len() {
+            None
+        } else {
             let b = self.bytes[self.pos];
             self.pos += 1;
             Some(b)
@@ -242,7 +283,9 @@ impl<'a> Cursor<'a> {
     }
 
     pub fn read_u16(&mut self) -> Option<u16> {
-        if self.pos + 2 > self.bytes.len() { None } else {
+        if self.pos + 2 > self.bytes.len() {
+            None
+        } else {
             let x = u16::from_le_bytes([self.bytes[self.pos], self.bytes[self.pos + 1]]);
             self.pos += 2;
             Some(x)
@@ -254,9 +297,14 @@ impl<'a> Cursor<'a> {
     }
 
     pub fn read_u32(&mut self) -> Option<u32> {
-        if self.pos + 4 > self.bytes.len() { None } else {
+        if self.pos + 4 > self.bytes.len() {
+            None
+        } else {
             let x = u32::from_le_bytes([
-                self.bytes[self.pos], self.bytes[self.pos + 1], self.bytes[self.pos + 2], self.bytes[self.pos + 3]
+                self.bytes[self.pos],
+                self.bytes[self.pos + 1],
+                self.bytes[self.pos + 2],
+                self.bytes[self.pos + 3],
             ]);
             self.pos += 4;
             Some(x)
@@ -268,7 +316,9 @@ impl<'a> Cursor<'a> {
     }
 
     pub fn read_u64(&mut self) -> Option<u64> {
-        if self.pos + 8 > self.bytes.len() { None } else {
+        if self.pos + 8 > self.bytes.len() {
+            None
+        } else {
             let mut buf = [0u8; 8];
             buf.copy_from_slice(&self.bytes[self.pos..self.pos + 8]);
             self.pos += 8;
@@ -300,17 +350,25 @@ impl<'a> Cursor<'a> {
 
     pub fn read_str(&mut self) -> Option<Vec<u8>> {
         let slen64 = self.read_u64()?;
-        if slen64 > GGUF_MAX_STRING_LENGTH { return None; }
+        if slen64 > GGUF_MAX_STRING_LENGTH {
+            return None;
+        }
         let slen = slen64 as usize;
-        if self.pos + slen > self.bytes.len() { return None; }
+        if self.pos + slen > self.bytes.len() {
+            return None;
+        }
         let s = self.bytes[self.pos..self.pos + slen].to_vec();
         self.pos += slen;
         Some(s)
     }
 
     pub fn read_bytes(&mut self, n: usize) -> Option<&'a [u8]> {
-        if n == 0 { return Some(&[]); }
-        if self.pos + n > self.bytes.len() { return None; }
+        if n == 0 {
+            return Some(&[]);
+        }
+        if self.pos + n > self.bytes.len() {
+            return None;
+        }
         let out = &self.bytes[self.pos..self.pos + n];
         self.pos += n;
         Some(out)
@@ -338,6 +396,9 @@ pub enum ReaderError {
     ArrayTooLarge,
     /// tensor_count / kv_count above `GGUF_MAX_ARRAY_ELEMENTS`.
     CountTooLarge,
+    /// Underlying i/o error from a streaming reader (see `kvfile`); carries
+    /// the `io::ErrorKind` (`Debug`+`Eq`) so the enum stays `Eq`.
+    Io(std::io::ErrorKind),
 }
 
 impl std::fmt::Display for ReaderError {
@@ -346,16 +407,22 @@ impl std::fmt::Display for ReaderError {
             ReaderError::TooShort => "file too short",
             ReaderError::BadMagic => "bad GGUF magic",
             ReaderError::UnsupportedVersion => "unsupported GGUF version (want 2 or 3)",
-            ReaderError::AlignmentZeroOrNonPowerOfTwo => "general.alignment must be a power of two > 0",
+            ReaderError::AlignmentZeroOrNonPowerOfTwo => {
+                "general.alignment must be a power of two > 0"
+            }
             ReaderError::AlignmentExceedsFile => "general.alignment exceeds file size",
             ReaderError::InvalidField => "invalid field (bad key, NUL byte, or unknown value type)",
             ReaderError::DuplicateTensor => "duplicate tensor name",
-            ReaderError::TensorRowNotMultipleOfBlock => "tensor row dim not a multiple of the quant block size",
+            ReaderError::TensorRowNotMultipleOfBlock => {
+                "tensor row dim not a multiple of the quant block size"
+            }
             ReaderError::TensorDataOutOfBounds => "tensor data extends past end of file",
             ReaderError::StringTooLarge => "string length above GGUF_MAX_STRING_LENGTH",
             ReaderError::StringOutOfBounds => "string extends past end of file",
             ReaderError::ArrayTooLarge => "array length above GGUF_MAX_ARRAY_ELEMENTS",
             ReaderError::CountTooLarge => "tensor/kv count above GGUF_MAX_ARRAY_ELEMENTS",
+            // `Io` carries a kind — format separately (the `msg` path stays `&str`).
+            ReaderError::Io(kind) => return write!(f, "io error: {kind:?}"),
         };
         f.write_str(msg)
     }
@@ -439,24 +506,36 @@ impl<'a> Reader<'a> {
         let mut alignment = 32u64;
 
         // build fields
-        let mut seen_keys: std::collections::HashMap<Vec<u8>, ()> = std::collections::HashMap::new();
+        let mut seen_keys: std::collections::HashMap<Vec<u8>, ()> =
+            std::collections::HashMap::new();
         for _ in 0..kv_count {
-            let field = cur.read_str()
-                .ok_or(ReaderError::TooShort)?;
+            let field = cur.read_str().ok_or(ReaderError::TooShort)?;
             if field.contains(&0) {
                 return Err(ReaderError::InvalidField);
             }
             if seen_keys.insert(field.clone(), ()).is_some() {
                 return Err(ReaderError::InvalidField); // duplicate key
             }
-            let vtype = cur.read_u32()
-                .ok_or(ReaderError::TooShort)?;
+            let vtype = cur.read_u32().ok_or(ReaderError::TooShort)?;
             if vtype == 8 {
                 // STRING, read str
-                let val = cur.read_str()
-                    .ok_or(ReaderError::StringOutOfBounds)?;
-                self.fields.push(Field { key: field, value: GgufValue::Str(val) });
-            } else if vtype == 0 || vtype == 1 || vtype == 2 || vtype == 3 || vtype == 4 || vtype == 5 || vtype == 6 || vtype == 7 || vtype == 10 || vtype == 11 || vtype == 12 {
+                let val = cur.read_str().ok_or(ReaderError::StringOutOfBounds)?;
+                self.fields.push(Field {
+                    key: field,
+                    value: GgufValue::Str(val),
+                });
+            } else if vtype == 0
+                || vtype == 1
+                || vtype == 2
+                || vtype == 3
+                || vtype == 4
+                || vtype == 5
+                || vtype == 6
+                || vtype == 7
+                || vtype == 10
+                || vtype == 11
+                || vtype == 12
+            {
                 // scalar
                 let val_bytes = match vtype {
                     0 => cur.read_u8().map(GgufValue::U8),
@@ -473,11 +552,17 @@ impl<'a> Reader<'a> {
                     _ => return Err(ReaderError::InvalidField),
                 };
                 let val = val_bytes.ok_or(ReaderError::TooShort)?;
-                self.fields.push(Field { key: field, value: val });
+                self.fields.push(Field {
+                    key: field,
+                    value: val,
+                });
             } else if vtype == 9 {
                 // array
                 let (arr_type, arr_elems) = self.read_array(&mut cur)?;
-                self.fields.push(Field { key: field, value: GgufValue::Array(arr_type, arr_elems) });
+                self.fields.push(Field {
+                    key: field,
+                    value: GgufValue::Array(arr_type, arr_elems),
+                });
             } else {
                 return Err(ReaderError::InvalidField);
             }
@@ -510,20 +595,19 @@ impl<'a> Reader<'a> {
         // the alignment padding below, because offsets are relative to the
         // final data offset).
         // ------------------------------------------------------------------
-        let mut seen_tensors: std::collections::HashMap<Vec<u8>, ()> = std::collections::HashMap::new();
+        let mut seen_tensors: std::collections::HashMap<Vec<u8>, ()> =
+            std::collections::HashMap::new();
         // (name, n_dims, dims, ggml_type, offset_tensor)
         let mut pending: Vec<(Vec<u8>, u32, Vec<u64>, u32, u64)> = Vec::new();
         for _ in 0..tensor_count {
-            let tname = cur.read_str()
-                .ok_or(ReaderError::TooShort)?;
+            let tname = cur.read_str().ok_or(ReaderError::TooShort)?;
             if tname.contains(&0) {
                 return Err(ReaderError::InvalidField);
             }
             if seen_tensors.insert(tname.clone(), ()).is_some() {
                 return Err(ReaderError::DuplicateTensor);
             }
-            let n_dims = cur.read_u32()
-                .ok_or(ReaderError::TooShort)?;
+            let n_dims = cur.read_u32().ok_or(ReaderError::TooShort)?;
             // gguf_reader.py checks `n_dims > GGML_MAX_DIMS`; a zero-dim tensor
             // is also rejected here (Python would multiply to 1 and then fail
             // the quant reshape; we fail early instead — documented choice).
@@ -532,14 +616,11 @@ impl<'a> Reader<'a> {
             }
             let mut dims = Vec::with_capacity(n_dims as usize);
             for _ in 0..n_dims {
-                let d = cur.read_u64()
-                    .ok_or(ReaderError::TooShort)?;
+                let d = cur.read_u64().ok_or(ReaderError::TooShort)?;
                 dims.push(d);
             }
-            let raw_dtype = cur.read_u32()
-                .ok_or(ReaderError::TooShort)?;
-            let offset_tensor = cur.read_u64()
-                .ok_or(ReaderError::TooShort)?;
+            let raw_dtype = cur.read_u32().ok_or(ReaderError::TooShort)?;
+            let offset_tensor = cur.read_u64().ok_or(ReaderError::TooShort)?;
             pending.push((tname, n_dims, dims, raw_dtype, offset_tensor));
         }
 
@@ -592,7 +673,8 @@ impl<'a> Reader<'a> {
 
             // n_bytes = n_elems * type_size // block_size (checked; the
             // reference relies on unbounded Python ints)
-            let n_elements = dims.iter()
+            let n_elements = dims
+                .iter()
                 .try_fold(1u64, |acc, d| acc.checked_mul(*d))
                 .ok_or(ReaderError::TensorDataOutOfBounds)?;
             let n_blocks = n_elements / block_size;
@@ -625,12 +707,10 @@ impl<'a> Reader<'a> {
     }
 
     fn read_array(&self, cur: &mut Cursor<'_>) -> Result<(u32, Vec<GgufValue>), ReaderError> {
-        let itype = cur.read_u32()
-            .ok_or(ReaderError::TooShort)?;
+        let itype = cur.read_u32().ok_or(ReaderError::TooShort)?;
         // cap-check in u64 BEFORE casting to usize (reference: distinct
         // 'Array length' error vs the string-length error)
-        let alen64 = cur.read_u64()
-            .ok_or(ReaderError::TooShort)?;
+        let alen64 = cur.read_u64().ok_or(ReaderError::TooShort)?;
         if alen64 > GGUF_MAX_ARRAY_ELEMENTS {
             return Err(ReaderError::ArrayTooLarge);
         }
@@ -639,8 +719,7 @@ impl<'a> Reader<'a> {
         let mut elems = Vec::with_capacity(alen);
         for _ in 0..alen {
             let elem = if itype == 8 {
-                let s = cur.read_str()
-                    .ok_or(ReaderError::StringOutOfBounds)?;
+                let s = cur.read_str().ok_or(ReaderError::StringOutOfBounds)?;
                 GgufValue::Str(s)
             } else if itype == 9 {
                 let (sub_t, sub_e) = self.read_array(cur)?;
@@ -670,7 +749,8 @@ impl<'a> Reader<'a> {
     /// Get a field value by name
     pub fn find_field(&self, name: &str) -> Option<&GgufValue> {
         let target = name.as_bytes();
-        self.fields.iter()
+        self.fields
+            .iter()
             .find(|f| f.key.as_slice() == target)
             .map(|f| &f.value)
     }
@@ -683,7 +763,8 @@ impl<'a> Reader<'a> {
     /// Get tensor data slice for a given tensor
     pub fn get_tensor_data(&self, name: &str) -> Option<&[u8]> {
         let target = name.as_bytes();
-        self.tensors.iter()
+        self.tensors
+            .iter()
             .find(|t| t.name.as_slice() == target)
             .map(|t| t.data.as_slice())
     }
@@ -691,8 +772,7 @@ impl<'a> Reader<'a> {
     /// Get tensor metadata + data by name
     pub fn get_tensor(&self, name: &str) -> Option<&TensorInfo> {
         let target = name.as_bytes();
-        self.tensors.iter()
-            .find(|t| t.name.as_slice() == target)
+        self.tensors.iter().find(|t| t.name.as_slice() == target)
     }
 }
 
@@ -808,8 +888,8 @@ mod tests {
     #[test]
     fn ggml_quant_sizes_verbatim() {
         // Spot checks against constants.py GGML_QUANT_SIZES
-        assert_eq!(GGML_QUANT_SIZES[0], (1, 4));    // F32
-        assert_eq!(GGML_QUANT_SIZES[8], (32, 34));  // Q8_0
+        assert_eq!(GGML_QUANT_SIZES[0], (1, 4)); // F32
+        assert_eq!(GGML_QUANT_SIZES[8], (32, 34)); // Q8_0
         assert_eq!(GGML_QUANT_SIZES[12], (256, 144)); // Q4_K
         assert_eq!(GGML_QUANT_SIZES[13], (256, 176)); // Q5_K
         assert_eq!(GGML_QUANT_SIZES[14], (256, 210)); // Q6_K
@@ -824,11 +904,11 @@ mod tests {
     #[test]
     fn quant_shape_to_byte_shape_cases() {
         assert_eq!(quant_shape_to_byte_shape(6144, 12), Some(3456)); // 6144/256 * 144
-        assert_eq!(quant_shape_to_byte_shape(100, 12), None);  // not a multiple of 256
-        assert_eq!(quant_shape_to_byte_shape(256, 99), None);  // (0,0) gap entry
-        assert_eq!(quant_shape_to_byte_shape(256, 31), None);  // (0,0) gap entry
-        assert_eq!(quant_shape_to_byte_shape(32, 8), Some(34));  // Q8_0 single block
-        assert_eq!(quant_shape_to_byte_shape(4, 0), Some(16));   // F32: 4 * 4 bytes
+        assert_eq!(quant_shape_to_byte_shape(100, 12), None); // not a multiple of 256
+        assert_eq!(quant_shape_to_byte_shape(256, 99), None); // (0,0) gap entry
+        assert_eq!(quant_shape_to_byte_shape(256, 31), None); // (0,0) gap entry
+        assert_eq!(quant_shape_to_byte_shape(32, 8), Some(34)); // Q8_0 single block
+        assert_eq!(quant_shape_to_byte_shape(4, 0), Some(16)); // F32: 4 * 4 bytes
     }
 
     #[test]
@@ -891,16 +971,30 @@ mod tests {
         let b = test_bytes();
         let r = Reader::new(&b).unwrap();
         assert_eq!(
-            r.find_field("general.architecture").and_then(GgufValue::as_str),
+            r.find_field("general.architecture")
+                .and_then(GgufValue::as_str),
             Some("qwen4exp")
         );
         assert_eq!(r.find_field_u32("general.alignment"), Some(64));
         assert_eq!(r.find_field_u32("qwen4.block_count"), Some(48));
-        let theta = r.find_field("qwen4.rope_theta").and_then(GgufValue::as_f32).unwrap();
+        let theta = r
+            .find_field("qwen4.rope_theta")
+            .and_then(GgufValue::as_f32)
+            .unwrap();
         assert_eq!(theta, 1e6f32);
-        assert_eq!(r.find_field("qwen4.vocab_size").and_then(GgufValue::as_u64), Some(151936));
-        assert_eq!(r.find_field("qwen4.test_flag").and_then(GgufValue::as_bool), Some(true));
-        let (t, e) = r.find_field("qwen4.test_array").unwrap().as_array().unwrap();
+        assert_eq!(
+            r.find_field("qwen4.vocab_size").and_then(GgufValue::as_u64),
+            Some(151936)
+        );
+        assert_eq!(
+            r.find_field("qwen4.test_flag").and_then(GgufValue::as_bool),
+            Some(true)
+        );
+        let (t, e) = r
+            .find_field("qwen4.test_array")
+            .unwrap()
+            .as_array()
+            .unwrap();
         assert_eq!(t, 4);
         assert_eq!(e.len(), 3);
         assert_eq!(e[0].as_u32(), Some(1));
@@ -916,7 +1010,10 @@ mod tests {
         let r = Reader::new(&b).unwrap();
         assert_eq!(r.find_field_u32("general.architecture"), None);
         assert_eq!(r.find_field_u32("general.alignment"), Some(64));
-        assert_eq!(r.find_field("qwen4.rope_theta").and_then(GgufValue::as_u32), None);
+        assert_eq!(
+            r.find_field("qwen4.rope_theta").and_then(GgufValue::as_u32),
+            None
+        );
     }
 
     #[test]
@@ -978,14 +1075,23 @@ mod tests {
             Err(ReaderError::BadMagic) => {}
             other => panic!("expected BadMagic, got {other:?}"),
         }
-        assert!(matches!(Reader::new(&header(3, 0, 0)[..20]), Err(ReaderError::TooShort)));
+        assert!(matches!(
+            Reader::new(&header(3, 0, 0)[..20]),
+            Err(ReaderError::TooShort)
+        ));
         assert!(matches!(Reader::new(&[]), Err(ReaderError::TooShort)));
     }
 
     #[test]
     fn unsupported_versions() {
-        assert!(matches!(Reader::new(&header(1, 0, 0)), Err(ReaderError::UnsupportedVersion)));
-        assert!(matches!(Reader::new(&header(4, 0, 0)), Err(ReaderError::UnsupportedVersion)));
+        assert!(matches!(
+            Reader::new(&header(1, 0, 0)),
+            Err(ReaderError::UnsupportedVersion)
+        ));
+        assert!(matches!(
+            Reader::new(&header(4, 0, 0)),
+            Err(ReaderError::UnsupportedVersion)
+        ));
         // Version 2 accepted (see v2_supported)
     }
 
@@ -1042,14 +1148,20 @@ mod tests {
     fn row_not_multiple_error() {
         let mut b = header(3, 1, 0);
         b.extend(tinfo(b"x", &[2, 100], 12, 0)); // Q4_K block 256, last dim 100
-        assert!(matches!(Reader::new(&b), Err(ReaderError::TensorRowNotMultipleOfBlock)));
+        assert!(matches!(
+            Reader::new(&b),
+            Err(ReaderError::TensorRowNotMultipleOfBlock)
+        ));
     }
 
     #[test]
     fn tensor_out_of_bounds_error() {
         let mut b = header(3, 1, 0);
         b.extend(tinfo(b"x", &[32, 32], 8, 100_000)); // Q8_0 → 1088 B at offset 100000, way past EOF
-        assert!(matches!(Reader::new(&b), Err(ReaderError::TensorDataOutOfBounds)));
+        assert!(matches!(
+            Reader::new(&b),
+            Err(ReaderError::TensorDataOutOfBounds)
+        ));
     }
 
     #[test]
@@ -1057,15 +1169,24 @@ mod tests {
         // 48 is not a power of two
         let mut b = header(3, 0, 1);
         b.extend(kv_scalar_u32(b"general.alignment", 48));
-        assert!(matches!(Reader::new(&b), Err(ReaderError::AlignmentZeroOrNonPowerOfTwo)));
+        assert!(matches!(
+            Reader::new(&b),
+            Err(ReaderError::AlignmentZeroOrNonPowerOfTwo)
+        ));
         // 0
         let mut b = header(3, 0, 1);
         b.extend(kv_scalar_u32(b"general.alignment", 0));
-        assert!(matches!(Reader::new(&b), Err(ReaderError::AlignmentZeroOrNonPowerOfTwo)));
+        assert!(matches!(
+            Reader::new(&b),
+            Err(ReaderError::AlignmentZeroOrNonPowerOfTwo)
+        ));
         // power of two but larger than the file
         let mut b = header(3, 0, 1);
         b.extend(kv_scalar_u32(b"general.alignment", 1 << 20));
-        assert!(matches!(Reader::new(&b), Err(ReaderError::AlignmentExceedsFile)));
+        assert!(matches!(
+            Reader::new(&b),
+            Err(ReaderError::AlignmentExceedsFile)
+        ));
     }
 
     #[test]
@@ -1135,7 +1256,10 @@ mod tests {
         assert_eq!(ReaderError::BadMagic.to_string(), "bad GGUF magic");
         assert_eq!(ReaderError::TooShort.to_string(), "file too short");
         let e: Box<dyn std::error::Error> = Box::new(ReaderError::CountTooLarge);
-        assert_eq!(e.to_string(), "tensor/kv count above GGUF_MAX_ARRAY_ELEMENTS");
+        assert_eq!(
+            e.to_string(),
+            "tensor/kv count above GGUF_MAX_ARRAY_ELEMENTS"
+        );
     }
 
     #[test]

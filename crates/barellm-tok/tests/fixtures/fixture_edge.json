@@ -1,0 +1,369 @@
+{
+ "pat_str": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+ "n_vocab": 248320,
+ "cases": [
+  {
+   "text": "it's",
+   "ids": [
+    275,
+    579
+   ],
+   "decoded": "it's"
+  },
+  {
+   "text": "don't stop",
+   "ids": [
+    14572,
+    914,
+    2842
+   ],
+   "decoded": "don't stop"
+  },
+  {
+   "text": "'quoted' words",
+   "ids": [
+    6,
+    61574,
+    6,
+    4105
+   ],
+   "decoded": "'quoted' words"
+  },
+  {
+   "text": "Hello, world!",
+   "ids": [
+    9419,
+    11,
+    1814,
+    0
+   ],
+   "decoded": "Hello, world!"
+  },
+  {
+   "text": "THE END",
+   "ids": [
+    16721,
+    10851
+   ],
+   "decoded": "THE END"
+  },
+  {
+   "text": "42",
+   "ids": [
+    19,
+    17
+   ],
+   "decoded": "42"
+  },
+  {
+   "text": "3.14159",
+   "ids": [
+    18,
+    13,
+    16,
+    19,
+    16,
+    20,
+    24
+   ],
+   "decoded": "3.14159"
+  },
+  {
+   "text": "price: $1,234.56",
+   "ids": [
+    6352,
+    25,
+    393,
+    16,
+    11,
+    17,
+    18,
+    19,
+    13,
+    20,
+    21
+   ],
+   "decoded": "price: $1,234.56"
+  },
+  {
+   "text": "\n\n",
+   "ids": [
+    271
+   ],
+   "decoded": "\n\n"
+  },
+  {
+   "text": "a\nb\nc",
+   "ids": [
+    64,
+    198,
+    65,
+    198,
+    66
+   ],
+   "decoded": "a\nb\nc"
+  },
+  {
+   "text": "  leading and trailing  ",
+   "ids": [
+    220,
+    6187,
+    321,
+    26849,
+    256
+   ],
+   "decoded": "  leading and trailing  "
+  },
+  {
+   "text": "double  spaces",
+   "ids": [
+    4190,
+    220,
+    12258
+   ],
+   "decoded": "double  spaces"
+  },
+  {
+   "text": "end.",
+   "ids": [
+    400,
+    13
+   ],
+   "decoded": "end."
+  },
+  {
+   "text": "x",
+   "ids": [
+    87
+   ],
+   "decoded": "x"
+  },
+  {
+   "text": " ",
+   "ids": [
+    220
+   ],
+   "decoded": " "
+  },
+  {
+   "text": "",
+   "ids": [],
+   "decoded": ""
+  },
+  {
+   "text": "日本語のテキストです",
+   "ids": [
+    247359,
+    15303,
+    210342,
+    36298
+   ],
+   "decoded": "日本語のテキストです"
+  },
+  {
+   "text": "ひらがな・カタカナ",
+   "ids": [
+    149989,
+    203338,
+    24950,
+    8998,
+    167281,
+    221215
+   ],
+   "decoded": "ひらがな・カタカナ"
+  },
+  {
+   "text": "emoji 🚀 test",
+   "ids": [
+    36280,
+    10838,
+    248,
+    222,
+    1228
+   ],
+   "decoded": "emoji 🚀 test"
+  },
+  {
+   "text": "café naïve",
+   "ids": [
+    895,
+    56868,
+    91603,
+    571
+   ],
+   "decoded": "café naïve"
+  },
+  {
+   "text": "The  quick  brown fox",
+   "ids": [
+    760,
+    220,
+    3841,
+    220,
+    13477,
+    37550
+   ],
+   "decoded": "The  quick  brown fox"
+  },
+  {
+   "text": "line1\nline2\n\nline3",
+   "ids": [
+    1021,
+    16,
+    198,
+    1021,
+    17,
+    271,
+    1021,
+    18
+   ],
+   "decoded": "line1\nline2\n\nline3"
+  },
+  {
+   "text": "tab\there",
+   "ids": [
+    5999,
+    197,
+    6527
+   ],
+   "decoded": "tab\there"
+  },
+  {
+   "text": "mixed: 12 apple 34 banana",
+   "ids": [
+    54789,
+    25,
+    220,
+    16,
+    17,
+    22544,
+    220,
+    18,
+    19,
+    41674
+   ],
+   "decoded": "mixed: 12 apple 34 banana"
+  },
+  {
+   "text": "Ünïcödé mïx",
+   "ids": [
+    50724,
+    77,
+    245787,
+    2862,
+    164497,
+    295,
+    36328,
+    87
+   ],
+   "decoded": "Ünïcödé mïx"
+  },
+  {
+   "text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "ids": [
+    67089,
+    67089,
+    67089,
+    67089,
+    67089,
+    67089,
+    67089,
+    67089,
+    67089,
+    67089,
+    67089,
+    67089,
+    67089,
+    67089,
+    67089,
+    67089,
+    67089,
+    67089,
+    67089,
+    67089,
+    67089,
+    67089,
+    67089,
+    67089,
+    67089
+   ],
+   "decoded": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  {
+   "text": "== == ==",
+   "ids": [
+    410,
+    606,
+    606
+   ],
+   "decoded": "== == =="
+  },
+  {
+   "text": "trailing newline at end\n",
+   "ids": [
+    371,
+    13868,
+    37734,
+    506,
+    809,
+    198
+   ],
+   "decoded": "trailing newline at end\n"
+  },
+  {
+   "text": "\ttabs and  spaces",
+   "ids": [
+    3139,
+    3325,
+    321,
+    220,
+    12258
+   ],
+   "decoded": "\ttabs and  spaces"
+  },
+  {
+   "text": "2+2=4",
+   "ids": [
+    17,
+    10,
+    17,
+    28,
+    19
+   ],
+   "decoded": "2+2=4"
+  },
+  {
+   "text": "ĀĊĠ direct glyphs",
+   "ids": [
+    128,
+    222,
+    128,
+    232,
+    128,
+    254,
+    2050,
+    81367
+   ],
+   "decoded": "ĀĊĠ direct glyphs"
+  },
+  {
+   "text": "<|reserved_token_248100|>",
+   "ids": [
+    27,
+    91,
+    49382,
+    6256,
+    62,
+    17,
+    19,
+    23,
+    16,
+    15,
+    15,
+    91,
+    29
+   ],
+   "decoded": "<|reserved_token_248100|>"
+  }
+ ]
+}

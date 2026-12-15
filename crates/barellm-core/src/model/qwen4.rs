@@ -122,10 +122,7 @@ mod tests {
 
     #[test]
     fn qsa_scale_is_one_over_sixteen() {
-        assert!(
-            (QSA_SCALE - 1.0 / 16.0).abs() < 1e-9,
-            "{QSA_SCALE} != 1/16"
-        );
+        assert!((QSA_SCALE - 1.0 / 16.0).abs() < 1e-9, "{QSA_SCALE} != 1/16");
     }
 
     #[test]

@@ -42,4 +42,5 @@ name = "barellm-tok"
 version = "0.1.0"
 dependencies = [
  "barellm-core",
+ "barellm-gguf",
 ]

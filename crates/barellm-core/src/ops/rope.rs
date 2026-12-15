@@ -14,7 +14,10 @@
 
 /// `inv_freq[i] = theta^(-2i / rope_dim)` for `i in [0, rope_dim/2)`.
 pub fn inv_freq(theta: f32, rope_dim: usize) -> Vec<f32> {
-    assert!(rope_dim >= 2 && rope_dim % 2 == 0, "rope_dim must be even >= 2");
+    assert!(
+        rope_dim >= 2 && rope_dim % 2 == 0,
+        "rope_dim must be even >= 2"
+    );
     (0..rope_dim / 2)
         .map(|i| theta.powf(-(2.0 * i as f32) / rope_dim as f32))
         .collect()
