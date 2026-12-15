@@ -95,7 +95,7 @@ fn u16_le<R: Read>(r: &mut R) -> io::Result<u16> {
 fn i16_le<R: Read>(r: &mut R) -> io::Result<i16> {
     Ok(u16_le(r)? as i16)
 }
-fn u32_le<R: Read>(r: &mut R) -> io::Result<u32> {
+pub(crate) fn u32_le<R: Read>(r: &mut R) -> io::Result<u32> {
     let mut b = [0u8; 4];
     r.read_exact(&mut b)?;
     Ok(u32::from_le_bytes(b))
@@ -103,7 +103,7 @@ fn u32_le<R: Read>(r: &mut R) -> io::Result<u32> {
 fn i32_le<R: Read>(r: &mut R) -> io::Result<i32> {
     Ok(u32_le(r)? as i32)
 }
-fn u64_le<R: Read>(r: &mut R) -> io::Result<u64> {
+pub(crate) fn u64_le<R: Read>(r: &mut R) -> io::Result<u64> {
     let mut b = [0u8; 8];
     r.read_exact(&mut b)?;
     Ok(u64::from_le_bytes(b))
@@ -131,7 +131,7 @@ fn bool_le<R: Read>(r: &mut R) -> io::Result<bool> {
 /// Read a GGUF string (u64 len + bytes). Over-cap length → `InvalidData`
 /// ("cap") so the call site can map it like the reference's
 /// `read_str() == None` case; short read → `UnexpectedEof`.
-fn str_field<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
+pub(crate) fn str_field<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
     let len = u64_le(r)?;
     if len > GGUF_MAX_STRING_LENGTH {
         return Err(io::Error::new(
@@ -341,8 +341,7 @@ mod tests {
         for it in items {
             put_str(&mut body, it.as_bytes());
         }
-        let mut b = kv_raw(key, 9, &body);
-        b
+        kv_raw(key, 9, &body)
     }
     fn arr_i32(key: &str, items: &[i32]) -> Vec<u8> {
         let mut body = Vec::new();
@@ -350,15 +349,6 @@ mod tests {
         put_u64(&mut body, items.len() as u64);
         for it in items {
             put_u32(&mut body, *it as u32);
-        }
-        kv_raw(key, 9, &body)
-    }
-    fn arr_raw_u32(key: &str, itype: u32, items: &[u32]) -> Vec<u8> {
-        let mut body = Vec::new();
-        put_u32(&mut body, itype);
-        put_u64(&mut body, items.len() as u64);
-        for it in items {
-            put_u32(&mut body, *it);
         }
         kv_raw(key, 9, &body)
     }
@@ -507,9 +497,9 @@ mod tests {
         let mut b = header(3, 0, 0);
         b[0..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
         assert_eq!(parse(&b), Err(ReaderError::BadMagic));
-        let mut b = header(1, 0, 0);
+        let b = header(1, 0, 0);
         assert_eq!(parse(&b), Err(ReaderError::UnsupportedVersion));
-        let mut b = header(4, 0, 0);
+        let b = header(4, 0, 0);
         assert_eq!(parse(&b), Err(ReaderError::UnsupportedVersion));
     }
 

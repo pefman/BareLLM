@@ -12,6 +12,7 @@
 
 pub mod kvfile;
 pub mod reader;
+pub mod shards;
 
 /// Little-endian magic word `"GGUF"` as a `u32`.
 pub const GGUF_MAGIC: u32 = 0x4655_4747;
@@ -31,6 +32,10 @@ pub use reader::{
 
 // KV-only streaming reader (metadata only; no tensor copies)
 pub use kvfile::{KvFile, parse_kv, read_kv_file};
+
+// Lazy multi-shard reader (tensor table + per-shard data-region starts;
+// tensor bytes are read on demand, never copied eagerly)
+pub use shards::{LazyError, LazyGguf, LazyTensor};
 
 /// Error parsing the GGUF file header.
 #[derive(Debug, PartialEq, Eq)]
