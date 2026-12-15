@@ -294,7 +294,7 @@ impl<'a> Cursor<'a> {
         match self.read_u8()? {
             0 => Some(false),
             1 => Some(true),
-            n => None,
+            _ => None,
         }
     }
 
@@ -367,6 +367,7 @@ impl std::error::Error for ReaderError {}
 // Reader state
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
 pub struct Info {
     pub version: u32,
     pub alignment: u64,
@@ -375,6 +376,7 @@ pub struct Info {
 }
 
 /// Main GGUF reader
+#[derive(Debug)]
 pub struct Reader<'a> {
     pub bytes: &'a [u8],
     pub info: Info,
@@ -622,7 +624,7 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn read_array<'c>(&self, cur: &'c mut Cursor<'c>) -> Result<(u32, Vec<GgufValue>), ReaderError> {
+    fn read_array(&self, cur: &mut Cursor<'_>) -> Result<(u32, Vec<GgufValue>), ReaderError> {
         let itype = cur.read_u32()
             .ok_or(ReaderError::TooShort)?;
         // cap-check in u64 BEFORE casting to usize (reference: distinct
