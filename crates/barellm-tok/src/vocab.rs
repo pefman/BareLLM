@@ -29,7 +29,7 @@ use std::collections::{BinaryHeap, HashMap};
 
 use crate::unicode::{
     CptFlags, byte_encoding_process, cpt_flags_from_cpt, cpts_from_utf8, cpts_to_utf8, tolower,
-    utf8_len,
+    utf8_len, utf8_to_byte,
 };
 
 // ---------------------------------------------------------------------------
@@ -673,18 +673,34 @@ impl Vocab {
         out
     }
 
-    /// Plain decode: bounds-filtered concat of the raw token pieces (the
-    /// Qwen4 pieces are already the Ġ-glyph form).
+    /// Byte-level decode matching tiktoken's `Encoding.decode`
+    /// (`decode_bytes(tokens).decode("utf-8", errors="replace")`,
+    /// tiktoken/core.py:275-287): every piece's glyph form inverts back to
+    /// raw bytes via `unicode::utf8_to_byte` (Ġ U+0120 → 0x20, ĉ U+0109 →
+    /// 0x09, identity glyphs pass through), then the byte stream is UTF-8
+    /// decoded with replacement — `from_utf8_lossy` ⇔ `errors="replace"`.
+    /// C++ `map.at` throws `std::out_of_range` on a miss; here a miss
+    /// (`None`) means the codepoint is not one of the 256 byte-encoding
+    /// glyphs (e.g. a literal U+0020 inside a piece), so its UTF-8 bytes
+    /// pass through unchanged. Ids are bounds-filtered (strictly `id >= 0`).
     pub fn decode(&self, ids: &[i32]) -> String {
-        let mut s = String::with_capacity(ids.len() * 4);
+        let mut bytes: Vec<u8> = Vec::with_capacity(ids.len() * 4);
         for &id in ids {
-            if id >= 0 {
-                if let Some(tok) = self.id_to_token.get(id as usize) {
-                    s.push_str(tok);
+            if id < 0 {
+                continue;
+            }
+            if let Some(tok) = self.id_to_token.get(id as usize) {
+                for ch in tok.chars() {
+                    let mut buf = [0u8; 4];
+                    let s = ch.encode_utf8(&mut buf);
+                    match utf8_to_byte(s.as_bytes()) {
+                        Some(b) => bytes.push(b),
+                        None => bytes.extend_from_slice(s.as_bytes()),
+                    }
                 }
             }
         }
-        s
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     pub fn n_tokens(&self) -> usize {
@@ -897,5 +913,31 @@ mod tests {
         assert_eq!(vv.decode(&[0, 1]), "a b");
         assert_eq!(vv.decode(&[0, -1, 99]), "a");
         assert_eq!(vv.decode(&[]), "");
+    }
+
+    #[test]
+    fn decode_inverts_byte_glyphs() {
+        // Glyph map (unicode.rs): miss bytes {0..32, 127..160, 173} map to
+        // codepoints U+0100+n. Ġ (U+0120, n=32) → 0x20; ĉ (U+0109, n=9) →
+        // 0x09; "t" is an identity glyph. Ties to fixture case 15
+        // (" " → [220] → " ") and case 23's tab (ĉ → 0x09).
+        let vv = v(&["Ġ", "ĉ", "t", "Ġt"], &[]);
+        assert_eq!(vv.decode(&[0]), " ");
+        assert_eq!(vv.decode(&[1]), "\t");
+        assert_eq!(vv.decode(&[2]), "t");
+        assert_eq!(vv.decode(&[3]), " t");
+        // Literal non-glyph codepoints pass through: U+0020 is not one of
+        // the 256 byte-encoding glyphs (the 0x20 byte's glyph is Ġ).
+        let vv2 = v(&["a b"], &[]);
+        assert_eq!(vv2.decode(&[0]), "a b");
+        // Inverted bytes that are not valid UTF-8 are replaced, matching
+        // `errors="replace"` (tiktoken core.py:287): ð is an identity glyph
+        // (0xF0); a lone F0 is an invalid UTF-8 lead byte → U+FFFD.
+        let vv3 = v(&["ð"], &[]);
+        assert_eq!(vv3.decode(&[0]), "\u{FFFD}");
+        // 🚀 = F0 9F 9A 80 → glyphs ð Ł ļ Ģ (0xF0 identity; miss bytes
+        // 0x9F/0x9A/0x80 → U+0141/U+013C/U+0122); inversion round-trips.
+        let vv4 = v(&["ðŁļĢ"], &[]);
+        assert_eq!(vv4.decode(&[0]), "🚀");
     }
 }

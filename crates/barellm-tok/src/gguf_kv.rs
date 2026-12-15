@@ -250,7 +250,8 @@ mod tests {
         // NOTE: a LITERAL Ġ glyph as input is NOT the space byte: its bytes
         // (C4 A0) are ≥ 0x80, miss both the token map and the byte fallback,
         // and are silently dropped — encode("Ġt") == [1] (verified by run).
-        assert_eq!(v.decode(&[2, 3]), "thĠt");
+        // Decode inverts the byte-glyph form: "th" → 74 68, "Ġt" → 20 74.
+        assert_eq!(v.decode(&[2, 3]), "th t");
     }
 
     #[test]
@@ -415,11 +416,11 @@ mod tests {
         assert_eq!(v.id_to_token[248_056], "<|image_pad|>");
         // merges[0] == "Ġ Ġ" → rank 0 for the pair ("Ġ","Ġ")
         assert_eq!(v.bpe_ranks.get(&("Ġ".to_owned(), "Ġ".to_owned())), Some(&0));
-        // end-to-end sanity: decode is a plain bounded concat of the raw
-        // pieces (reference detokenize copies token_to_piece verbatim), so
-        // the byte-encoded space Ġ (U+0120) survives: "hello" + "Ġworld".
+        // end-to-end sanity: decode inverts the byte-glyph form (Ġ U+0120 →
+        // 0x20, tiktoken decode_bytes semantics), so encode→decode
+        // round-trips the text.
         let enc = v.encode("hello world");
         assert!(!enc.is_empty());
-        assert_eq!(v.decode(&enc), "hello\u{0120}world");
+        assert_eq!(v.decode(&enc), "hello world");
     }
 }
