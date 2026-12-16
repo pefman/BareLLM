@@ -430,9 +430,87 @@ pub fn gpu_gdn_l2_norm(
     Ok(out)
 }
 
+/// SwiGLU-split kernel source (parity with `swiglu_split`).
+///
+/// `out_i = silu(gate_i) * up_i` where `silu(z) = z / (1 + e^(-z))` — the f32
+/// 2-input form (`ggml_vec_swiglu_f32`, vec.cpp:500 / ops.cpp:3383); gate is
+/// the FIRST argument (not symmetric). Elementwise: one thread per element, no
+/// reduction.
+///
+/// TIER 2 (tolerance): `silu` needs `expf`, and the GPU libm `expf` does not
+/// bit-match the CPU's (see `gpu_transcendental_parity_probe`), so parity is
+/// asserted within a small ULP budget, not bit-exact. `-fmad=false` still
+/// applies so the `1 + e` add and the final `* up` are not contracted.
+pub const SWIGLU_KERNEL_SRC: &str = r#"
+extern "C" __global__ void swiglu_split(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ out,
+    int n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = gate[i];
+    // silu(g) = g / (1 + exp(-g)); matches the CPU scalar reference form.
+    float e = expf(-g);
+    float s = g / (1.0f + e);
+    out[i] = s * up[i];
+}
+"#;
+
+/// GPU swiglu_split: upload gate/up, run elementwise kernel, download out.
+///
+/// Parity-tested against `barellm_core::ops.act::swiglu_split` (Tier 2, ULP
+/// tolerance) below. `n = gate.len() = up.len() = out.len()`.
+pub fn gpu_swiglu_split(
+    kernel: &Kernel,
+    gate: &[f32],
+    up: &[f32],
+    block_dim: u32,
+) -> Result<Vec<f32>, CudaError> {
+    assert_eq!(gate.len(), up.len(), "gpu_swiglu_split: gate/up length");
+    let n = gate.len();
+    if n == 0 {
+        return Ok(vec![]);
+    }
+
+    let dgate = DeviceBuf::new(n)?;
+    let dup = DeviceBuf::new(n)?;
+    let dout = DeviceBuf::new(n)?;
+    dgate.upload(gate)?;
+    dup.upload(up)?;
+
+    let mut agate: CUdeviceptr = dgate.as_ptr();
+    let mut aup: CUdeviceptr = dup.as_ptr();
+    let mut aout: CUdeviceptr = dout.as_ptr();
+    let mut an: i32 = n as i32;
+    let arg_ptrs: [*mut std::ffi::c_void; 4] = [
+        &mut agate as *mut CUdeviceptr as *mut _,
+        &mut aup as *mut CUdeviceptr as *mut _,
+        &mut aout as *mut CUdeviceptr as *mut _,
+        &mut an as *mut i32 as *mut _,
+    ];
+    let grid_x = ((n as u32) + block_dim - 1) / block_dim;
+    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError {
+            code: last,
+            message: "cudaGetLastError after launch".into(),
+            context: "gpu_swiglu_split",
+        });
+    }
+    crate::device::device_sync()?;
+
+    let mut out = vec![0.0f32; n];
+    dout.download(&mut out)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use barellm_core::ops::act::swiglu_split;
     use barellm_core::ops::gdn::gdn_l2_norm;
     use barellm_core::ops::matmul::matvec_f32;
     use barellm_core::ops::rmsnorm::rmsnorm_1pw;
@@ -638,6 +716,66 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         assert_bit_exact(&gpu_out, &cpu_out, "gdn_l2_norm");
     }
 
+    /// Build the swiglu_split kernel, or skip if no GPU is available.
+    fn swiglu_kernel_or_skip() -> Option<Kernel> {
+        if crate::Cuda::init().is_err() {
+            eprintln!("swiglu kernel skipped (no usable CUDA device)");
+            return None;
+        }
+        match Kernel::load(SWIGLU_KERNEL_SRC, "swiglu_split", ARCH_BLACKWELL_5080) {
+            Ok(k) => Some(k),
+            Err(e) => {
+                eprintln!("swiglu kernel skipped (no GPU / compile failed): {e}");
+                None
+            }
+        }
+    }
+
+    /// Parity (Tier 2): GPU swiglu_split must match the CPU golden within a
+    /// tight ULP budget.
+    ///
+    /// `swiglu_split` needs `exp` (via silu), and the GPU libm `expf` does not
+    /// bit-match the CPU (probe: up to 2 ULP), so this is a tolerance test, not
+    /// bit-exact. The budget (4 ULP) is tight enough that a real logic bug
+    /// (wrong arg order, FMA left on, etc.) still fails loudly. Input spans a
+    /// wide range so silu's behaviour across negative/positive/large values is
+    /// exercised.
+    #[test]
+    fn gpu_swiglu_matches_cpu_golden() {
+        let some_kernel = match swiglu_kernel_or_skip() {
+            Some(k) => k,
+            None => return,
+        };
+
+        // Deterministic input over a wide range (silu is nonlinear everywhere).
+        let n = 4096usize;
+        let mut gate = Vec::with_capacity(n);
+        let mut up = Vec::with_capacity(n);
+        let mut state: u64 = 0x55aa_aa55_55aa_aa55;
+        for _ in 0..n {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let g = ((state >> 33) as f32) / ((u32::MAX) as f32) * 12.0 - 6.0; // [-6, 6]
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((state >> 33) as f32) / ((u32::MAX) as f32) * 4.0 - 2.0; // [-2, 2]
+            gate.push(g);
+            up.push(u);
+        }
+
+        // CPU golden.
+        let mut cpu_out = vec![0.0f32; n];
+        swiglu_split(&mut cpu_out, &gate, &up);
+
+        // GPU.
+        let gpu_out = gpu_swiglu_split(&some_kernel, &gate, &up, 256).expect("gpu swiglu");
+
+        // Tier 2: tolerance parity. Observed GPU-vs-CPU divergence for swiglu
+        // is 3 ULP (silu's exp differs by up to ~2, composed with the final
+        // multiply); budget 4 leaves a 1-ULP margin. A fixed budget (not
+        // self-referential) so the test fails loudly if divergence ever grows
+        // beyond expected libm noise — that would signal a real bug.
+        assert_parity_ulp(&gpu_out, &cpu_out, 4, "swiglu");
+    }
+
     /// Diagnostic (not a parity gate): does the GPU's `expf`/`logf`/`sqrtf`
     /// match the CPU's bit-for-bit? This decides whether transcendental-heavy
     /// ops (softmax, silu, softplus, rope sin/cos) can be bit-exact on GPU or
@@ -771,7 +909,6 @@ extern "C" __global__ void probe(
 
     /// Assert two f32 slices agree within `max_ulp` (Tier 2). Reports the
     /// first element exceeding the budget.
-    #[allow(dead_code)]
     fn assert_parity_ulp(gpu: &[f32], cpu: &[f32], max_ulp: u32, ctx: &str) {
         assert_eq!(gpu.len(), cpu.len(), "{ctx}: length mismatch");
         for (i, (&g, &c)) in gpu.iter().zip(cpu.iter()).enumerate() {
