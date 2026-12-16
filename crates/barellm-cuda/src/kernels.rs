@@ -1082,6 +1082,115 @@ pub fn gpu_apply_rotary(
     Ok(out)
 }
 
+/// Top-k selection kernel source (parity with `topk`).
+///
+/// Selection is not arithmetic: it returns `(values, indices)` of the `k`
+/// largest entries, descending by value, **exact ties broken by LOWER index**
+/// (stable). Mirroring the CPU's `sort_by(value desc, then index asc)` is the
+/// contract; the indices MUST match the CPU exactly (they index into the
+/// gathered expert weights, so a different order changes the output).
+///
+/// A parallel top-k with a stable tie-break is awkward and error-prone, and
+/// the router's n (= 256 experts) and k (= 8) are tiny — so this is a
+/// SINGLE-THREAD selection kernel: thread 0 does an insertion-sort-style
+/// selection over n candidates with the exact (value desc, index asc) key.
+/// Bit-deterministic and trivially matches the CPU golden. One block, one
+/// thread; n is bounded (router width), so the O(n·k) scan is negligible.
+pub const TOPK_KERNEL_SRC: &str = r#"
+extern "C" __global__ void topk(
+    const float* __restrict__ values,
+    float* __restrict__ out_vals,
+    int* __restrict__ out_idx,
+    int n,
+    int k)
+{
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    int m = (n < k) ? n : k;             // min(k, n) selected
+    // Insertion selection on the (value desc, index asc) key. We keep the
+    // top-m indices sorted in out_idx[0..filled]. A candidate c "beats" a
+    // selected index j if value[c] > value[j], or (equal value and c < j)
+    // -- the strict-lower-index tie rule, matching the CPU's stable
+    // `.then(a.cmp(&b))`. Scanning c ascending, a tie therefore keeps the
+    // earlier (lower) index because the later c does NOT beat equal j.
+    int filled = 0;
+    for (int c = 0; c < n; ++c) {
+        float cv = values[c];
+        // Does c belong in the current selection? It must beat the current
+        // worst selected entry (or the selection isn't full yet).
+        if (filled < m) {
+            // not full: insert and grow.
+        } else {
+            // full: compare against the worst (last) selected entry.
+            int worst = out_idx[filled - 1];
+            bool beats_worst = (cv > values[worst]) || (cv == values[worst] && c < worst);
+            if (!beats_worst) continue;   // strictly worse (or tied-but-later) -> drop
+        }
+        // Sorted insert of c into out_idx[0..filled].
+        int pos = filled;
+        while (pos > 0) {
+            int prev = out_idx[pos - 1];
+            float pv = values[prev];
+            // prev stays before c if pv > cv, or tie and prev < c (stable).
+            if (pv > cv || (pv == cv && prev < c)) break;
+            pos--;
+        }
+        int hi = (filled < m) ? filled : filled - 1;  // shift bound (drop worst if full)
+        for (int j = hi; j > pos; --j) out_idx[j] = out_idx[j - 1];
+        out_idx[pos] = c;
+        if (filled < m) filled++;
+    }
+    for (int i = 0; i < m; ++i) out_vals[i] = values[out_idx[i]];
+}
+"#;
+
+/// GPU topk (selection, bit-deterministic). Parity-tested below.
+///
+/// Returns `(values, indices)` of the top-`k` of `values` in the CPU's exact
+/// (value desc, index asc) order — indices MUST match `topk`'s output. Runs a
+/// single-thread selection kernel (n = router width, k = top-k; both tiny).
+pub fn gpu_topk(kernel: &Kernel, values: &[f32], k: usize) -> Result<(Vec<f32>, Vec<i32>), CudaError> {
+    let n = values.len();
+    let m = n.min(k);
+    if m == 0 {
+        return Ok((vec![], vec![]));
+    }
+
+    let dv = DeviceBuf::new(n)?;
+    let dove = DeviceBuf::new(m)?;
+    let dio = DeviceBuf::new(m)?;
+    dv.upload(values)?;
+
+    let mut av: CUdeviceptr = dv.as_ptr();
+    let mut aove: CUdeviceptr = dove.as_ptr();
+    let mut aoi: CUdeviceptr = dio.as_ptr();
+    let mut an: i32 = n as i32;
+    let mut ak: i32 = k as i32;
+    let arg_ptrs: [*mut std::ffi::c_void; 5] = [
+        &mut av as *mut CUdeviceptr as *mut _,
+        &mut aove as *mut CUdeviceptr as *mut _,
+        &mut aoi as *mut CUdeviceptr as *mut _,
+        &mut an as *mut i32 as *mut _,
+        &mut ak as *mut i32 as *mut _,
+    ];
+    // Single block, single thread (selection is serial + tiny).
+    kernel.launch((1, 1, 1), (1, 1, 1), &arg_ptrs)?;
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError {
+            code: last,
+            message: "cudaGetLastError after launch".into(),
+            context: "gpu_topk",
+        });
+    }
+    crate::device::device_sync()?;
+
+    let mut vals = vec![0.0f32; m];
+    let mut idx = vec![0i32; m];
+    dove.download(&mut vals)?;
+    dio.download(&mut idx)?;
+    Ok((vals, idx))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1091,6 +1200,7 @@ mod tests {
     use barellm_core::ops::rmsnorm::{rms_norm_col3d, rmsnorm_1pw, rmsnorm_gated, rmsnorm_plain};
     use barellm_core::ops::rope::{apply_rotary, inv_freq, mrope_angles};
     use barellm_core::ops::softmax::softmax;
+    use barellm_core::ops::topk::topk;
 
     /// Build the rmsnorm kernel, or skip if no GPU is available.
     ///
@@ -1626,6 +1736,48 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         apply_rotary(&mut cpu, &x, &angles);
         let gpu = gpu_apply_rotary(&k, &x, &angles, 256).expect("gpu apply_rotary");
         assert_parity_ulp(&gpu, &cpu, 4, "apply_rotary");
+    }
+
+    /// Parity: GPU topk must match `topk` EXACTLY — both the selected values
+    /// (bit-for-bit) and, critically, the INDICES (they index the gathered
+    /// expert weights; a different order changes the MoE output). Exercises
+    /// the router shape (256 logits, top-8), heavy ties (ties resolve to
+    /// LOWER index), k > n clamp, and descending order — the cases the CPU
+    /// golden's stable (value desc, index asc) sort defines.
+    #[test]
+    fn gpu_topk_matches_cpu_golden() {
+        let k = match kernel_from_src(TOPK_KERNEL_SRC, "topk") {
+            Some(k) => k,
+            None => return,
+        };
+
+        // Case 1: router shape — 256 distinct-ish logits, top-8.
+        let logits: Vec<f32> = (0..256).map(|i| ((i * 37) % 256) as f32 / 256.0).collect();
+        let (cv, ci) = topk(&logits, 8);
+        let (gv, gi) = gpu_topk(&k, &logits, 8).expect("gpu topk");
+        assert_eq!(gi, ci.iter().map(|&i| i as i32).collect::<Vec<_>>(), "topk indices (router)");
+        assert_eq!(gv, cv, "topk values (router)");
+
+        // Case 2: heavy ties — many equal values; must pick LOWER indices.
+        let tied = vec![5.0f32, 1.0, 5.0, 5.0, 2.0, 5.0, 0.5, 5.0, 3.0, 5.0];
+        let (cv, ci) = topk(&tied, 6);
+        let (gv, gi) = gpu_topk(&k, &tied, 6).expect("gpu topk ties");
+        assert_eq!(gi, ci.iter().map(|&i| i as i32).collect::<Vec<_>>(), "topk indices (ties)");
+        assert_eq!(gv, cv, "topk values (ties)");
+
+        // Case 3: k > n clamps to n.
+        let small = [7.0f32, 2.0, 9.0, 1.0];
+        let (cv, ci) = topk(&small, 10);
+        let (gv, gi) = gpu_topk(&k, &small, 10).expect("gpu topk clamp");
+        assert_eq!(gi, ci.iter().map(|&i| i as i32).collect::<Vec<_>>(), "topk indices (clamp)");
+        assert_eq!(gv, cv, "topk values (clamp)");
+
+        // Case 4: all-equal — every tie, pure index order.
+        let eq = [4.0f32; 12];
+        let (cv, ci) = topk(&eq, 5);
+        let (gv, gi) = gpu_topk(&k, &eq, 5).expect("gpu topk equal");
+        assert_eq!(gi, ci.iter().map(|&i| i as i32).collect::<Vec<_>>(), "topk indices (all-equal)");
+        assert_eq!(gv, cv, "topk values (all-equal)");
     }
 
     /// Diagnostic (not a parity gate): does the GPU's `expf`/`logf`/`sqrtf`
