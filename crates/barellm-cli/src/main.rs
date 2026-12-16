@@ -466,24 +466,27 @@ fn gen_cmd(args: &[String]) -> i32 {
         return 1;
     }
 
-    // Load all trunk blocks + build the decode state. PLE rows come from the
-    // on-demand gather view over shard 3.
-    eprintln!(
-        "barellm gen: loading {} trunk blocks…",
-        model.config.trunk_layers
-    );
-    let mut blocks = Vec::with_capacity(model.config.trunk_layers);
-    for bid in 0..model.config.trunk_layers {
-        match model.load_block(bid) {
-            Ok(b) => blocks.push(b),
-            Err(e) => {
-                eprintln!("barellm gen: failed to load block {bid}: {e}");
-                return 1;
-            }
-        }
-    }
+    // Streaming decode: do NOT preload the trunk. The full model is ~120 GB
+    // (BF16) and does not fit in host RAM, so `decode_token` calls a driver
+    // closure that loads one block from disk, uses it, and drops it before the
+    // next — keeping only ~one block (~3 GB) + the eager top weights resident.
     let mut state = barellm_core::model::graph::DecodeState::new(&model.config, &model.ple);
     let ple_rows = model.ple_rows();
+
+    // The on-demand block loader handed to decode_token. It borrows the loaded
+    // model immutably (load_block takes &self); each trunk iteration drops the
+    // returned BlockWeights, so memory stays bounded. decode_token's error type
+    // is core's GraphError, so a disk load failure is mapped into it.
+    let mut load_block = |bid: usize| -> Result<
+        barellm_core::model::loader::BlockWeights,
+        barellm_core::model::graph::GraphError,
+    > {
+        model.load_block(bid).map_err(|e| {
+            barellm_core::model::graph::GraphError::Other(format!(
+                "block {bid} load failed: {e}"
+            ))
+        })
+    };
 
     // Prefill: feed every prompt token except the last through the graph to
     // advance the state; the last token's logits seed generation (decoding it
@@ -496,7 +499,7 @@ fn gen_cmd(args: &[String]) -> i32 {
             &model.config,
             &model.ple,
             &model.top,
-            &blocks,
+            &mut load_block,
             &ple_rows,
             &mut state,
             id as u32,
@@ -512,7 +515,7 @@ fn gen_cmd(args: &[String]) -> i32 {
         &model.config,
         &model.ple,
         &model.top,
-        &blocks,
+        &mut load_block,
         &ple_rows,
         &mut state,
         last_id,
@@ -541,7 +544,7 @@ fn gen_cmd(args: &[String]) -> i32 {
             &model.config,
             &model.ple,
             &model.top,
-            &blocks,
+            &mut load_block,
             &ple_rows,
             &mut state,
             next,

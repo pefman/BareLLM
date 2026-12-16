@@ -122,9 +122,15 @@ impl DecodeState {
         let hist = (ple_cfg.conv_kernel - 1) * ple_cfg.ngram_size;
         let ple_conv_state_size = (cfg.n_embd * cfg.hc_count) * hist;
 
-        // GDN state size: [num_v_heads * head_dim * head_dim].
+        // GDN state size: [num_v_heads * head_dim * head_dim]. The reference
+        // (qwen4exp.cpp:1158-1159) reshapes the SSM state to
+        // (head_v_dim, head_v_dim, num_v_heads) where head_v_dim = ssm_state
+        // (128) and num_v_heads = ssm_dt_rank (32), so the per-layer state is
+        // 32·128·128 = 524,288 f32 — matching gdn_decode_step's assert
+        // (state.len() == num_v_heads * head_dim²). It is NOT
+        // group_count·inner² (that would over-allocate ~512×).
         let gdn_conv_hist_size = (cfg.ssm_conv_kernel - 1) * cfg.n_embd * cfg.hc_count;
-        let gdn_state_size = cfg.ssm_groups * cfg.ssm_inner * cfg.ssm_inner;
+        let gdn_state_size = cfg.ssm_dt_rank * cfg.ssm_state * cfg.ssm_state;
 
         Self {
             position: 0,
@@ -174,11 +180,20 @@ impl DecodeState {
 /// # Returns
 ///
 /// `Result<Vec<f32>>` - Logits `[vocab_size]`.
+/// Single-token decode across the whole trunk.
+///
+/// `load_block` is called once per trunk layer with the block index and must
+/// return that layer's weights. The decoder uses each block only within its
+/// trunk iteration and drops it before the next, so a streaming driver (e.g.
+/// the CLI) can feed the ~3 GB per-block weights from disk without ever
+/// holding all 40 blocks resident — the full model is ~120 GB (BF16) and does
+/// not fit in host RAM. `top` (embedding + head) and the eager config stay
+/// resident; only per-block weights stream.
 pub fn decode_token(
     cfg: &ModelConfig,
     ple_cfg: &PleConfig,
     top: &TopWeights,
-    blocks: &[BlockWeights],
+    mut load_block: impl FnMut(usize) -> Result<BlockWeights>,
     ple_rows: &dyn PleRowSource,
     state: &mut DecodeState,
     token: u32,
@@ -207,9 +222,10 @@ pub fn decode_token(
     let mut lin_idx = 0;
     let mut fa_idx = 0;
 
-    // Trunk loop: 40 layers.
+    // Trunk loop: 40 layers. Each block is loaded by the driver, used, and
+    // dropped before the next iteration so only one block is resident.
     for bid in 0..cfg.trunk_layers {
-        let blk = &blocks[bid];
+        let blk = load_block(bid)?;
 
         // PLE hook (before first hc_mix of this block).
         if ple_cfg.ple_layers.contains(&(bid as usize)) {
@@ -283,7 +299,7 @@ pub fn decode_token(
             // GDN block.
             gdn_block(
                 cfg,
-                blk,
+                &blk,
                 &cur,
                 mrope_pos[0],
                 t,
@@ -295,7 +311,7 @@ pub fn decode_token(
             // QSA block.
             qsa_block(
                 cfg,
-                blk,
+                &blk,
                 &cur,
                 mrope_pos,
                 t,
@@ -834,10 +850,10 @@ mod tests {
         assert_eq!(st.ple_conv_states[0].len(), 8192 * 9);
 
         // 30 linear (GDN) layers, each conv_hist = (kernel-1)*dim*hc = 3*2048*4 = 24576;
-        // ssm_state = groups * inner * inner = 16 * 4096 * 4096.
+        // ssm_state = num_v_heads * head_dim² = ssm_dt_rank * ssm_state² = 32*128*128.
         assert_eq!(st.gdn.len(), 30);
         assert_eq!(st.gdn[0].conv_hist.len(), 3 * 2048 * 4);
-        assert_eq!(st.gdn[0].ssm_state.len(), 16 * 4096 * 4096);
+        assert_eq!(st.gdn[0].ssm_state.len(), 32 * 128 * 128);
 
         // 10 full-attention (QSA) trunk layers (bid 3,7,...,39; block 40 nextn
         // is neither family and outside the trunk), caches empty, n_pool = 0.
