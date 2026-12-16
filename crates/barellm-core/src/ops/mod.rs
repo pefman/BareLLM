@@ -5,6 +5,7 @@
 //! against these bytes (plan §9).
 
 pub mod act;
+pub mod attention;
 pub mod gdn;
 pub mod hyperconn;
 pub mod matmul;
@@ -20,6 +21,7 @@ pub mod topk;
 pub use act::{
     ple_signed_gate, sigmoid, sigmoid_into, silu, softplus, softplus_into, sgn, swiglu_split,
 };
+pub use attention::attention_sel;
 pub use gdn::{gdn_decode_step, gdn_l2_norm};
 pub use hyperconn::{hc_combine, hc_mix, hc_stream_mean, HcMixOutput, HcMlp};
 pub use matmul::{matmul_f32, matvec_f32};

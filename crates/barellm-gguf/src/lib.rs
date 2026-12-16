@@ -12,6 +12,7 @@
 
 pub mod decode;
 pub mod kvfile;
+pub mod loader;
 pub mod name_map;
 pub mod reader;
 pub mod shards;
@@ -34,6 +35,10 @@ pub use reader::{
 
 // KV-only streaming reader (metadata only; no tensor copies)
 pub use kvfile::{KvFile, parse_kv, read_kv_file};
+
+// M4 weight loading: `KvProvider`/`PleRowSource` impls over a shard set,
+// the per-block loader, and the eager top-level driver.
+pub use loader::{load_block, load_model, GgufProvider, GgufPleRows, LoadedModel};
 
 // Lazy multi-shard reader (tensor table + per-shard data-region starts;
 // tensor bytes are read on demand, never copied eagerly)
