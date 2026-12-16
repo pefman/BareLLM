@@ -674,6 +674,263 @@ pub fn gpu_matmul_f32(
     Ok(c)
 }
 
+/// Gated-SSM depthwise causal-conv decode step kernel (parity with
+/// `ssm_conv_decode_step`). One thread per channel: a tap-fastest dot over the
+/// `kernel` taps where the newest tap is the new token and the rest come from
+/// the channel's history. The caller owns the history roll (host-side, after
+/// download), so this kernel only computes `out`.
+///
+/// Tier-1 bit-exact: only `+`,`*` (ascending-k accumulation per channel), so
+/// under `-fmad=false` the GPU rounding matches the CPU golden exactly.
+/// Layout: `weight` is `[channels][kernel]` (tap-fastest), `hist` is
+/// `[channels][kernel-1]`, `new_tok`/`out` are `[channels]`.
+pub const SSM_CONV_DECODE_KERNEL_SRC: &str = r#"
+extern "C" __global__ void ssm_conv_decode_step(
+    const float* __restrict__ hist,
+    const float* __restrict__ new_tok,
+    const float* __restrict__ weight,
+    float* __restrict__ out,
+    int channels,
+    int kernel)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    const float* h = hist + (size_t)c * (size_t)(kernel - 1);
+    const float* w = weight + (size_t)c * (size_t)kernel;
+    float sum = 0.0f;
+    for (int k = 0; k < kernel; ++k) {
+        float win = (k + 1 == kernel) ? new_tok[c] : h[k];
+        sum += win * w[k];
+    }
+    out[c] = sum;
+}
+"#;
+
+/// GPU ssm_conv_decode_step (compute-only; history roll is the caller's job,
+/// mirroring the CPU fn's host-side roll). Parity-tested against
+/// `barellm_core::ops::ssm_conv::ssm_conv_decode_step` below.
+///
+/// `hist`/`weight` are read (not mutated) here; the caller rolls `hist` after.
+pub fn gpu_ssm_conv_decode_step(
+    kernel: &Kernel,
+    hist: &[f32],
+    new_tok: &[f32],
+    weight: &[f32],
+    conv_kernel: usize,
+    channels: usize,
+    block_dim: u32,
+) -> Result<Vec<f32>, CudaError> {
+    assert_eq!(hist.len(), channels * (conv_kernel - 1), "gpu_ssm_conv: hist length");
+    assert_eq!(new_tok.len(), channels, "gpu_ssm_conv: new_tok length");
+    assert_eq!(weight.len(), channels * conv_kernel, "gpu_ssm_conv: weight length");
+    assert!(conv_kernel >= 1, "gpu_ssm_conv: kernel >= 1");
+    if channels == 0 {
+        return Ok(vec![]);
+    }
+
+    let dhist = DeviceBuf::new(hist.len())?;
+    let dnew = DeviceBuf::new(new_tok.len())?;
+    let dweight = DeviceBuf::new(weight.len())?;
+    let dout = DeviceBuf::new(channels)?;
+    dhist.upload(hist)?;
+    dnew.upload(new_tok)?;
+    dweight.upload(weight)?;
+
+    let mut ah: CUdeviceptr = dhist.as_ptr();
+    let mut an: CUdeviceptr = dnew.as_ptr();
+    let mut aw: CUdeviceptr = dweight.as_ptr();
+    let mut ao: CUdeviceptr = dout.as_ptr();
+    let mut ach: i32 = channels as i32;
+    let mut ak: i32 = conv_kernel as i32;
+    let arg_ptrs: [*mut std::ffi::c_void; 6] = [
+        &mut ah as *mut CUdeviceptr as *mut _,
+        &mut an as *mut CUdeviceptr as *mut _,
+        &mut aw as *mut CUdeviceptr as *mut _,
+        &mut ao as *mut CUdeviceptr as *mut _,
+        &mut ach as *mut i32 as *mut _,
+        &mut ak as *mut i32 as *mut _,
+    ];
+    let grid_x = ((channels as u32) + block_dim - 1) / block_dim;
+    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError {
+            code: last,
+            message: "cudaGetLastError after launch".into(),
+            context: "gpu_ssm_conv_decode_step",
+        });
+    }
+    crate::device::device_sync()?;
+
+    let mut out = vec![0.0f32; channels];
+    dout.download(&mut out)?;
+    Ok(out)
+}
+
+/// GDN recurrent decode-step kernel (parity with `gdn_decode_step`).
+///
+/// Mirrors `barellm_core::ops::gdn::gdn_decode_step`: per v-head `h`
+/// (`iq1 = h % num_q_heads`, `ik1 = h % num_k_heads`):
+/// 1. decay state `[hd,hd]` by `exp(g[h])`;
+/// 2. `delta[j] = (v[j] - Σ_i state[j,i]·k[i])·beta[h]`;
+/// 3. in-place rank-1 update `state[j,i] += k[i]·delta[j]`;
+/// 4. readout `out[h,j] = (Σ_i state[j,i]·q[i])·scale`, `scale = 1/√hd`.
+///
+/// TIER 2 (tolerance): the decay uses `expf` (same divergence class as the
+/// other transcendental kernels), and the rank-1 update is a read-modify-write
+/// on shared state — the kernel runs one thread per (head, row j) doing the
+/// serial ascending-i passes in the SAME order as the CPU, so the only
+/// divergence is `expf` in the decay. Under `-fmad=false` the `+`/`·` rounding
+/// matches. One block per v-head; threads parallelise over rows `j`.
+pub const GDN_DECODE_KERNEL_SRC: &str = r#"
+extern "C" __global__ void gdn_decode_step(
+    float* __restrict__ state,
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    float* __restrict__ out_attn,
+    int num_q_heads,
+    int num_k_heads,
+    int num_v_heads,
+    int head_dim)
+{
+    int h = blockIdx.x;
+    if (h >= num_v_heads) return;
+    int hd = head_dim;
+    int hd2 = hd * hd;
+    int iq1 = h % num_q_heads;
+    int ik1 = h % num_k_heads;
+    int s_base = h * hd2;
+    int j = threadIdx.x;
+
+    // 1. decay: whole-matrix scalar multiply exp(g[h]).
+    float eg = expf(g[h]);
+    for (int s = 0; s < hd2; ++s) {
+        state[s_base + s] *= eg;
+    }
+    __syncthreads();
+
+    __shared__ float delta_sh[256]; // head_dim <= 256 in this model (hd=128).
+    if (j < hd) {
+        // 2. delta[j] = (v[j] - dot(row_j, k)) * beta
+        float sum = 0.0f;
+        for (int i = 0; i < hd; ++i) {
+            sum += state[s_base + j * hd + i] * k[ik1 * hd + i];
+        }
+        delta_sh[j] = (v[h * hd + j] - sum) * beta[h];
+    }
+    __syncthreads();
+
+    if (j < hd) {
+        // 3. row_j += k * delta[j] (in-place outer product).
+        float dj = delta_sh[j];
+        for (int i = 0; i < hd; ++i) {
+            state[s_base + j * hd + i] += k[ik1 * hd + i] * dj;
+        }
+    }
+    __syncthreads();
+
+    if (j < hd) {
+        // 4. readout from the UPDATED state, j ascending.
+        float scale = 1.0f / sqrtf((float)hd);
+        float sum = 0.0f;
+        for (int i = 0; i < hd; ++i) {
+            sum += state[s_base + j * hd + i] * q[iq1 * hd + i];
+        }
+        out_attn[h * hd + j] = sum * scale;
+    }
+}
+"#;
+
+/// GPU gdn_decode_step. `state` is uploaded, mutated on device, and the final
+/// `state` is downloaded back so the caller's `state` reflects the in-place
+/// update (the CPU fn mutates `state` in place). Parity-tested against
+/// `barellm_core::ops::gdn::gdn_decode_step` below.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_gdn_decode_step(
+    kernel: &Kernel,
+    state: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    g: &[f32],
+    beta: &[f32],
+    num_q_heads: usize,
+    num_k_heads: usize,
+    num_v_heads: usize,
+    head_dim: usize,
+) -> Result<Vec<f32>, CudaError> {
+    let hd2 = head_dim * head_dim;
+    assert_eq!(state.len(), num_v_heads * hd2, "gpu_gdn: state length");
+    assert_eq!(q.len(), num_q_heads * head_dim, "gpu_gdn: q length");
+    assert_eq!(k.len(), num_k_heads * head_dim, "gpu_gdn: k length");
+    assert_eq!(v.len(), num_v_heads * head_dim, "gpu_gdn: v length");
+    assert_eq!(g.len(), num_v_heads, "gpu_gdn: g length");
+    assert_eq!(beta.len(), num_v_heads, "gpu_gdn: beta length");
+    if num_v_heads == 0 {
+        return Ok(vec![]);
+    }
+
+    let dstate = DeviceBuf::new(state.len())?;
+    let dq = DeviceBuf::new(q.len())?;
+    let dk = DeviceBuf::new(k.len())?;
+    let dv = DeviceBuf::new(v.len())?;
+    let dg = DeviceBuf::new(g.len())?;
+    let dbeta = DeviceBuf::new(beta.len())?;
+    let dout = DeviceBuf::new(num_v_heads * head_dim)?;
+    dstate.upload(state)?;
+    dq.upload(q)?;
+    dk.upload(k)?;
+    dv.upload(v)?;
+    dg.upload(g)?;
+    dbeta.upload(beta)?;
+
+    let mut ast: CUdeviceptr = dstate.as_ptr();
+    let mut aq: CUdeviceptr = dq.as_ptr();
+    let mut ak: CUdeviceptr = dk.as_ptr();
+    let mut av: CUdeviceptr = dv.as_ptr();
+    let mut ag: CUdeviceptr = dg.as_ptr();
+    let mut ab: CUdeviceptr = dbeta.as_ptr();
+    let mut ao: CUdeviceptr = dout.as_ptr();
+    let mut aq_h: i32 = num_q_heads as i32;
+    let mut ak_h: i32 = num_k_heads as i32;
+    let mut av_h: i32 = num_v_heads as i32;
+    let mut ahd: i32 = head_dim as i32;
+    let arg_ptrs: [*mut std::ffi::c_void; 11] = [
+        &mut ast as *mut CUdeviceptr as *mut _,
+        &mut aq as *mut CUdeviceptr as *mut _,
+        &mut ak as *mut CUdeviceptr as *mut _,
+        &mut av as *mut CUdeviceptr as *mut _,
+        &mut ag as *mut CUdeviceptr as *mut _,
+        &mut ab as *mut CUdeviceptr as *mut _,
+        &mut ao as *mut CUdeviceptr as *mut _,
+        &mut aq_h as *mut i32 as *mut _,
+        &mut ak_h as *mut i32 as *mut _,
+        &mut av_h as *mut i32 as *mut _,
+        &mut ahd as *mut i32 as *mut _,
+    ];
+    // One block per v-head; head_dim threads parallelise over rows j.
+    let block = (head_dim as u32).min(256);
+    kernel.launch((num_v_heads as u32, 1, 1), (block, 1, 1), &arg_ptrs)?;
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError {
+            code: last,
+            message: "cudaGetLastError after launch".into(),
+            context: "gpu_gdn_decode_step",
+        });
+    }
+    crate::device::device_sync()?;
+
+    // Download the mutated state back (the CPU fn mutates in place) + out.
+    dstate.download(state)?;
+    let mut out_attn = vec![0.0f32; num_v_heads * head_dim];
+    dout.download(&mut out_attn)?;
+    Ok(out_attn)
+}
+
 /// GDN L2 (RMS) norm kernel source (parity with `gdn_l2_norm`).
 ///
 /// Per contiguous row of length `n`:
@@ -1282,11 +1539,12 @@ pub fn gpu_topk(kernel: &Kernel, values: &[f32], k: usize) -> Result<(Vec<f32>, 
 mod tests {
     use super::*;
     use barellm_core::ops::act::{sigmoid_into, silu, softplus, swiglu_split};
-    use barellm_core::ops::gdn::gdn_l2_norm;
+    use barellm_core::ops::gdn::{gdn_decode_step, gdn_l2_norm};
     use barellm_core::ops::matmul::{matmul_f32, matvec_f32};
     use barellm_core::ops::rmsnorm::{rms_norm_col3d, rmsnorm_1pw, rmsnorm_gated, rmsnorm_plain};
     use barellm_core::ops::rope::{apply_rotary, inv_freq, mrope_angles};
     use barellm_core::ops::softmax::softmax;
+    use barellm_core::ops::ssm_conv::ssm_conv_decode_step;
     use barellm_core::ops::topk::topk;
 
     /// Build the rmsnorm kernel, or skip if no GPU is available.
@@ -1559,6 +1817,183 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
 
         // Tier 1: bit-exact parity.
         assert_bit_exact(&gpu_out, &cpu_out, "matmul");
+    }
+
+    /// Build the ssm_conv_decode kernel, or skip if no GPU is available.
+    fn ssm_conv_kernel_or_skip() -> Option<Kernel> {
+        if crate::Cuda::init().is_err() {
+            eprintln!("ssm_conv kernel skipped (no usable CUDA device)");
+            return None;
+        }
+        match Kernel::load(SSM_CONV_DECODE_KERNEL_SRC, "ssm_conv_decode_step", ARCH_BLACKWELL_5080) {
+            Ok(k) => Some(k),
+            Err(e) => {
+                eprintln!("ssm_conv kernel skipped (no GPU / compile failed): {e}");
+                None
+            }
+        }
+    }
+
+    /// Parity: GPU ssm_conv_decode_step must match the CPU golden bit-for-bit.
+    ///
+    /// Mirrors the GDN conv shape (kernel=4, channels=8192 is the real size,
+    /// but a smaller channel count keeps the test fast; the arithmetic is
+    /// channel-independent so shape parity holds). Tier-1 (+,·) → bit-exact.
+    /// Note: the kernel computes `out` only; the CPU fn also rolls `hist`, so
+    /// we pass an identical `hist` to both and compare only `out`.
+    #[test]
+    fn gpu_ssm_conv_decode_matches_cpu_golden() {
+        let some_kernel = match ssm_conv_kernel_or_skip() {
+            Some(k) => k,
+            None => return,
+        };
+
+        let channels = 256usize;
+        let conv_kernel = 4usize;
+        let hist_len = channels * (conv_kernel - 1);
+        let weight_len = channels * conv_kernel;
+
+        let mut hist = Vec::with_capacity(hist_len);
+        let mut new_tok = Vec::with_capacity(channels);
+        let mut weight = Vec::with_capacity(weight_len);
+        let mut state: u64 = 0xabcd_0123_4567_89ef;
+        for _ in 0..hist_len {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            hist.push(((state >> 33) as f32) / ((u32::MAX) as f32) * 2.0 - 1.0);
+        }
+        for _ in 0..channels {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            new_tok.push(((state >> 33) as f32) / ((u32::MAX) as f32) * 2.0 - 1.0);
+        }
+        for _ in 0..weight_len {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            weight.push(((state >> 33) as f32) / ((u32::MAX) as f32) * 2.0 - 1.0);
+        }
+
+        // CPU golden (mutates its own hist copy; we only read `out`).
+        let mut cpu_hist = hist.clone();
+        let mut cpu_out = vec![0.0f32; channels];
+        ssm_conv_decode_step(&mut cpu_out, &mut cpu_hist, &new_tok, &weight, conv_kernel, channels);
+
+        // GPU (compute-only; hist unchanged).
+        let gpu_out =
+            gpu_ssm_conv_decode_step(&some_kernel, &hist, &new_tok, &weight, conv_kernel, channels, 256)
+                .expect("gpu ssm_conv");
+
+        // Tier 1: bit-exact parity.
+        assert_bit_exact(&gpu_out, &cpu_out, "ssm_conv");
+    }
+
+    /// Build the gdn_decode kernel, or skip if no GPU is available.
+    fn gdn_decode_kernel_or_skip() -> Option<Kernel> {
+        if crate::Cuda::init().is_err() {
+            eprintln!("gdn_decode kernel skipped (no usable CUDA device)");
+            return None;
+        }
+        match Kernel::load(GDN_DECODE_KERNEL_SRC, "gdn_decode_step", ARCH_BLACKWELL_5080) {
+            Ok(k) => Some(k),
+            Err(e) => {
+                eprintln!("gdn_decode kernel skipped (no GPU / compile failed): {e}");
+                None
+            }
+        }
+    }
+
+    /// Parity: GPU gdn_decode_step must match the CPU golden.
+    ///
+    /// Mirrors the GDN head shape (num_v_heads=16, head_dim=128 is the real
+    /// per-head size; num_q/k_heads=16). Uses a tame input range so the
+    /// `exp(g)` decay stays well-conditioned. Tier-2 (expf in the decay) →
+    /// small tolerance. The fn mutates `state` in place on both paths, so we
+    /// compare both `state` and `out_attn`.
+    #[test]
+    fn gpu_gdn_decode_matches_cpu_golden() {
+        let some_kernel = match gdn_decode_kernel_or_skip() {
+            Some(k) => k,
+            None => return,
+        };
+
+        let num_v_heads = 16usize;
+        let num_q_heads = 16usize;
+        let num_k_heads = 16usize;
+        let head_dim = 128usize;
+        let hd2 = head_dim * head_dim;
+
+        let mut state: Vec<f32> = Vec::with_capacity(num_v_heads * hd2);
+        let mut q = Vec::with_capacity(num_q_heads * head_dim);
+        let mut k = Vec::with_capacity(num_k_heads * head_dim);
+        let mut v = Vec::with_capacity(num_v_heads * head_dim);
+        let mut g = Vec::with_capacity(num_v_heads);
+        let mut beta = Vec::with_capacity(num_v_heads);
+        let mut rs: u64 = 0x1122_3344_5566_7788;
+        let mut nd = || {
+            rs = rs.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((rs >> 33) as f32) / ((u32::MAX) as f32) * 0.4 - 0.2 // tame [-0.2, 0.2]
+        };
+        for _ in 0..(num_v_heads * hd2) {
+            state.push(nd());
+        }
+        for _ in 0..(num_q_heads * head_dim) {
+            q.push(nd());
+        }
+        for _ in 0..(num_k_heads * head_dim) {
+            k.push(nd());
+        }
+        for _ in 0..(num_v_heads * head_dim) {
+            v.push(nd());
+        }
+        for _ in 0..num_v_heads {
+            // g negative-ish (decay < 1) keeps exp(g) in a sane range.
+            g.push(-0.5 + nd() * 0.2);
+            beta.push(nd() * 2.0);
+        }
+
+        // CPU golden.
+        let mut cpu_state = state.clone();
+        let mut cpu_out = vec![0.0f32; num_v_heads * head_dim];
+        gdn_decode_step(
+            &mut cpu_out,
+            &mut cpu_state,
+            &q,
+            &k,
+            &v,
+            &g,
+            &beta,
+            num_q_heads,
+            num_k_heads,
+            num_v_heads,
+            head_dim,
+        );
+
+        // GPU (mutates its own state copy + returns out).
+        let mut gpu_state = state.clone();
+        let gpu_out = gpu_gdn_decode_step(
+            &some_kernel,
+            &mut gpu_state,
+            &q,
+            &k,
+            &v,
+            &g,
+            &beta,
+            num_q_heads,
+            num_k_heads,
+            num_v_heads,
+            head_dim,
+        )
+        .expect("gpu gdn");
+
+        for (i, (&a, &b)) in cpu_out.iter().zip(gpu_out.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-4 + 1e-4 * a.abs(),
+                "out[{i}]: cpu {a} vs gpu {b}"
+            );
+        }
+        for (i, (&a, &b)) in cpu_state.iter().zip(gpu_state.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-4 + 1e-4 * a.abs(),
+                "state[{i}]: cpu {a} vs gpu {b}"
+            );
+        }
     }
 
     /// Build the gdn_l2_norm kernel, or skip if no GPU is available.
