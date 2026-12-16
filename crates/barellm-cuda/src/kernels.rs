@@ -986,6 +986,102 @@ pub fn gpu_softplus(kernel: &Kernel, x: &[f32], block_dim: u32) -> Result<Vec<f3
     gpu_unary_activation(kernel, x, block_dim, "gpu_softplus")
 }
 
+/// Rotary position embedding kernel source (parity with `apply_rotary`).
+///
+/// Non-interleaved pairs `(i, i+half)` for `i in [0, half)`, where
+/// `half = rope_dim/2` (32 for Qwen4's rope_dim 64):
+/// `out[i] = x[i]*cos(θᵢ) - x[i+half]*sin(θᵢ)`,
+/// `out[i+half] = x[i+half]*cos(θᵢ) + x[i]*sin(θᵢ)`. Dims `>= rope_dim`
+/// (e.g. a 256-dim head's dims 64..256) pass through unchanged.
+///
+/// TIER 2 (tolerance): the rotation needs `sincosf`, and the GPU libm does not
+/// bit-match the CPU's `sin_cos` (angles can be large — position up to seq_len
+/// times inv_freq — so sin/cos argument reduction differs at the ULP level).
+/// `-fmad=false` applies so the `x*cos - y*sin` is NOT contracted (a fused
+/// FMA would round differently). One block per head-vector; each thread owns
+/// one pair index and writes both elements; threads with `i >= half` copy the
+/// pass-through tail.
+pub const APPLY_ROTARY_KERNEL_SRC: &str = r#"
+extern "C" __global__ void apply_rotary(
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    const float* __restrict__ angles,
+    int head_dim,
+    int half)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= head_dim) return;
+    if (i < half) {
+        float s, c;
+        sincosf(angles[i], &s, &c);
+        float a = x[i];
+        float b = x[i + half];
+        // Separate mul/sub — no FMA contraction (-fmad=false).
+        out[i] = a * c - b * s;
+        out[i + half] = b * c + a * s;
+    } else {
+        // Pass-through tail (dims >= rope_dim).
+        out[i] = x[i];
+    }
+}
+"#;
+
+/// GPU apply_rotary (Tier 2, tolerance). Parity-tested below.
+///
+/// `x` is one head vector of length `head_dim`; `angles` has length `half`
+/// (the per-frequency rotation angles, caller-computed via `mrope_angles` or
+/// the plain indexer path). Launches one block per head vector with
+/// `head_dim` threads (each owns pair index `i`; threads `>= half` copy the
+/// tail).
+pub fn gpu_apply_rotary(
+    kernel: &Kernel,
+    x: &[f32],
+    angles: &[f32],
+    block_dim: u32,
+) -> Result<Vec<f32>, CudaError> {
+    let head_dim = x.len();
+    let half = angles.len();
+    assert!(head_dim >= half * 2, "gpu_apply_rotary: head_dim < rope_dim");
+    if head_dim == 0 {
+        return Ok(vec![]);
+    }
+
+    let dx = DeviceBuf::new(head_dim)?;
+    let dang = DeviceBuf::new(half)?;
+    let dout = DeviceBuf::new(head_dim)?;
+    dx.upload(x)?;
+    dang.upload(angles)?;
+
+    let mut ax: CUdeviceptr = dx.as_ptr();
+    let mut aout: CUdeviceptr = dout.as_ptr();
+    let mut aang: CUdeviceptr = dang.as_ptr();
+    let mut ahd: i32 = head_dim as i32;
+    let mut ahalf: i32 = half as i32;
+    let arg_ptrs: [*mut std::ffi::c_void; 5] = [
+        &mut ax as *mut CUdeviceptr as *mut _,
+        &mut aout as *mut CUdeviceptr as *mut _,
+        &mut aang as *mut CUdeviceptr as *mut _,
+        &mut ahd as *mut i32 as *mut _,
+        &mut ahalf as *mut i32 as *mut _,
+    ];
+    // One block, head_dim threads (covers all pairs + tail).
+    let grid_x = ((head_dim as u32) + block_dim - 1) / block_dim;
+    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError {
+            code: last,
+            message: "cudaGetLastError after launch".into(),
+            context: "gpu_apply_rotary",
+        });
+    }
+    crate::device::device_sync()?;
+
+    let mut out = vec![0.0f32; head_dim];
+    dout.download(&mut out)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -993,6 +1089,7 @@ mod tests {
     use barellm_core::ops::gdn::gdn_l2_norm;
     use barellm_core::ops::matmul::matvec_f32;
     use barellm_core::ops::rmsnorm::{rms_norm_col3d, rmsnorm_1pw, rmsnorm_gated, rmsnorm_plain};
+    use barellm_core::ops::rope::{apply_rotary, inv_freq, mrope_angles};
     use barellm_core::ops::softmax::softmax;
 
     /// Build the rmsnorm kernel, or skip if no GPU is available.
@@ -1498,6 +1595,37 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         // real bug (e.g. flipping the 20.0 threshold to >= shifts whole rows
         // by ~1.0 absolute) blows past any small relative budget.
         assert_parity_rel(&gpu, &cpu, 1e-5, "softplus");
+    }
+
+    /// Parity (Tier 2): GPU apply_rotary must match `rope::apply_rotary`
+    /// within a tight budget. The rotation needs `sincos`, and the GPU libm
+    /// does not bit-match the CPU for large angles (M-RoPE positions times
+    /// inv_freq reach seq_len-scale arguments, where sin/cos argument
+    /// reduction differs at the ULP level). Uses the REAL Qwen4 constants
+    /// (theta 1e7, rope_dim 64, sections [11,11,10]) and a 256-dim head so
+    /// the pass-through tail (dims 64..256) is exercised alongside the 32
+    /// rotated pairs. Angles are taken at a non-zero position (identity at 0
+    /// would hide the math); budget 4 ULP leaves margin over the ~2-ULP
+    /// sincos gap composed with the two multiplies.
+    #[test]
+    fn gpu_apply_rotary_matches_cpu_golden() {
+        let k = match kernel_from_src(APPLY_ROTARY_KERNEL_SRC, "apply_rotary") {
+            Some(k) => k,
+            None => return,
+        };
+        use barellm_core::model::qwen4::{MROPE_SECTIONS, THETA};
+        let head_dim = 256usize; // Qwen4 QSA head; dims >= rope_dim pass through.
+        let pos = 42i32; // a real decode-step position (non-zero exercises the math).
+        let inv = inv_freq(THETA, 64);
+        assert_eq!(inv.len(), 32);
+        let angles = mrope_angles(&inv, &[pos; 3], &MROPE_SECTIONS);
+        assert_eq!(angles.len(), 32);
+
+        let x = lcg_range(head_dim, 1.0, 0x40f9_0000_0000_000a);
+        let mut cpu = vec![0.0f32; head_dim];
+        apply_rotary(&mut cpu, &x, &angles);
+        let gpu = gpu_apply_rotary(&k, &x, &angles, 256).expect("gpu apply_rotary");
+        assert_parity_ulp(&gpu, &cpu, 4, "apply_rotary");
     }
 
     /// Diagnostic (not a parity gate): does the GPU's `expf`/`logf`/`sqrtf`
