@@ -4,3 +4,4 @@
 *.gguf
 *.gguf.part
 __pycache__/
+.vscode/
