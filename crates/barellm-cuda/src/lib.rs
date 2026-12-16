@@ -22,6 +22,7 @@
 //!   does NOT run a model — it only queries the device, so it's safe.
 //! - Zero external dependencies. `Cargo.lock` gains only this workspace crate.
 
+pub mod composites;
 pub mod device;
 pub mod expert_source;
 pub mod kernels;

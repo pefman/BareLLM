@@ -587,6 +587,93 @@ pub fn gpu_matvec_f32(
     Ok(y)
 }
 
+/// Row-major matmul kernel source (parity with `matmul_f32`):
+/// `C = A·B` with `A: (m×k)`, `B: (k×n)`, `C: (m×n)`, row-major flat buffers.
+///
+/// Tier-1 bit-exact: only `+`,`*` (ascending-k accumulation per output
+/// element), so under `-fmad=false` the GPU rounding matches the CPU golden
+/// exactly. One thread per output element `(i,j)`; serial ascending-k dot.
+/// Mirrors the matvec kernel's structure, generalised to a column dimension.
+pub const MATMUL_KERNEL_SRC: &str = r#"
+extern "C" __global__ void matmul_f32(
+    const float* __restrict__ A,
+    const float* __restrict__ B,
+    float* __restrict__ C,
+    int m,
+    int k,
+    int n)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = m * n;
+    if (idx >= total) return;
+    int i = idx / n;
+    int j = idx % n;
+    const float* arow = A + (size_t)i * (size_t)k;
+    float acc = 0.0f;
+    for (int kk = 0; kk < k; ++kk) {
+        acc += arow[kk] * B[(size_t)kk * (size_t)n + (size_t)j];
+    }
+    C[(size_t)i * (size_t)n + (size_t)j] = acc;
+}
+"#;
+
+/// GPU matmul_f32: upload A/B, run one-thread-per-element kernel, download C.
+///
+/// Parity-tested against `barellm_core::ops::matmul::matmul_f32` below.
+/// `C[m,n] = A[m,k]·B[k,n]`; launches `ceil(m·n / block_dim)` blocks.
+pub fn gpu_matmul_f32(
+    kernel: &Kernel,
+    a: &[f32],
+    m: usize,
+    k: usize,
+    b: &[f32],
+    n: usize,
+    block_dim: u32,
+) -> Result<Vec<f32>, CudaError> {
+    assert_eq!(a.len(), m * k, "gpu_matmul: A length");
+    assert_eq!(b.len(), k * n, "gpu_matmul: B length");
+    let total = m * n;
+    if total == 0 {
+        return Ok(vec![]);
+    }
+
+    let da = DeviceBuf::new(m * k)?;
+    let db = DeviceBuf::new(k * n)?;
+    let dc = DeviceBuf::new(total)?;
+    da.upload(a)?;
+    db.upload(b)?;
+
+    let mut aa: CUdeviceptr = da.as_ptr();
+    let mut ab: CUdeviceptr = db.as_ptr();
+    let mut ac: CUdeviceptr = dc.as_ptr();
+    let mut am: i32 = m as i32;
+    let mut ak: i32 = k as i32;
+    let mut an: i32 = n as i32;
+    let arg_ptrs: [*mut std::ffi::c_void; 6] = [
+        &mut aa as *mut CUdeviceptr as *mut _,
+        &mut ab as *mut CUdeviceptr as *mut _,
+        &mut ac as *mut CUdeviceptr as *mut _,
+        &mut am as *mut i32 as *mut _,
+        &mut ak as *mut i32 as *mut _,
+        &mut an as *mut i32 as *mut _,
+    ];
+    let grid_x = ((total as u32) + block_dim - 1) / block_dim;
+    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError {
+            code: last,
+            message: "cudaGetLastError after launch".into(),
+            context: "gpu_matmul_f32",
+        });
+    }
+    crate::device::device_sync()?;
+
+    let mut c = vec![0.0f32; total];
+    dc.download(&mut c)?;
+    Ok(c)
+}
+
 /// GDN L2 (RMS) norm kernel source (parity with `gdn_l2_norm`).
 ///
 /// Per contiguous row of length `n`:
@@ -1196,7 +1283,7 @@ mod tests {
     use super::*;
     use barellm_core::ops::act::{sigmoid_into, silu, softplus, swiglu_split};
     use barellm_core::ops::gdn::gdn_l2_norm;
-    use barellm_core::ops::matmul::matvec_f32;
+    use barellm_core::ops::matmul::{matmul_f32, matvec_f32};
     use barellm_core::ops::rmsnorm::{rms_norm_col3d, rmsnorm_1pw, rmsnorm_gated, rmsnorm_plain};
     use barellm_core::ops::rope::{apply_rotary, inv_freq, mrope_angles};
     use barellm_core::ops::softmax::softmax;
@@ -1420,6 +1507,58 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
 
         // Tier 1: bit-exact parity.
         assert_bit_exact(&gpu_out, &cpu_out, "matvec");
+    }
+
+    /// Build the matmul kernel, or skip if no GPU is available.
+    fn matmul_kernel_or_skip() -> Option<Kernel> {
+        if crate::Cuda::init().is_err() {
+            eprintln!("matmul kernel skipped (no usable CUDA device)");
+            return None;
+        }
+        match Kernel::load(MATMUL_KERNEL_SRC, "matmul_f32", ARCH_BLACKWELL_5080) {
+            Ok(k) => Some(k),
+            Err(e) => {
+                eprintln!("matmul kernel skipped (no GPU / compile failed): {e}");
+                None
+            }
+        }
+    }
+
+    /// Parity: GPU matmul_f32 must match the CPU golden bit-for-bit.
+    ///
+    /// Shape mirrors an `hc_mix`-style projection (m×k · k×n with small n),
+    /// deterministic LCG inputs. Tier-1 (+,· only) → bit-exact.
+    #[test]
+    fn gpu_matmul_matches_cpu_golden() {
+        let some_kernel = match matmul_kernel_or_skip() {
+            Some(k) => k,
+            None => return,
+        };
+
+        let m = 64usize;
+        let k = 128usize;
+        let n = 8usize; // small column count, like hc_lr / hc
+        let mut a = Vec::with_capacity(m * k);
+        let mut b = Vec::with_capacity(k * n);
+        let mut state: u64 = 0xdead_beef_cafe_1234;
+        for _ in 0..(m * k) {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            a.push(((state >> 33) as f32) / ((u32::MAX) as f32) * 2.0 - 1.0);
+        }
+        for _ in 0..(k * n) {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            b.push(((state >> 33) as f32) / ((u32::MAX) as f32) * 2.0 - 1.0);
+        }
+
+        // CPU golden.
+        let mut cpu_out = vec![0.0f32; m * n];
+        matmul_f32(&a, m, k, &b, n, &mut cpu_out);
+
+        // GPU.
+        let gpu_out = gpu_matmul_f32(&some_kernel, &a, m, k, &b, n, 256).expect("gpu matmul");
+
+        // Tier 1: bit-exact parity.
+        assert_bit_exact(&gpu_out, &cpu_out, "matmul");
     }
 
     /// Build the gdn_l2_norm kernel, or skip if no GPU is available.
