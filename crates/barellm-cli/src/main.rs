@@ -10,10 +10,12 @@
 //! builds on this entrypoint in a later phase.
 
 mod json;
+mod server;
 
 use std::env;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use barellm_gguf::read_kv_file;
 use barellm_gguf::reader::{GgufValue, Reader};
@@ -35,6 +37,8 @@ Commands:
                                        Cross-check tokenizer against a fixture
   gen <shard1.gguf> <prompt> [--max-tokens N] [--seed N] [--temp T]
                                        Greedy/temperature decode (CPU reference)
+  serve <shard1.gguf> [--host H] [--port P] [--model ID]
+                                       OpenAI-compatible /v1 HTTP server
 
 Options:
   -h, --help       Print this help
@@ -324,7 +328,10 @@ fn discover_shards(shard1: &str) -> Vec<String> {
 /// categorical sampling over the logits with a seeded xorshift RNG. Returns
 /// the chosen token id. Determinism: greedy scans ascending with strict `<`
 /// (lower index wins ties); the RNG is a fixed-seed xorshift64star.
-fn sample_next(logits: &[f32], temp: f32, seed: &mut u64) -> u32 {
+///
+/// `pub(crate)` so the `serve` HTTP server (server.rs) reuses the exact same
+/// sampling core as `gen` (plan Stage 2: one core powers all endpoints).
+pub(crate) fn sample_next(logits: &[f32], temp: f32, seed: &mut u64) -> u32 {
     if temp <= 0.0 {
         // Greedy argmax: strict `>` so the lowest index wins ties.
         let mut best = 0usize;
@@ -560,6 +567,102 @@ fn gen_cmd(args: &[String]) -> i32 {
     0
 }
 
+/// `serve --help` usage.
+const SERVE_USAGE: &str = "\
+usage: barellm serve <shard1.gguf> [--host H] [--port P] [--model ID]
+
+  <shard1.gguf>   path to the first GGUF shard (siblings are auto-discovered)
+
+Options:
+  --host H        bind address (default 127.0.0.1)
+  --port P        bind port (default 8080)
+  --model ID      model id advertised by /v1/models (default: shard file stem)
+
+Endpoints (OpenAI-compatible):
+  GET  /health
+  GET  /v1/models
+  POST /v1/chat/completions   (stream: true -> SSE)
+  POST /v1/completions
+
+NOTE: loading the model resident weights and the first decode are expensive
+and this box shares its GPU with basalt/Strata. Server start is a deliberate
+action; it does NOT launch inference until a client sends a request.
+";
+
+/// `serve <shard1.gguf> [--host H] [--port P] [--model ID]` — the OpenAI-
+/// compatible HTTP server (Stage 2). Loads the model + vocab ONCE, then serves
+/// `/v1/*` requests over a zero-dependency std::net HTTP/1.1 server. The
+/// trunk streams per-block during decode, so RAM stays bounded.
+fn serve_cmd(args: &[String]) -> i32 {
+    let Some((shard1, rest)) = args.split_first() else {
+        eprintln!("barellm serve: missing <shard1.gguf>");
+        eprint!("{SERVE_USAGE}");
+        return 1;
+    };
+
+    let mut host = "127.0.0.1".to_string();
+    let mut port: u16 = 8080;
+    let mut model_id: Option<String> = None;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--host" => match rest.get(i + 1) {
+                Some(h) => { host = h.clone(); i += 2; }
+                None => { eprintln!("barellm serve: --host needs a value"); return 1; }
+            },
+            "--port" => match rest.get(i + 1).and_then(|s| s.parse().ok()) {
+                Some(p) => { port = p; i += 2; }
+                None => { eprintln!("barellm serve: --port needs a number"); return 1; }
+            },
+            "--model" => match rest.get(i + 1) {
+                Some(m) => { model_id = Some(m.clone()); i += 2; }
+                None => { eprintln!("barellm serve: --model needs a value"); return 1; }
+            },
+            "-h" | "--help" => { print!("{SERVE_USAGE}"); return 0; }
+            other if other.starts_with("--") => {
+                eprintln!("barellm serve: unknown option '{other}'");
+                eprint!("{SERVE_USAGE}");
+                return 1;
+            }
+            other => { eprintln!("barellm serve: unexpected argument '{other}'"); return 1; }
+        }
+    }
+
+    // Default model id: the shard-1 file stem (e.g. "Qwen4-35B-A3B-BF16").
+    let model_id = model_id.unwrap_or_else(|| {
+        Path::new(shard1)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "qwen4".to_string())
+    });
+
+    // Load the model + vocab ONCE (expensive); share across requests.
+    let shards = discover_shards(shard1);
+    eprintln!("barellm serve: loading {} shard(s)…", shards.len());
+    let model = match barellm_gguf::loader::load_model(&shards) {
+        Ok(m) => m,
+        Err(e) => { eprintln!("barellm serve: failed to load model: {e}"); return 1; }
+    };
+    let vocab = match load_vocab(shard1) {
+        Ok(v) => v,
+        Err(e) => { eprintln!("barellm serve: {e}"); return 1; }
+    };
+
+    let engine = Arc::new(server::Engine {
+        model_id,
+        model: Arc::new(model),
+        vocab: Arc::new(vocab),
+    });
+
+    let bind = format!("{host}:{port}");
+    if let Err(e) = server::run(&bind, engine) {
+        eprintln!("barellm serve: server error: {e}");
+        return 1;
+    }
+    0
+}
+
 fn encode_ids_line(vocab: &Vocab, text: &str) -> String {
     vocab
         .encode(text)
@@ -754,6 +857,7 @@ pub fn run(args: &[String]) -> i32 {
         // `tok` shadows a file named `tok` — documented in HELP.
         Some("tok") => tok_cmd(&args[1..]),
         Some("gen") => gen_cmd(&args[1..]),
+        Some("serve") => serve_cmd(&args[1..]),
         Some(arg) if arg.starts_with('-') => {
             eprintln!("barellm: unknown option '{arg}' (try --help)");
             eprint!("{HELP}");

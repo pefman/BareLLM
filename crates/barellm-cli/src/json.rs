@@ -62,6 +62,23 @@ impl Json {
         }
     }
 
+    /// Any numeric value as an f64 (used by the OpenAI server for
+    /// `temperature` and other fractional request fields).
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Json::Num(x) => Some(*x),
+            _ => None,
+        }
+    }
+
+    /// Boolean value.
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
     /// Array of integrals → `Vec<i32>` (token ids). `None` if any element
     /// is missing, non-integral, or out of i32 range.
     pub fn i32_array(&self) -> Option<Vec<i32>> {
