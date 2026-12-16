@@ -1535,10 +1535,175 @@ pub fn gpu_topk(kernel: &Kernel, values: &[f32], k: usize) -> Result<(Vec<f32>, 
     Ok((vals, idx))
 }
 
+/// QSA attention-with-selection kernel (parity with `attention_sel`).
+///
+/// Mirrors `barellm_core::ops::attention::attention_sel`: per (token `t`,
+/// q-head `h`) with `hkv = h / ratio`:
+/// 1. scores `s = (Σ_d q[d]·k[d])·kq_scale + sel[t,s]` (ascending-d dot),
+///    track the row max `m`;
+/// 2. `exps[s] = exp(scores[s] - m)`, `sum = Σ exps` (ascending);
+/// 3. `out[d] = Σ_s (exps[s]/sum)·v[s,d]` (ascending).
+/// A fully-masked row (`m == -inf`) writes zeros.
+///
+/// TIER 2 (tolerance): `expf` in pass 2 (same divergence class as softmax /
+/// sigmoid). One thread per (t, h) doing the three serial passes in the CPU's
+/// ascending order, so the only divergence is `expf`. Under `-fmad=false` the
+/// `+`/`·`/`/` rounding matches. Blocks = `n_q * n_q_heads`, 1 thread each
+/// (the serial softmax reduction is simplest and bit-faithful this way).
+pub const ATTENTION_SEL_KERNEL_SRC: &str = r#"
+extern "C" __global__ void attention_sel(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const float* __restrict__ sel,
+    float* __restrict__ out,
+    int n_q,
+    int n_kv,
+    int n_q_heads,
+    int n_kv_heads,
+    int head_dim,
+    float kq_scale)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = n_q * n_q_heads;
+    if (idx >= total) return;
+    int t = idx / n_q_heads;
+    int h = idx % n_q_heads;
+    int ratio = n_q_heads / n_kv_heads;
+    int hkv = h / ratio;
+    int q_row_len = n_q_heads * head_dim;
+    int kv_row_len = n_kv_heads * head_dim;
+    int q_off = t * q_row_len + h * head_dim;
+    int out_off = t * q_row_len + h * head_dim;
+
+    // Pass 1: scores + max.
+    float m = -INFINITY;
+    for (int s = 0; s < n_kv; ++s) {
+        int k_off = s * kv_row_len + hkv * head_dim;
+        float dot = 0.0f;
+        for (int d = 0; d < head_dim; ++d) {
+            dot += q[q_off + d] * k[k_off + d];
+        }
+        float sc = dot * kq_scale + sel[t * n_kv + s];
+        if (sc > m) m = sc;
+    }
+    if (m == -INFINITY) {
+        for (int d = 0; d < head_dim; ++d) out[out_off + d] = 0.0f;
+        return;
+    }
+
+    // Pass 2: exps + sum (ascending). Recompute scores into a local array.
+    // n_kv can be large; use a stack buffer sized for the model (<= 4096).
+    float scores[4096];
+    float sum = 0.0f;
+    for (int s = 0; s < n_kv; ++s) {
+        int k_off = s * kv_row_len + hkv * head_dim;
+        float dot = 0.0f;
+        for (int d = 0; d < head_dim; ++d) {
+            dot += q[q_off + d] * k[k_off + d];
+        }
+        float sc = dot * kq_scale + sel[t * n_kv + s];
+        float e = expf(sc - m);
+        scores[s] = e;
+        sum += e;
+    }
+
+    // Pass 3: probability-weighted value mix (ascending).
+    for (int d = 0; d < head_dim; ++d) {
+        float acc = 0.0f;
+        for (int s = 0; s < n_kv; ++s) {
+            int v_off = s * kv_row_len + hkv * head_dim + d;
+            acc += (scores[s] / sum) * v[v_off];
+        }
+        out[out_off + d] = acc;
+    }
+}
+"#;
+
+/// GPU attention_sel. Parity-tested against
+/// `barellm_core::ops::attention::attention_sel` below.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_attention_sel(
+    kernel: &Kernel,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    sel: &[f32],
+    n_q: usize,
+    n_kv: usize,
+    n_q_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    kq_scale: f32,
+    block_dim: u32,
+) -> Result<Vec<f32>, CudaError> {
+    let q_row_len = n_q_heads * head_dim;
+    let kv_row_len = n_kv_heads * head_dim;
+    assert_eq!(q.len(), n_q * q_row_len, "gpu_attn: q length");
+    assert_eq!(k.len(), n_kv * kv_row_len, "gpu_attn: k length");
+    assert_eq!(v.len(), k.len(), "gpu_attn: v length == k");
+    assert_eq!(sel.len(), n_q * n_kv, "gpu_attn: sel length");
+    let total = n_q * n_q_heads;
+    if total == 0 {
+        return Ok(vec![]);
+    }
+
+    let dq = DeviceBuf::new(q.len())?;
+    let dk = DeviceBuf::new(k.len())?;
+    let dv = DeviceBuf::new(v.len())?;
+    let dsel = DeviceBuf::new(sel.len())?;
+    let dout = DeviceBuf::new(q.len())?;
+    dq.upload(q)?;
+    dk.upload(k)?;
+    dv.upload(v)?;
+    dsel.upload(sel)?;
+
+    let mut aq: CUdeviceptr = dq.as_ptr();
+    let mut ak: CUdeviceptr = dk.as_ptr();
+    let mut av: CUdeviceptr = dv.as_ptr();
+    let mut asel: CUdeviceptr = dsel.as_ptr();
+    let mut ao: CUdeviceptr = dout.as_ptr();
+    let mut an_q: i32 = n_q as i32;
+    let mut an_kv: i32 = n_kv as i32;
+    let mut aq_h: i32 = n_q_heads as i32;
+    let mut akv_h: i32 = n_kv_heads as i32;
+    let mut ahd: i32 = head_dim as i32;
+    let mut ascale: f32 = kq_scale;
+    let arg_ptrs: [*mut std::ffi::c_void; 11] = [
+        &mut aq as *mut CUdeviceptr as *mut _,
+        &mut ak as *mut CUdeviceptr as *mut _,
+        &mut av as *mut CUdeviceptr as *mut _,
+        &mut asel as *mut CUdeviceptr as *mut _,
+        &mut ao as *mut CUdeviceptr as *mut _,
+        &mut an_q as *mut i32 as *mut _,
+        &mut an_kv as *mut i32 as *mut _,
+        &mut aq_h as *mut i32 as *mut _,
+        &mut akv_h as *mut i32 as *mut _,
+        &mut ahd as *mut i32 as *mut _,
+        &mut ascale as *mut f32 as *mut _,
+    ];
+    let grid_x = ((total as u32) + block_dim - 1) / block_dim;
+    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError {
+            code: last,
+            message: "cudaGetLastError after launch".into(),
+            context: "gpu_attention_sel",
+        });
+    }
+    crate::device::device_sync()?;
+
+    let mut out = vec![0.0f32; q.len()];
+    dout.download(&mut out)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use barellm_core::ops::act::{sigmoid_into, silu, softplus, swiglu_split};
+    use barellm_core::ops::attention::attention_sel;
     use barellm_core::ops::gdn::{gdn_decode_step, gdn_l2_norm};
     use barellm_core::ops::matmul::{matmul_f32, matvec_f32};
     use barellm_core::ops::rmsnorm::{rms_norm_col3d, rmsnorm_1pw, rmsnorm_gated, rmsnorm_plain};
@@ -1994,6 +2159,86 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
                 "state[{i}]: cpu {a} vs gpu {b}"
             );
         }
+    }
+
+    /// Build the gdn_l2_norm kernel, or skip if no GPU is available.
+    fn attention_sel_kernel_or_skip() -> Option<Kernel> {
+        if crate::Cuda::init().is_err() {
+            eprintln!("attention_sel kernel skipped (no usable CUDA device)");
+            return None;
+        }
+        match Kernel::load(ATTENTION_SEL_KERNEL_SRC, "attention_sel", ARCH_BLACKWELL_5080) {
+            Ok(k) => Some(k),
+            Err(e) => {
+                eprintln!("attention_sel kernel skipped (no GPU / compile failed): {e}");
+                None
+            }
+        }
+    }
+
+    /// Parity: GPU attention_sel must match the CPU golden.
+    ///
+    /// Mirrors a QSA decode shape (single token, several q/kv heads, real
+    /// head_dim) with a tame input range and a partially-masked selection row.
+    /// Tier-2 (expf softmax) -> small tolerance. Also checks the fully-masked
+    /// row writes exact zeros.
+    #[test]
+    fn gpu_attention_sel_matches_cpu_golden() {
+        let some_kernel = match attention_sel_kernel_or_skip() {
+            Some(k) => k,
+            None => return,
+        };
+
+        let n_q = 1usize;
+        let n_kv = 8usize;
+        let n_q_heads = 4usize;
+        let n_kv_heads = 2usize; // ratio 2
+        let head_dim = 64usize;
+        let kq_scale = 0.125f32;
+
+        let q_row_len = n_q_heads * head_dim;
+        let kv_row_len = n_kv_heads * head_dim;
+
+        let mut rs: u64 = 0x9a8b_7c6d_5e4f_3021;
+        let mut nd = || {
+            rs = rs.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((rs >> 33) as f32) / ((u32::MAX) as f32) * 0.6 - 0.3 // tame [-0.3, 0.3]
+        };
+        let q: Vec<f32> = (0..n_q * q_row_len).map(|_| nd()).collect();
+        let k: Vec<f32> = (0..n_kv * kv_row_len).map(|_| nd()).collect();
+        let v: Vec<f32> = (0..n_kv * kv_row_len).map(|_| nd()).collect();
+        // Partially masked: keep cells 0..5, mask 6,7 with -inf.
+        let sel: Vec<f32> = (0..n_q * n_kv).map(|i| if i < 6 { 0.0 } else { f32::NEG_INFINITY }).collect();
+
+        let mut cpu_out = vec![0.0f32; n_q * q_row_len];
+        attention_sel(
+            &mut cpu_out, &q, &k, &v, &sel, n_q, n_kv, n_q_heads, n_kv_heads, head_dim, kq_scale,
+        );
+
+        let gpu_out = gpu_attention_sel(
+            &some_kernel, &q, &k, &v, &sel, n_q, n_kv, n_q_heads, n_kv_heads, head_dim, kq_scale, 256,
+        )
+        .expect("gpu attention_sel");
+
+        for (i, (&a, &b)) in cpu_out.iter().zip(gpu_out.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-5 + 1e-5 * a.abs(),
+                "out[{i}]: cpu {a} vs gpu {b}"
+            );
+        }
+
+        // Fully-masked row -> exact zeros (sel all -inf).
+        let sel_masked = vec![f32::NEG_INFINITY; n_q * n_kv];
+        let mut cpu_zero = vec![7.0f32; n_q * q_row_len];
+        attention_sel(
+            &mut cpu_zero, &q, &k, &v, &sel_masked, n_q, n_kv, n_q_heads, n_kv_heads, head_dim, kq_scale,
+        );
+        let gpu_zero = gpu_attention_sel(
+            &some_kernel, &q, &k, &v, &sel_masked, n_q, n_kv, n_q_heads, n_kv_heads, head_dim, kq_scale, 256,
+        )
+        .expect("gpu attention_sel masked");
+        assert_eq!(cpu_zero, vec![0.0; n_q * q_row_len]);
+        assert_eq!(gpu_zero, vec![0.0; n_q * q_row_len]);
     }
 
     /// Build the gdn_l2_norm kernel, or skip if no GPU is available.
