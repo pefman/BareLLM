@@ -507,6 +507,114 @@ pub fn gpu_swiglu_split(
     Ok(out)
 }
 
+/// Softmax kernel source (parity with `softmax`).
+///
+/// `out_i = exp(x_i - max) / Σ exp(x - max)`, where `max` is the row maximum
+/// (CPU golden: `barellm-core::ops::softmax::softmax`). The max-subtraction
+/// keeps `exp` in range (no overflow), and the reduction order matters: the CPU
+/// sums `e_i` in ascending index order, so the kernel's thread 0 accumulates
+/// `sum` ascending into shared memory instead of a tree reduction (tree would
+/// round differently).
+///
+/// TIER 2 (tolerance): `expf` does not bit-match the CPU libm (probe: up to
+/// 2 ULP), and the divergence composes through the division, so parity is
+/// asserted within a small ULP budget. `-fmad=false` still applies so the
+/// `1.0 + e`-style adds and the final divide are not contracted. One block per
+/// row (grid = number of rows); thread 0 does the serial max and sum.
+pub const SOFTMAX_KERNEL_SRC: &str = r#"
+extern "C" __global__ void softmax(
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int n,
+    int rows)
+{
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    const float* xr = x + (size_t)row * (size_t)n;
+    float* orow = out + (size_t)row * (size_t)n;
+
+    // Static shared: the row's max and sum scalars (no dynamic smem needed).
+    __shared__ float max_sh;
+    __shared__ float sum_sh;
+
+    // Thread 0: serial max scan in ascending order (matches the CPU golden).
+    if (threadIdx.x == 0) {
+        float m = xr[0];
+        for (int i = 1; i < n; ++i) {
+            if (xr[i] > m) m = xr[i];
+        }
+        max_sh = m;
+    }
+    __syncthreads();
+    float mx = max_sh;
+
+    // Thread 0: e_i = exp(x_i - max) into out, then ascending sum (matches the
+    // CPU golden's two loops: exp-then-sum in index order, then divide).
+    if (threadIdx.x == 0) {
+        float sum = 0.0f;
+        for (int i = 0; i < n; ++i) {
+            float e = expf(xr[i] - mx);
+            orow[i] = e;
+            sum += e;
+        }
+        sum_sh = sum;
+    }
+    __syncthreads();
+    float sum = sum_sh;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        orow[i] = orow[i] / sum;
+    }
+}
+"#;
+
+/// GPU softmax: upload x, run one-block-per-row kernel, download out.
+///
+/// Parity-tested against `barellm_core::ops::softmax::softmax` (Tier 2, ULP
+/// tolerance) below. Row-major: `n` columns, `rows = x.len()/n` rows, each
+/// softmaxed independently. Launches `rows` blocks of `block_dim` threads.
+pub fn gpu_softmax(
+    kernel: &Kernel,
+    x: &[f32],
+    n: usize,
+    block_dim: u32,
+) -> Result<Vec<f32>, CudaError> {
+    assert!(n > 0, "gpu_softmax: n > 0");
+    assert_eq!(x.len() % n, 0, "gpu_softmax: x multiple of n");
+    let rows = x.len() / n;
+    if x.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let dx = DeviceBuf::new(x.len())?;
+    let dout = DeviceBuf::new(x.len())?;
+    dx.upload(x)?;
+
+    let mut ax: CUdeviceptr = dx.as_ptr();
+    let mut aout: CUdeviceptr = dout.as_ptr();
+    let mut an: i32 = n as i32;
+    let mut arows: i32 = rows as i32;
+    let arg_ptrs: [*mut std::ffi::c_void; 4] = [
+        &mut ax as *mut CUdeviceptr as *mut _,
+        &mut aout as *mut CUdeviceptr as *mut _,
+        &mut an as *mut i32 as *mut _,
+        &mut arows as *mut i32 as *mut _,
+    ];
+    kernel.launch((rows as u32, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError {
+            code: last,
+            message: "cudaGetLastError after launch".into(),
+            context: "gpu_softmax",
+        });
+    }
+    crate::device::device_sync()?;
+
+    let mut out = vec![0.0f32; x.len()];
+    dout.download(&mut out)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -514,6 +622,7 @@ mod tests {
     use barellm_core::ops::gdn::gdn_l2_norm;
     use barellm_core::ops::matmul::matvec_f32;
     use barellm_core::ops::rmsnorm::rmsnorm_1pw;
+    use barellm_core::ops::softmax::softmax;
 
     /// Build the rmsnorm kernel, or skip if no GPU is available.
     ///
@@ -774,6 +883,85 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         // self-referential) so the test fails loudly if divergence ever grows
         // beyond expected libm noise — that would signal a real bug.
         assert_parity_ulp(&gpu_out, &cpu_out, 4, "swiglu");
+    }
+
+    /// Build the softmax kernel, or skip if no GPU is available.
+    fn softmax_kernel_or_skip() -> Option<Kernel> {
+        if crate::Cuda::init().is_err() {
+            eprintln!("softmax kernel skipped (no usable CUDA device)");
+            return None;
+        }
+        match Kernel::load(SOFTMAX_KERNEL_SRC, "softmax", ARCH_BLACKWELL_5080) {
+            Ok(k) => Some(k),
+            Err(e) => {
+                eprintln!("softmax kernel skipped (no GPU / compile failed): {e}");
+                None
+            }
+        }
+    }
+
+    /// Parity (Tier 2): GPU softmax must match the CPU golden within a tight
+    /// ULP budget.
+    ///
+    /// Shapes mirror the two real softmax use sites: attention scores (long
+    /// rows, e.g. head_dim-scaled dot products over a KV sequence) and the MoE
+    /// router softmax (256 expert logits). Inputs span a wide range including a
+    /// dominant row (attention-sharpening case) and uniform rows (router tie),
+    /// because exp divergence behaves differently at different magnitudes.
+    ///
+    /// The divergence budget: each output composes up to 2 ULP of exp
+    /// divergence (the probe's measured expf gap) through one division; the
+    /// observed max is below 4 ULP, budget 4 keeps a margin while still
+    /// failing loudly on a real logic bug (tree-order sum, missing max-
+    /// subtract, wrong arg order).
+    #[test]
+    fn gpu_softmax_matches_cpu_golden() {
+        let some_kernel = match softmax_kernel_or_skip() {
+            Some(k) => k,
+            None => return,
+        };
+
+        // Realistic per-row widths: small/medium attention rows, the MoE
+        // router shape (256 logits), and a tiny row. Two extra edge rows
+        // (n=32): uniform (router tie) and one-dominant (attention sharpening;
+        // exp(x - max) underflows for the non-dominant lanes).
+        let row_ns: Vec<usize> = vec![8, 64, 256, 4, 32, 32];
+        let mut x = Vec::new();
+        let mut state: u64 = 0xc0de_c0de_1234_5678;
+        let mut next_u = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) as f32) / ((u32::MAX) as f32)
+        };
+        for &n in &row_ns {
+            match n {
+                8 => for _ in 0..n { let t = next_u(); x.push(-2.0 + t * 4.0); },   // [-2, 2]
+                64 => for _ in 0..n { let t = next_u(); x.push(-6.0 + t * 12.0); }, // [-6, 6]
+                256 => for _ in 0..n { let t = next_u(); x.push(-3.0 + t * 6.0); }, // router logits
+                4 => for _ in 0..n { let t = next_u(); x.push(-1.0 + t * 2.0); },
+                32 => { /* uniform + dominant rows written below */ }
+                _ => unreachable!(),
+            }
+        }
+        let mut idx = 8 + 64 + 256 + 4;
+        x.extend(std::iter::repeat_n(0.0f32, 32)); // uniform row (all equal)
+        idx += 32;
+        for j in 0..32 {
+            x.push(if j == 7 { 40.0 } else { 0.0 }); // dominant row
+        }
+        assert_eq!(x.len(), idx + 32);
+
+        // CPU + GPU, per row (widths differ, so one launch per row; the
+        // kernel takes a single n per call).
+        let mut off = 0;
+        for &n in &row_ns {
+            let seg = &x[off..off + n];
+            let mut cpu = vec![0.0f32; n];
+            softmax(&mut cpu, seg);
+            let gpu = gpu_softmax(&some_kernel, seg, n, 128).expect("gpu softmax");
+            // Tier 2: tolerance parity with the documented budget.
+            assert_parity_ulp(&gpu, &cpu, 4, "softmax");
+            off += n;
+        }
     }
 
     /// Diagnostic (not a parity gate): does the GPU's `expf`/`logf`/`sqrtf`
