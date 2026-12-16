@@ -285,9 +285,9 @@ fn shard_index_of(name: &str) -> Option<u32> {
 
 fn discover_shards(shard1: &str) -> Vec<String> {
     let p = Path::new(shard1);
-    let Some(dir) = p.parent() else {
-        return vec![shard1.to_string()];
-    };
+    // A bare relative filename has an empty parent; read_dir("") would fail,
+    // so fall back to the current directory.
+    let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let fname = match p.file_name().and_then(|s| s.to_str()) {
         Some(s) => s,
         None => return vec![shard1.to_string()],

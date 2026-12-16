@@ -22,11 +22,14 @@ wins (it was read from the real shards; the plan was the hypothesis).
   number in a header comment (see `crates/barellm-gguf/src/reader.rs`) — keep
   that convention when porting.
 - **Never launch a BareLLM LLM run on this dev box without asking first.**
-  The agent itself runs on a local "basalt" model sharing the dev box GPU with
-  the user's Strata stack. Launching another LLM needs the user to turn basalt
-  off. User verbatim: *"we cannot launch th[e] llm here before i turn off the
-  basalt im running that is powering you. so you [will] have to ask me to turn
-  that off and what testing i should do."* When a GPU test is due:
+  `barellm gen` on the real shards is such a run — and it re-reads trunk
+  blocks from disk every token, so it is IO-bound and slow, not a quick
+  smoke test. The agent itself runs on a local "basalt" model sharing the
+  dev box GPU with the user's Strata stack. Launching another LLM needs the
+  user to turn basalt off. User verbatim: *"we cannot launch th[e] llm here
+  before i turn off the basalt im running that is powering you. so you
+  [will] have to ask me to turn that off and what testing i should do."*
+  When a GPU test is due:
   1. Ask the user to turn basalt off and agree on the test plan (binary,
      inputs, expected outputs) BEFORE anything is launched.
   2. Only after confirmation, run the agreed test.
@@ -42,7 +45,7 @@ wins (it was read from the real shards; the plan was the hypothesis).
 ## Commands
 
 - `cargo test --workspace` — the gate. CPU-only and safe with basalt on (the
-  gguf suite streams real-shard headers/tables, ~13 s; no LLM launch). Expected
+  gguf suite streams real-shard headers/tables, ~8 s; no LLM launch). Expected
   counts at each phase gate are recorded in that gate's commit message —
   don't trust the README's count. Focus with `cargo test -p <crate> <name>`.
 - `cargo build --release` — must stay zero-warning (every commit message
@@ -72,9 +75,16 @@ wins (it was read from the real shards; the plan was the hypothesis).
 - GGUF tensor offsets are **data-region-relative**: absolute file position =
   header `data offset` + stored offset. Getting this wrong is the classic way
   to read garbage (tested in `crates/barellm-gguf`).
-- `barellm` CLI today: `barellm <model.gguf>` (header inspection) and
-  `barellm tok encode|decode|vocab|checktok <model.gguf> ...` (BPE vocab is
-  streamed from shard-1 KV). The generation loop is not wired yet.
+- `barellm` CLI: `barellm <model.gguf>` (header inspection), `barellm tok
+  encode|decode|vocab|checktok <model.gguf> ...` (BPE vocab streamed from
+  shard-1 KV), and `barellm gen <shard1.gguf> <prompt> [--max-tokens N]
+  [--seed N] [--temp T]` (CPU reference decode; sibling shards are
+  auto-discovered from the `-NNNNN-of-MMMMM` filename suffix).
+- **Decode streams trunk blocks per token**: the full model is ~120 GB BF16
+  (~240 GB as f32) and does not fit in host RAM, so `decode_token` takes a
+  `load_block` closure and keeps only ~one block (~3 GB) + the eager top
+  weights (~4 GB) resident (`barellm-gguf/src/loader.rs`,
+  `barellm-cli/src/main.rs`). Never "simplify" this back to preloading blocks.
 - Commit style: `<crate>: <summary> (todo #N)` with the body recording gate
   evidence (`cargo test --workspace: N passed / 0 failed`, per-crate split,
   warning count).
@@ -84,12 +94,15 @@ wins (it was read from the real shards; the plan was the hypothesis).
 ```
 crates/barellm-core      dtype, tensors, ops (matmul/rmsnorm/rope/topk/softmax +
                          forward-pass ops act/ssm_conv/gdn/qsa/moe/hyperconn/ple),
-                         model config, quant codecs, test_helpers
-crates/barellm-gguf      GGUF reader (reader/kvfile/shards/decode), Qwen4Exp name map
+                         model config (model/qwen4.rs), decode graph
+                         (model/graph.rs), weight-loader contract (model/loader.rs),
+                         quant codecs, test_helpers
+crates/barellm-gguf      GGUF reader (reader/kvfile/shards/decode), Qwen4Exp name
+                         map, weight loaders (loader.rs: LoadedModel + load_block)
 crates/barellm-tok       BPE tokenizer (vocab/unicode/gguf_kv) + generated unicode_data.rs
 crates/barellm-hf        HF checkpoint helpers (MTP key filtering)
 crates/barellm-testkit   shared test helpers (re-exports barellm-core::test_helpers)
-crates/barellm-cli       `barellm` binary: GGUF inspection + tok subcommands
+crates/barellm-cli       `barellm` binary: GGUF inspection + tok + gen subcommands
 docs/                    verified ground truth (gguf/tokenizer writeups, tensors.tsv,
                          chat template)
 tools/                   gguf_header_walk.py, gen_unicode_tables.py, tokenizer_crosscheck.py
@@ -104,3 +117,6 @@ qwen4-rust-engine-plan.md  five-stage engine plan (§9 = oracle)
 - GPU: 1× RTX 5080 16 GB, shared — see basalt rule above.
 - The repo root holds the three real model GGUF shards (~113 GB total,
   gitignored) that the real-shard smoke tests read; watch free disk (~100 GB).
+  It also holds `mtp-Qwen4-35B-A3B-BF16.gguf` (3.7 GB, 32 tensors: the blk.40
+  nextn/MTP head + output head) — a standalone MTP export, NOT part of the
+  3-shard trunk set; `gen` and the loaders expect the `-00001-of-00003` set.

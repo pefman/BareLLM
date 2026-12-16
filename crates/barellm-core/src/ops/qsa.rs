@@ -261,8 +261,21 @@ pub fn build_sel_mask(
     assert!(kpool > 0 && n_kv > 0, "build_sel_mask: kpool/n_kv > 0");
     let n_pool = pool_idxs.len() / kpool;
     assert_eq!(pool_idxs.len(), n_pool * kpool, "build_sel_mask: pool_idxs length");
-    let n_tokens = score.len() / n_pool;
-    assert_eq!(score.len(), n_tokens * n_pool, "build_sel_mask: score length");
+    // n_tokens is the sequence count. For single-sequence decode the score row
+    // has length n_pool (one score per completed pool), so n_tokens = 1; when no
+    // pool has completed yet (n_pool == 0, the first kpool-1 tokens of a
+    // sequence) there are no scores to divide by, so fall back to one token.
+    let n_tokens = if n_pool == 0 {
+        assert!(
+            score.is_empty(),
+            "build_sel_mask: score present with no pools"
+        );
+        1
+    } else {
+        let n = score.len() / n_pool;
+        assert_eq!(score.len(), n * n_pool, "build_sel_mask: score length");
+        n
+    };
     assert_eq!(
         tail_idxs.len(),
         n_tokens * kpool.saturating_sub(1),
@@ -274,12 +287,15 @@ pub fn build_sel_mask(
     for t in 0..n_tokens {
         kept.fill(false);
         // Members of the picked pools (topk clamps k to n_pool, matching
-        // n_top_pool = min(n_pool, indexer_top_k / kpool)).
-        for &p in top_pool_ids(&score[t * n_pool..(t + 1) * n_pool], n_top_pool).iter() {
-            for m in 0..kpool {
-                let c = pool_idxs[p * kpool + m];
-                if c >= 0 && (c as usize) < n_kv {
-                    kept[c as usize] = true;
+        // n_top_pool = min(n_pool, indexer_top_k / kpool)). With n_pool == 0
+        // there are no pools, so this loop is skipped and only the tail is kept.
+        if n_pool > 0 {
+            for &p in top_pool_ids(&score[t * n_pool..(t + 1) * n_pool], n_top_pool).iter() {
+                for m in 0..kpool {
+                    let c = pool_idxs[p * kpool + m];
+                    if c >= 0 && (c as usize) < n_kv {
+                        kept[c as usize] = true;
+                    }
                 }
             }
         }

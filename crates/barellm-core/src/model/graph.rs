@@ -312,6 +312,7 @@ pub fn decode_token(
             qsa_block(
                 cfg,
                 &blk,
+                bid,
                 &cur,
                 mrope_pos,
                 t,
@@ -565,6 +566,7 @@ fn gdn_block(
 fn qsa_block(
     cfg: &ModelConfig,
     blk: &BlockWeights,
+    bid: usize,
     cur: &[f32],
     mrope_pos: [i32; 3],
     t: usize,
@@ -578,8 +580,17 @@ fn qsa_block(
     let head_dim = cfg.key_length; // 256, == value_length
     let idx_dim = cfg.indexer_key_dim; // 128
     let n_idx_h = cfg.indexer_heads; // 4
-    let kpool = cfg.compress_ratios[0] as usize; // 4 at every full-attn trunk layer
-    let n_top_pool_cap = cfg.indexer_top_k / kpool; // 2048 / 4 = 512
+    // The pool size is THIS layer's compress ratio (qwen4exp.cpp:62-83): every
+    // full-attention layer shares one ratio (4), stored per-layer in
+    // compress_ratios (index 0 is a GDN layer with ratio 0, so it cannot be
+    // used). n_top_pool_cap = indexer_top_k / kpool = 2048 / 4 = 512.
+    let kpool = cfg.compress_ratios[bid] as usize;
+    if kpool == 0 {
+        return Err(GraphError::Other(format!(
+            "qsa block {bid} has compress ratio 0"
+        )));
+    }
+    let n_top_pool_cap = cfg.indexer_top_k / kpool;
 
     // ---- Indexer key path (build_qsa_sel:814–878) --------------------------
     // k_raw = index_k_proj(cur): cached NORMED-free and UNROTATED.
