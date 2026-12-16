@@ -12,6 +12,7 @@
 
 pub mod decode;
 pub mod kvfile;
+pub mod name_map;
 pub mod reader;
 pub mod shards;
 
@@ -40,6 +41,16 @@ pub use shards::{LazyError, LazyGguf, LazyTensor};
 
 // Tensor byte decoding (BF16/F32 unquantized) → barellm_core::Tensor
 pub use decode::{decode_tensor, decode_tensor_explicit};
+
+// Qwen4Exp HF↔GGUF weight-name map (frozen §7 design; verified against
+// gguf-py constants.py TENSOR_NAMES + tensor_mapping.py QWEN4EXP +
+// conversion/qwen4exp.py merge pass).
+pub use name_map::{
+    BLOCK_COUNT, FULL_ATTENTION_INTERVAL, HfGgufPair, MergeDescriptor, MergePart, NUM_LAYERS,
+    PLE_BLOCK_INDEX, SUFFIXES, expected_all_tensor_names, expected_block_tensor_names,
+    gguf_to_hf, hf_to_gguf, is_full_attention_layer, is_known_gguf_name, is_linear_layer,
+    merge_descriptors, resolve_merged_name, top_level_tensor_names,
+};
 
 /// Error parsing the GGUF file header.
 #[derive(Debug, PartialEq, Eq)]
