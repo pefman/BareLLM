@@ -33,6 +33,8 @@ Commands:
   tok vocab <model.gguf>                Print vocabulary size
   tok checktok <model.gguf> <fixture.json>
                                        Cross-check tokenizer against a fixture
+  gen <shard1.gguf> <prompt> [--max-tokens N] [--seed N] [--temp T]
+                                       Greedy/temperature decode (CPU reference)
 
 Options:
   -h, --help       Print this help
@@ -242,6 +244,319 @@ fn tok_cmd(args: &[String]) -> i32 {
     }
 }
 
+/// `gen --help` usage.
+const GEN_USAGE: &str = "\
+usage: barellm gen <shard1.gguf> <prompt> [--max-tokens N] [--seed N] [--temp T]
+
+  <shard1.gguf>   path to the first GGUF shard (siblings -00002/-00003 are
+                  discovered automatically in the same directory)
+  <prompt>        prompt text to condition on (greedy if --temp 0, the default)
+
+Options:
+  --max-tokens N  generate at most N tokens (default 32)
+  --seed N        RNG seed for temperature sampling (default 0)
+  --temp T        sampling temperature; 0 = greedy argmax (default 0)
+";
+
+/// Expand a shard-1 path to the full ordered shard set by scanning the
+/// directory for the `-NNNNN-of-MMMMM` suffix pattern. If only one shard is
+/// present, returns just that path.
+/// Extract the shard index: the run of digits immediately preceding the `-of-`
+/// marker in a split-shard filename. Returns `None` if no such marker is found
+/// or the field is not numeric.
+///
+/// - "Qwen4-35B-A3B-BF16-00001-of-00003.gguf" -> Some(1)
+/// - "model-00001-of-00010.gguf"              -> Some(1)
+fn shard_index_of(name: &str) -> Option<u32> {
+    let of = name.find("-of-")?;
+    let before = &name[..of];
+    // Walk back over the digits immediately preceding "-of-".
+    let digits = before
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_ascii_digit())
+        .count();
+    if digits == 0 {
+        return None;
+    }
+    let start = before.len() - digits;
+    before[start..].parse::<u32>().ok()
+}
+
+fn discover_shards(shard1: &str) -> Vec<String> {
+    let p = Path::new(shard1);
+    let Some(dir) = p.parent() else {
+        return vec![shard1.to_string()];
+    };
+    let fname = match p.file_name().and_then(|s| s.to_str()) {
+        Some(s) => s,
+        None => return vec![shard1.to_string()],
+    };
+    // Look for the "-NNNNN-of-MMMMM" infix to derive the pattern.
+    let Some(dash) = fname.rfind('-') else {
+        return vec![shard1.to_string()];
+    };
+    let suffix = &fname[dash..]; // e.g. "-00001-of-00003"
+    let Ok(entries) = fs::read_dir(dir) else {
+        return vec![shard1.to_string()];
+    };
+    let mut matched: Vec<(u32, String)> = Vec::new();
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.ends_with(suffix) {
+            // Extract the shard index: the digit run immediately preceding the
+            // "-of-" marker (handles multi-dash prefixes like
+            // "Qwen4-35B-A3B-BF16-00001-of-00003.gguf" -> 00001, and a plain
+            // "model-00001-of-00010.gguf" -> 00001).
+            if let Some(idx) = shard_index_of(&name) {
+                matched.push((idx, e.path().to_string_lossy().into_owned()));
+            }
+        }
+    }
+    if matched.is_empty() {
+        return vec![shard1.to_string()];
+    }
+    matched.sort_by_key(|(idx, _)| *idx);
+    matched.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Sampling helper: greedy argmax when `temp <= 0`, else temperature-scaled
+/// categorical sampling over the logits with a seeded xorshift RNG. Returns
+/// the chosen token id. Determinism: greedy scans ascending with strict `<`
+/// (lower index wins ties); the RNG is a fixed-seed xorshift64star.
+fn sample_next(logits: &[f32], temp: f32, seed: &mut u64) -> u32 {
+    if temp <= 0.0 {
+        // Greedy argmax: strict `>` so the lowest index wins ties.
+        let mut best = 0usize;
+        let mut best_v = logits[0];
+        for (i, &v) in logits.iter().enumerate().skip(1) {
+            if v > best_v {
+                best_v = v;
+                best = i;
+            }
+        }
+        return best as u32;
+    }
+    // Temperature sampling: softmax(logits / temp), then categorical draw.
+    let inv_t = 1.0 / temp;
+    let mut max_v = f32::NEG_INFINITY;
+    for &v in logits {
+        if v * inv_t > max_v {
+            max_v = v * inv_t;
+        }
+    }
+    let weights: Vec<f32> = logits.iter().map(|&v| ((v * inv_t) - max_v).exp()).collect();
+    let total: f32 = weights.iter().sum();
+    if total <= 0.0 || !total.is_finite() {
+        // Fallback to greedy on degenerate distributions.
+        return sample_next(logits, 0.0, seed);
+    }
+    // xorshift64*.
+    *seed ^= *seed >> 12;
+    *seed ^= *seed << 25;
+    *seed ^= *seed >> 27;
+    let r = ((*seed).wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64;
+    let mut acc = 0.0f32;
+    let target = r as f32;
+    for (i, &w) in weights.iter().enumerate() {
+        acc += w / total;
+        if target < acc {
+            return i as u32;
+        }
+    }
+    (weights.len() - 1) as u32
+}
+
+/// `gen <shard1.gguf> <prompt> [--max-tokens N] [--seed N] [--temp T]` —
+/// the CPU reference generation loop. Loads the shard set, tokenizes the
+/// prompt, seeds the decode state, and loops `decode_token` → sample →
+/// append, decoding each produced token back to text as it is generated.
+fn gen_cmd(args: &[String]) -> i32 {
+    // Parse args: <shard1> <prompt...> [flags]. Flags may be interleaved; the
+    // prompt is the maximal run of non-flag args after shard1.
+    let Some((shard1, rest)) = args.split_first() else {
+        eprintln!("barellm gen: missing <shard1.gguf> <prompt>");
+        eprint!("{GEN_USAGE}");
+        return 1;
+    };
+
+    let mut max_tokens: usize = 32;
+    let mut seed: u64 = 0;
+    let mut temp: f32 = 0.0;
+    let mut prompt_parts: Vec<&str> = Vec::new();
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--max-tokens" => {
+                match rest.get(i + 1).and_then(|s| s.parse().ok()) {
+                    Some(n) => max_tokens = n,
+                    None => {
+                        eprintln!("barellm gen: --max-tokens needs a number");
+                        return 1;
+                    }
+                }
+                i += 2;
+            }
+            "--seed" => {
+                match rest.get(i + 1).and_then(|s| s.parse().ok()) {
+                    Some(n) => seed = n,
+                    None => {
+                        eprintln!("barellm gen: --seed needs a number");
+                        return 1;
+                    }
+                }
+                i += 2;
+            }
+            "--temp" => {
+                match rest.get(i + 1).and_then(|s| s.parse().ok()) {
+                    Some(t) => temp = t,
+                    None => {
+                        eprintln!("barellm gen: --temp needs a number");
+                        return 1;
+                    }
+                }
+                i += 2;
+            }
+            "-h" | "--help" => {
+                print!("{GEN_USAGE}");
+                return 0;
+            }
+            other if other.starts_with("--") => {
+                eprintln!("barellm gen: unknown option '{other}'");
+                eprint!("{GEN_USAGE}");
+                return 1;
+            }
+            other => {
+                prompt_parts.push(other);
+                i += 1;
+            }
+        }
+    }
+
+    if prompt_parts.is_empty() {
+        eprintln!("barellm gen: missing <prompt>");
+        eprint!("{GEN_USAGE}");
+        return 1;
+    }
+    let prompt = prompt_parts.join(" ");
+
+    // Discover the shard set and load the model.
+    let shards = discover_shards(shard1);
+    eprintln!("barellm gen: loading {} shard(s)…", shards.len());
+    let model = match barellm_gguf::loader::load_model(&shards) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("barellm gen: failed to load model: {e}");
+            return 1;
+        }
+    };
+
+    // Tokenize the prompt.
+    let vocab = match load_vocab(shard1) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("barellm gen: {e}");
+            return 1;
+        }
+    };
+    let prompt_ids = vocab.encode(&prompt);
+    if prompt_ids.is_empty() {
+        eprintln!("barellm gen: prompt tokenized to zero tokens");
+        return 1;
+    }
+
+    // Load all trunk blocks + build the decode state. PLE rows come from the
+    // on-demand gather view over shard 3.
+    eprintln!(
+        "barellm gen: loading {} trunk blocks…",
+        model.config.trunk_layers
+    );
+    let mut blocks = Vec::with_capacity(model.config.trunk_layers);
+    for bid in 0..model.config.trunk_layers {
+        match model.load_block(bid) {
+            Ok(b) => blocks.push(b),
+            Err(e) => {
+                eprintln!("barellm gen: failed to load block {bid}: {e}");
+                return 1;
+            }
+        }
+    }
+    let mut state = barellm_core::model::graph::DecodeState::new(&model.config, &model.ple);
+    let ple_rows = model.ple_rows();
+
+    // Prefill: feed every prompt token except the last through the graph to
+    // advance the state; the last token's logits seed generation (decoding it
+    // yields the successor distribution).
+    for &id in prompt_ids.iter().take(prompt_ids.len().saturating_sub(1)) {
+        if id < 0 {
+            continue;
+        }
+        if let Err(e) = barellm_core::model::graph::decode_token(
+            &model.config,
+            &model.ple,
+            &model.top,
+            &blocks,
+            &ple_rows,
+            &mut state,
+            id as u32,
+        ) {
+            eprintln!("barellm gen: prompt decode failed: {e}");
+            return 1;
+        }
+    }
+
+    // Decode the final prompt token to obtain the next-token logits.
+    let last_id = prompt_ids[prompt_ids.len() - 1].max(0) as u32;
+    let mut last_logits = match barellm_core::model::graph::decode_token(
+        &model.config,
+        &model.ple,
+        &model.top,
+        &blocks,
+        &ple_rows,
+        &mut state,
+        last_id,
+    ) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("barellm gen: seed decode failed: {e}");
+            return 1;
+        }
+    };
+
+    // Print the prompt echo, then stream generated tokens.
+    use std::io::Write;
+    print!("{prompt}");
+    std::io::stdout().flush().ok();
+
+    let mut rng = if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed };
+    for _ in 0..max_tokens {
+        let next = sample_next(&last_logits, temp, &mut rng);
+        // Decode this token to text and stream it out.
+        let text = vocab.decode(&[next as i32]);
+        print!("{text}");
+        std::io::stdout().flush().ok();
+        // Advance the state with the sampled token to get the next logits.
+        match barellm_core::model::graph::decode_token(
+            &model.config,
+            &model.ple,
+            &model.top,
+            &blocks,
+            &ple_rows,
+            &mut state,
+            next,
+        ) {
+            Ok(l) => last_logits = l,
+            Err(e) => {
+                eprintln!("\nbarellm gen: decode failed: {e}");
+                return 1;
+            }
+        }
+    }
+    println!();
+    0
+}
+
 fn encode_ids_line(vocab: &Vocab, text: &str) -> String {
     vocab
         .encode(text)
@@ -435,6 +750,7 @@ pub fn run(args: &[String]) -> i32 {
         }
         // `tok` shadows a file named `tok` — documented in HELP.
         Some("tok") => tok_cmd(&args[1..]),
+        Some("gen") => gen_cmd(&args[1..]),
         Some(arg) if arg.starts_with('-') => {
             eprintln!("barellm: unknown option '{arg}' (try --help)");
             eprint!("{HELP}");
@@ -721,5 +1037,74 @@ mod tests {
         fs::remove_file(&blob).ok();
         fs::remove_file(&good).ok();
         fs::remove_file(&bad).ok();
+    }
+
+    // -- gen subcommand tests -----------------------------------------------
+
+    #[test]
+    fn gen_subcommand_missing_or_unknown_exits_one() {
+        assert_eq!(run(&arg("gen")), 1);
+        assert_eq!(run(&args(&["gen", "bogus"])), 1);
+    }
+
+    /// `discover_shards` expands a `-NNNNN-of-MMMMM` shard-1 path to the full
+    /// ordered set by scanning the directory for siblings sharing that suffix.
+    #[test]
+    fn gen_cmd_discover_shards() {
+        let dir = std::env::temp_dir().join(format!("barellm-cli-shards-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create shard dir");
+        // Ten shards sharing the "-0000N-of-00010" suffix.
+        let mut paths = Vec::new();
+        for n in 1..=10u32 {
+            let p = dir.join(format!("model-{:05}-of-00010.gguf", n));
+            fs::File::create(&p).expect("create shard");
+            paths.push(p.to_string_lossy().into_owned());
+        }
+        let shard1 = dir.join("model-00001-of-00010.gguf");
+        let shards = discover_shards(shard1.to_str().unwrap());
+        assert_eq!(shards.len(), 10);
+        assert_eq!(shards, paths); // ordered by leading index
+
+        // A lone shard (no siblings) returns just itself.
+        let lone_dir = std::env::temp_dir().join(format!("barellm-cli-lone-{}", std::process::id()));
+        fs::create_dir_all(&lone_dir).expect("create lone dir");
+        let lone = lone_dir.join("model-00001-of-00001.gguf");
+        fs::File::create(&lone).expect("create lone shard");
+        let got = discover_shards(lone.to_str().unwrap());
+        assert_eq!(got, vec![lone.to_string_lossy().into_owned()]);
+
+        // Cleanup.
+        for p in &paths {
+            fs::remove_file(p).ok();
+        }
+        fs::remove_dir(&dir).ok();
+        fs::remove_file(&lone).ok();
+        fs::remove_dir(&lone_dir).ok();
+    }
+
+    /// `sample_next` greedy (temp 0) picks the max logit; strict `<` makes the
+    /// lowest index win ties. Temperature sampling draws from the softmax.
+    #[test]
+    fn gen_cmd_sample_next() {
+        // Greedy: index 2 is the strict maximum.
+        let logits = [0.1f32, 0.2, 5.0, 0.3, 0.05];
+        let mut seed = 12345u64;
+        assert_eq!(sample_next(&logits, 0.0, &mut seed), 2);
+
+        // Greedy tie: two equal maxima → lowest index wins (strict `<`).
+        let tie = [1.0f32, 3.0, 3.0, 0.5];
+        assert_eq!(sample_next(&tie, 0.0, &mut seed), 1);
+
+        // All-equal logits under greedy → index 0 (first max, strict `<`).
+        let flat = [2.0f32; 6];
+        assert_eq!(sample_next(&flat, 0.0, &mut seed), 0);
+
+        // Temperature sampling: with one dominant logit and temp > 0, the
+        // categorical draw is deterministic for a fixed seed (smoke: returns
+        // an in-range id and does not panic).
+        let hot = [0.0f32, 0.0, 100.0, 0.0];
+        let mut seed2 = 0xDEAD_BEEFu64;
+        let id = sample_next(&hot, 1.0, &mut seed2);
+        assert!((id as usize) < hot.len());
     }
 }

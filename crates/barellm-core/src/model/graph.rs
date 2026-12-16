@@ -16,13 +16,17 @@
 
 use crate::ops::{
     act::{sigmoid, silu, softplus},
+    attention::attention_sel,
     gdn::{gdn_decode_step, gdn_l2_norm},
     hyperconn::{hc_combine, hc_mix, HcMlp},
     matmul::matvec_f32,
     moe::{moe_forward, router_topk, SharedExpert},
     ple::{ple_forward, ple_hash_rows, PleWeights},
-    rmsnorm::rmsnorm_1pw,
-    rope::inv_freq,
+    qsa::{
+        apply_attn_gate, build_sel_mask, indexer_scores, pool_new_keys, split_wq_heads,
+    },
+    rmsnorm::{rmsnorm_1pw, rmsnorm_plain},
+    rope::{apply_rotary, inv_freq, mrope_angles},
     ssm_conv::ssm_conv_decode_step,
 };
 
@@ -271,7 +275,7 @@ pub fn decode_token(
             cfg.rms_eps,
         );
 
-        let mut cur = attn_mix.mixed.clone();
+        let cur = attn_mix.mixed.clone();
         let mut block_out = vec![0.0; dim];
 
         // Layer type: linear (GDN) or full-attention (QSA).
@@ -292,9 +296,10 @@ pub fn decode_token(
             qsa_block(
                 cfg,
                 blk,
-                &mut cur,
+                &cur,
                 mrope_pos,
                 t,
+                &state.inv_freq,
                 &mut block_out,
                 &mut state.qsa[fa_idx],
             )?;
@@ -528,16 +533,326 @@ fn gdn_block(
 }
 
 /// QSA (Query-Sparse Attention) block for full-attention layers.
+///
+/// Port of `build_qsa_sel` + `build_layer_attn` (qwen4exp.cpp:814–946,
+/// :1013–1090) restricted to single-sequence decode (n_tokens = 1). The pool
+/// bookkeeping follows `set_input_kpool` (llama-memory-hybrid-idx.cpp:752–1005):
+/// cells map 1:1 to positions, pool `j` = cells `[kpool*j, kpool*j + kpool)`, a
+/// pool completes when its `kpool`-th member (the current token) arrives, and
+/// the pooled key is rotated at its FIRST member's position.
+#[allow(clippy::too_many_arguments)]
 fn qsa_block(
-    _cfg: &ModelConfig,
-    _blk: &BlockWeights,
-    _cur: &mut [f32],
-    _mrope_pos: [i32; 3],
-    _t: usize,
-    _out: &mut [f32],
-    _state: &mut QsaLayerState,
+    cfg: &ModelConfig,
+    blk: &BlockWeights,
+    cur: &[f32],
+    mrope_pos: [i32; 3],
+    t: usize,
+    inv_freq: &[f32],
+    out: &mut [f32],
+    state: &mut QsaLayerState,
 ) -> Result<()> {
-    // TODO: Implement full QSA block.
-    // This is a placeholder for now.
-    todo!()
+    let dim = cfg.n_embd;
+    let n_head = cfg.n_head;
+    let n_head_kv = cfg.n_head_kv;
+    let head_dim = cfg.key_length; // 256, == value_length
+    let idx_dim = cfg.indexer_key_dim; // 128
+    let n_idx_h = cfg.indexer_heads; // 4
+    let kpool = cfg.compress_ratios[0] as usize; // 4 at every full-attn trunk layer
+    let n_top_pool_cap = cfg.indexer_top_k / kpool; // 2048 / 4 = 512
+
+    // ---- Indexer key path (build_qsa_sel:814–878) --------------------------
+    // k_raw = index_k_proj(cur): cached NORMED-free and UNROTATED.
+    let mut k_raw = vec![0.0; idx_dim];
+    matvec_f32(blk.index_k.as_ref().unwrap(), idx_dim, dim, cur, &mut k_raw);
+
+    // Append the raw indexer key to the index cache (cell t).
+    state.index_cache.extend_from_slice(&k_raw);
+
+    // ---- Pool bookkeeping (set_input_kpool single-seq decode) --------------
+    // A pool completes when the current token is its kpool-th member: (t+1) % kpool == 0.
+    if (t + 1) % kpool == 0 {
+        // Gather the kpool raw member rows [t-(kpool-1) ..= t].
+        let first_member = t + 1 - kpool;
+        let mut gathered = vec![0.0; kpool * idx_dim];
+        for m in 0..kpool {
+            let cell = first_member + m;
+            gathered[m * idx_dim..(m + 1) * idx_dim]
+                .copy_from_slice(&state.index_cache[cell * idx_dim..(cell + 1) * idx_dim]);
+        }
+        // Pooled key = rope(rms_norm(mean(gathered))) at the first member's position.
+        let mut pooled = vec![0.0; idx_dim];
+        pool_new_keys(
+            &mut pooled,
+            &gathered,
+            &[first_member as i32],
+            inv_freq,
+            blk.index_k_norm.as_ref().unwrap(),
+            cfg.rms_eps,
+            kpool,
+        );
+        state.kpool.extend_from_slice(&pooled);
+        // pool_idxs row = the kpool member cell ids.
+        for m in 0..kpool {
+            state.pool_idxs.push((first_member + m) as i32);
+        }
+        state.n_pool += 1;
+    }
+    let n_pool = state.n_pool;
+
+    // ---- Query path + score (build_qsa_sel:879–897) -----------------------
+    // q = index_q_proj(cur): [idx_dim, n_idx_h] -> per-head RMS (plain gamma) + rope.
+    let mut q_idx_full = vec![0.0; n_idx_h * idx_dim];
+    matvec_f32(
+        blk.index_q.as_ref().unwrap(),
+        n_idx_h * idx_dim,
+        dim,
+        cur,
+        &mut q_idx_full,
+    );
+    // Per-head norm + rope. The indexer uses plain (non-M-RoPE) rope at inp_pos;
+    // for single-sequence decode the position is the same across sections, so we
+    // build a single-pos angle set.
+    let mut q_idx = vec![0.0; n_idx_h * idx_dim];
+    for h in 0..n_idx_h {
+        let qs = &q_idx_full[h * idx_dim..(h + 1) * idx_dim];
+        let mut normed = vec![0.0; idx_dim];
+        rmsnorm_plain(&mut normed, qs, blk.index_q_norm.as_ref().unwrap(), cfg.rms_eps);
+        // Plain rope at the token position (indexer uses inp_pos, not M-RoPE
+        // sections — the head dims beyond rope_dim pass through).
+        let angles: Vec<f32> = inv_freq
+            .iter()
+            .map(|&f| (t as f32) * f)
+            .collect();
+        let mut rotated = vec![0.0; idx_dim];
+        apply_rotary(&mut rotated, &normed, &angles);
+        q_idx[h * idx_dim..(h + 1) * idx_dim].copy_from_slice(&rotated);
+    }
+
+    // Scores over the completed pools: weights = 1/sqrt(idx_dim) per head.
+    let mut score = vec![0.0; n_pool];
+    let mask_zero = vec![0.0; n_pool]; // no pool mask in single-seq decode
+    let weights = vec![1.0f32 / (idx_dim as f32).sqrt(); n_idx_h];
+    let kpool_slice = &state.kpool[..n_pool * idx_dim];
+    if n_pool > 0 {
+        indexer_scores(&mut score, &q_idx, kpool_slice, &weights, &mask_zero, idx_dim, n_idx_h);
+    }
+
+    // ---- Tail cells (set_input_kpool tail_idxs, llama-memory-hybrid-idx.cpp:979–1000)
+    // n_tail = (t+1) % kpool incomplete trailing cells; kpool-1 slots padded with
+    // the n_kv sentinel (= t+1, one past the live cells).
+    let n_tail = (t + 1) % kpool;
+    let sentinel = (t + 1) as i32; // n_kv = number of live cells
+    let mut tail_idxs = vec![sentinel; kpool - 1];
+    for k in 0..(kpool - 1) {
+        if k < n_tail {
+            // cell of position t - k (1:1 map: cell == position).
+            tail_idxs[k] = (t - k) as i32;
+        }
+    }
+
+    // ---- Selection mask (build_sel_mask, qwen4exp.cpp:899–940) ------------
+    let n_top_pool = std::cmp::min(n_pool, n_top_pool_cap);
+    let mut sel = vec![0.0; t + 1]; // [n_tokens=1][n_kv = t+1]
+    build_sel_mask(
+        &mut sel,
+        &score,
+        &state.pool_idxs,
+        &tail_idxs,
+        n_top_pool,
+        kpool,
+        t + 1,
+    );
+
+    // ---- Q / K / V attention path (build_layer_attn:1013–1090) ------------
+    // wq emits per-head [Q | gate] blocks; Qcur = norm(attn_q_norm) + rope; Kcur =
+    // norm(attn_k_norm) + rope; Vcur raw; all cached for attention_sel.
+    let mut q_full = vec![0.0; n_head * 2 * head_dim];
+    matvec_f32(blk.attn_q.as_ref().unwrap(), n_head * 2 * head_dim, dim, cur, &mut q_full);
+
+    let mut q = vec![0.0; n_head * head_dim];
+    let mut gate = vec![0.0; n_head * head_dim];
+    split_wq_heads(&mut q, &mut gate, &q_full, n_head, head_dim);
+
+    // Per-head Q norm + rope.
+    let q_ang = mrope_angles(inv_freq, &mrope_pos, &cfg.rope_sections);
+    let mut q_normed = vec![0.0; n_head * head_dim];
+    for h in 0..n_head {
+        rmsnorm_1pw(
+            &mut q_normed[h * head_dim..(h + 1) * head_dim],
+            &q[h * head_dim..(h + 1) * head_dim],
+            blk.attn_q_norm.as_ref().unwrap(),
+            cfg.rms_eps,
+        );
+        let mut rotated = vec![0.0; head_dim];
+        apply_rotary(&mut rotated, &q_normed[h * head_dim..(h + 1) * head_dim], &q_ang);
+        q_normed[h * head_dim..(h + 1) * head_dim].copy_from_slice(&rotated);
+    }
+
+    // K: project, reshape [n_head_kv][head_dim], per-head norm + rope, cache.
+    let mut k_full = vec![0.0; n_head_kv * head_dim];
+    matvec_f32(blk.attn_k.as_ref().unwrap(), n_head_kv * head_dim, dim, cur, &mut k_full);
+    let mut k_normed = vec![0.0; n_head_kv * head_dim];
+    for h in 0..n_head_kv {
+        rmsnorm_1pw(
+            &mut k_normed[h * head_dim..(h + 1) * head_dim],
+            &k_full[h * head_dim..(h + 1) * head_dim],
+            blk.attn_k_norm.as_ref().unwrap(),
+            cfg.rms_eps,
+        );
+        let mut rotated = vec![0.0; head_dim];
+        apply_rotary(&mut rotated, &k_normed[h * head_dim..(h + 1) * head_dim], &q_ang);
+        k_normed[h * head_dim..(h + 1) * head_dim].copy_from_slice(&rotated);
+    }
+    state.k_cache.extend_from_slice(&k_normed);
+
+    // V: project raw (no norm, no rope), cache.
+    let mut v_cur = vec![0.0; n_head_kv * head_dim];
+    matvec_f32(blk.attn_v.as_ref().unwrap(), n_head_kv * head_dim, dim, cur, &mut v_cur);
+    state.v_cache.extend_from_slice(&v_cur);
+
+    // attention_sel: q [1][n_head][head_dim], k/v [t+1][n_head_kv][head_dim],
+    // sel [1][t+1], kq_scale = 1/sqrt(head_dim).
+    let mut attn_out = vec![0.0; n_head * head_dim];
+    let kq_scale = 1.0f32 / (head_dim as f32).sqrt();
+    attention_sel(
+        &mut attn_out,
+        &q_normed,
+        &state.k_cache,
+        &state.v_cache,
+        &sel,
+        1,
+        t + 1,
+        n_head,
+        n_head_kv,
+        head_dim,
+        kq_scale,
+    );
+
+    // Gate: cur *= sigmoid(gate) elementwise (apply_attn_gate).
+    apply_attn_gate(&mut attn_out, &gate);
+
+    // Output projection wo: [dim][n_head*head_dim].
+    matvec_f32(blk.attn_output.as_ref().unwrap(), dim, n_head * head_dim, &attn_out, out);
+
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::loader::PLE_VOCAB_TOTAL;
+
+    /// Build a minimal PleConfig matching the verified Qwen4 constants for
+    /// dimension-check tests (no KV parsing needed).
+    fn test_ple_cfg() -> PleConfig {
+        let per = PLE_VOCAB_TOTAL / 16;
+        let mut vocab = vec![per; 16];
+        vocab[15] = PLE_VOCAB_TOTAL - per * 15;
+        let mut offsets = vec![0u64; 16];
+        for i in 1..16 {
+            offsets[i] = offsets[i - 1] + vocab[i - 1];
+        }
+        PleConfig {
+            ple_layers: vec![1],
+            ngram_size: 3,
+            heads_per_ngram: 8,
+            n_heads: 16,
+            conv_kernel: 4,
+            eos_token: 248_044,
+            image_token: 248_056,
+            embed_dim: 128,
+            multipliers: vec![23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071],
+            head_offsets: offsets,
+            head_vocab_sizes: vocab,
+        }
+    }
+
+    /// Minimal ModelConfig for dimension math (values from the verified docs).
+    fn test_cfg() -> ModelConfig {
+        let n = 41;
+        let mut recurrent = vec![false; n];
+        for b in 0..40 {
+            recurrent[b] = (b + 1) % 4 != 0;
+        }
+        let mut ratios = vec![0u64; n];
+        for b in [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 40] {
+            ratios[b] = 4;
+        }
+        ModelConfig {
+            block_count: 41,
+            trunk_layers: 40,
+            nextn_predict_layers: 1,
+            context_length: 1_048_576,
+            n_embd: 2048,
+            n_head: 16,
+            n_head_kv: 2,
+            key_length: 256,
+            value_length: 256,
+            rope_dim: 64,
+            rope_sections: [11, 11, 10],
+            theta: 1e7,
+            rms_eps: 1e-6,
+            n_experts: 256,
+            top_k: 8,
+            n_ff_expert: 512,
+            n_ff_shared: 512,
+            ssm_conv_kernel: 4,
+            ssm_state: 128,
+            ssm_groups: 16,
+            ssm_dt_rank: 32,
+            ssm_inner: 4096,
+            full_attention_interval: 4,
+            hc_count: 4,
+            hc_lowrank: 256,
+            indexer_heads: 4,
+            indexer_key_dim: 128,
+            indexer_top_k: 2048,
+            recurrent_layers: recurrent,
+            compress_ratios: ratios,
+        }
+    }
+
+    #[test]
+    fn decode_state_dimension_math() {
+        let cfg = test_cfg();
+        let ple = test_ple_cfg();
+        let st = DecodeState::new(&cfg, &ple);
+
+        // inv_freq: rope_dim/2 = 32 entries.
+        assert_eq!(st.inv_freq.len(), 32);
+
+        // PLE window: ngram_size - 1 = 2, init to -1.
+        assert_eq!(st.ple_window, vec![-1, -1]);
+
+        // PLE conv states: one per ple_layer, size hc_dim * hist.
+        // hist = (conv_kernel - 1) * ngram_size = 3 * 3 = 9; hc_dim = 2048 * 4 = 8192.
+        assert_eq!(st.ple_conv_states.len(), 1);
+        assert_eq!(st.ple_conv_states[0].len(), 8192 * 9);
+
+        // 30 linear (GDN) layers, each conv_hist = (kernel-1)*dim*hc = 3*2048*4 = 24576;
+        // ssm_state = groups * inner * inner = 16 * 4096 * 4096.
+        assert_eq!(st.gdn.len(), 30);
+        assert_eq!(st.gdn[0].conv_hist.len(), 3 * 2048 * 4);
+        assert_eq!(st.gdn[0].ssm_state.len(), 16 * 4096 * 4096);
+
+        // 10 full-attention (QSA) trunk layers (bid 3,7,...,39; block 40 nextn
+        // is neither family and outside the trunk), caches empty, n_pool = 0.
+        assert_eq!(st.qsa.len(), 10);
+        assert!(st.qsa[0].k_cache.is_empty());
+        assert_eq!(st.qsa[0].n_pool, 0);
+    }
+
+    #[test]
+    fn ple_window_rolls_oldest_first() {
+        let cfg = test_cfg();
+        let ple = test_ple_cfg();
+        let mut st = DecodeState::new(&cfg, &ple);
+        assert_eq!(st.ple_window, vec![-1, -1]);
+        st.roll_ple_window(100);
+        assert_eq!(st.ple_window, vec![-1, 100]);
+        st.roll_ple_window(200);
+        // Window is length 2; oldest (-1) dropped, newest two kept.
+        assert_eq!(st.ple_window, vec![100, 200]);
+        st.roll_ple_window(300);
+        assert_eq!(st.ple_window, vec![200, 300]);
+    }
 }
