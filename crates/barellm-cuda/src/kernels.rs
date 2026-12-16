@@ -49,10 +49,16 @@ fn nvrtc_compile_to_ptx(src: &str, arch: &str) -> Result<Vec<u8>, CudaError> {
         return Err(CudaError { code: rc, message: "nvrtcCreateProgram failed".into(), context: "nvrtc" });
     }
 
-    // Target the device architecture.
-    let opt = CString::new(format!("--gpu-architecture={arch}")).unwrap();
-    let opt_ptr = opt.as_ptr();
-    let rc = unsafe { nvrtcCompileProgram(prog, 1, &opt_ptr) };
+    // Target the device architecture. Also disable FMA contraction
+    // (`-fmad=false`): the CPU golden does `acc += a*x` as a separate multiply
+    // then add (two f32 roundings). Left at the default, nvcc/nvrtc contracts
+    // that into a single fused multiply-add (one rounding), which differs by up
+    // to 1 ULP and breaks bit-exact parity. `-fmad=false` forces the GPU to
+    // round each operation separately, matching the CPU byte-for-byte.
+    let opt_arch = CString::new(format!("--gpu-architecture={arch}")).unwrap();
+    let opt_fmad = CString::new("-fmad=false").unwrap();
+    let opts: [*const c_char; 2] = [opt_arch.as_ptr(), opt_fmad.as_ptr()];
+    let rc = unsafe { nvrtcCompileProgram(prog, 2, opts.as_ptr()) };
     if rc != NVRTC_SUCCESS {
         // Fetch the compilation log for a useful error.
         let mut log_size = 0usize;
@@ -243,9 +249,91 @@ pub fn gpu_rmsnorm_1pw(
     Ok(out)
 }
 
+/// Matvec kernel source (parity with `matvec_f32`).
+///
+/// Row-major `A: (m x k)`, vector `x: (k)`, out `y = A*x : (m)`. One thread per
+/// output row `i`; each thread walks `k` in ascending order accumulating an f32
+/// dot product — exactly the CPU's serial loop, so the result is bit-identical.
+/// (A tree-reduction across `k` would round differently and break parity; that
+/// is a Stage-5 optimization with its own tolerance-based test.)
+pub const MATVEC_KERNEL_SRC: &str = r#"
+extern "C" __global__ void matvec_f32(
+    const float* __restrict__ A,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int m,
+    int k)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= m) return;
+    const float* row = A + (size_t)i * (size_t)k;
+    float acc = 0.0f;
+    for (int kk = 0; kk < k; ++kk) {
+        acc += row[kk] * x[kk];
+    }
+    y[i] = acc;
+}
+"#;
+
+/// GPU matvec_f32: upload A/x, run one-thread-per-row kernel, download y.
+///
+/// Parity-tested against `barellm_core::ops::matmul::matvec_f32` below.
+/// `m` rows, `k` columns; launches `ceil(m / block_dim)` blocks of `block_dim`
+/// threads so every row gets its own thread doing a serial ascending-k dot.
+pub fn gpu_matvec_f32(
+    kernel: &Kernel,
+    a: &[f32],
+    m: usize,
+    k: usize,
+    x: &[f32],
+    block_dim: u32,
+) -> Result<Vec<f32>, CudaError> {
+    assert_eq!(a.len(), m * k, "gpu_matvec: A length");
+    assert_eq!(x.len(), k, "gpu_matvec: x length");
+    if m == 0 {
+        return Ok(vec![]);
+    }
+
+    let da = DeviceBuf::new(m * k)?;
+    let dx = DeviceBuf::new(k)?;
+    let dy = DeviceBuf::new(m)?;
+    da.upload(a)?;
+    dx.upload(x)?;
+
+    let mut aa: CUdeviceptr = da.as_ptr();
+    let mut ax: CUdeviceptr = dx.as_ptr();
+    let mut ay: CUdeviceptr = dy.as_ptr();
+    let mut am: i32 = m as i32;
+    let mut ak: i32 = k as i32;
+    let arg_ptrs: [*mut std::ffi::c_void; 5] = [
+        &mut aa as *mut CUdeviceptr as *mut _,
+        &mut ax as *mut CUdeviceptr as *mut _,
+        &mut ay as *mut CUdeviceptr as *mut _,
+        &mut am as *mut i32 as *mut _,
+        &mut ak as *mut i32 as *mut _,
+    ];
+    // One thread per row: grid covers all m rows.
+    let grid_x = ((m as u32) + block_dim - 1) / block_dim;
+    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError {
+            code: last,
+            message: "cudaGetLastError after launch".into(),
+            context: "gpu_matvec_f32",
+        });
+    }
+    crate::device::device_sync()?;
+
+    let mut y = vec![0.0f32; m];
+    dy.download(&mut y)?;
+    Ok(y)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use barellm_core::ops::matmul::matvec_f32;
     use barellm_core::ops::rmsnorm::rmsnorm_1pw;
 
     /// Build the rmsnorm kernel, or skip if no GPU is available.
@@ -347,6 +435,67 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
             cpu_out.len(),
             "length mismatch"
         );
+        for (i, (&g, &c)) in gpu_out.iter().zip(cpu_out.iter()).enumerate() {
+            assert_eq!(
+                g.to_bits(),
+                c.to_bits(),
+                "bit mismatch at i={i}: gpu={g} cpu={c}"
+            );
+        }
+    }
+
+    /// Build the matvec kernel, or skip if no GPU is available.
+    fn matvec_kernel_or_skip() -> Option<Kernel> {
+        if crate::Cuda::init().is_err() {
+            eprintln!("matvec kernel skipped (no usable CUDA device)");
+            return None;
+        }
+        match Kernel::load(MATVEC_KERNEL_SRC, "matvec_f32", ARCH_BLACKWELL_5080) {
+            Ok(k) => Some(k),
+            Err(e) => {
+                eprintln!("matvec kernel skipped (no GPU / compile failed): {e}");
+                None
+            }
+        }
+    }
+
+    /// Parity: GPU matvec_f32 must match the CPU golden bit-for-bit.
+    ///
+    /// Shape mirrors a real projection (m rows x k cols) with a deterministic
+    /// LCG so the test is reproducible and exercises a non-trivial k.
+    #[test]
+    fn gpu_matvec_matches_cpu_golden() {
+        let some_kernel = match matvec_kernel_or_skip() {
+            Some(k) => k,
+            None => return,
+        };
+
+        // Deterministic input via a simple LCG (no external RNG).
+        let m = 512usize;
+        let k = 2048usize;
+        let mut a = Vec::with_capacity(m * k);
+        let mut x = Vec::with_capacity(k);
+        let mut state: u64 = 0xdead_beef_cafe_1234;
+        for _ in 0..(m * k) {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let v = ((state >> 33) as f32) / ((u32::MAX) as f32) * 2.0 - 1.0;
+            a.push(v);
+        }
+        for _ in 0..k {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let v = ((state >> 33) as f32) / ((u32::MAX) as f32) * 2.0 - 1.0;
+            x.push(v);
+        }
+
+        // CPU golden.
+        let mut cpu_out = vec![0.0f32; m];
+        matvec_f32(&a, m, k, &x, &mut cpu_out);
+
+        // GPU.
+        let gpu_out = gpu_matvec_f32(&some_kernel, &a, m, k, &x, 256).expect("gpu matvec");
+
+        // Bit-exact parity.
+        assert_eq!(gpu_out.len(), cpu_out.len(), "length mismatch");
         for (i, (&g, &c)) in gpu_out.iter().zip(cpu_out.iter()).enumerate() {
             assert_eq!(
                 g.to_bits(),
