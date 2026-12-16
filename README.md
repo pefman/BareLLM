@@ -69,16 +69,16 @@ The weights ship as 3 shards (~112.8 GB total), from `unsloth/Qwen4-35B-A3B-GGUF
 | MTP/nextn key filtering for HF checkpoints | ✅ shipped |
 | **GGUF inspection CLI** (`barellm model.gguf`) | ✅ **shipped today** |
 | Weight loaders (core + gguf, ModelConfig, PleConfig, TopWeights, BlockWeights) | ✅ **shipped today** |
-| Single-token decoder graph (PLE, GDN, MoE FFN, head mix) | ✅ **shipped today** |
-| Inference loop (greedy decode, sampling) | 🔜 Stage 1 — see [roadmap](#-roadmap) |
+| Single-token decoder graph (PLE, GDN, QSA, MoE FFN, head mix) | ✅ **shipped today** |
+| Inference loop (greedy decode, temperature sampling) | ✅ **shipped today** |
 | OpenAI-compatible endpoint, TUI | 🔜 Stage 2 |
 | CUDA bring-up on Blackwell | 🔜 Stage 3 |
 
-The CLI today parses and prints the real header of the real model shards —
-so you can clone the repo, point it at the GGUF, and verify the engine's view
-of the model matches the documented ground truth. The forward pass for GDN
-layers, MoE, and PLE is now wired; full-attention (QSA) layers are next.
-The CPU reference and every verified constant are already pinned.
+The CLI today parses and prints the real header of the real model shards, and
+`barellm gen` runs the CPU reference decode loop end-to-end (tokenize prompt →
+`decode_token` → sample → decode streamed). The forward pass for GDN, QSA,
+MoE, and PLE is now fully wired. The CPU reference and every verified constant
+are already pinned.
 
 ---
 
