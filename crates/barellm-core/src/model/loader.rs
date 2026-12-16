@@ -914,6 +914,82 @@ impl BlockWeights {
         Ok(())
     }
 
+    /// Like [`Self::validate`], but skips the routed-expert tensor checks
+    /// (`gate_exps`/`up_exps`/`down_exps`). Used by the Stage 3/4 streaming
+    /// loader (`barellm_gguf::loader::load_block_streaming`), where those
+    /// tensors are intentionally empty and fetched on demand from disk/VRAM
+    /// via `load_expert` + the `ExpertCache`. Everything else (norms,
+    /// attention, router, shared expert, layer-family exclusivity) is validated
+    /// exactly as in `validate`.
+    pub fn validate_streaming(&self, cfg: &ModelConfig, bid: usize) -> Result<()> {
+        let dim = cfg.hc_dim();
+        let lr = cfg.hc_lowrank;
+        let ne = cfg.n_embd;
+        let n = |name: &str, want: usize, got: usize| {
+            if got == want {
+                Ok(())
+            } else {
+                Err(LoadError::BadTensor {
+                    name: format!("blk.{bid}.{name}"),
+                    detail: format!("length {got} != {want}"),
+                })
+            }
+        };
+        n("hc_attn_norm", dim, self.hc_attn_norm.len())?;
+        n("hc_ffn_norm", dim, self.hc_ffn_norm.len())?;
+        n("hc_attn_up", dim * lr, self.hc_attn_up.len())?;
+        n("hc_ffn_up", dim * lr, self.hc_ffn_up.len())?;
+        n("hc_attn_down_inject", (lr + cfg.hc_count) * dim, self.hc_attn_down_inject.len())?;
+        n("hc_ffn_down_inject", (lr + cfg.hc_count) * dim, self.hc_ffn_down_inject.len())?;
+        n("ffn_gate_inp", cfg.n_experts * ne, self.ffn_gate_inp.len())?;
+        n("ffn_gate_inp_shexp", ne, self.ffn_gate_inp_shexp.len())?;
+
+        let linear = cfg.layer_is_linear(bid);
+        let full_attn = cfg.layer_is_full_attention(bid);
+
+        if linear {
+            let qkv_w = qwen4::GDN_CONV_DIM + qwen4::GDN_VALUE_DIM;
+            n("attn_qkv_gate", qkv_w * ne, self.attn_qkv_gate.as_deref().unwrap_or(&[]).len())?;
+            n("ssm_conv1d", qwen4::GDN_CONV_DIM * cfg.ssm_conv_kernel, self.ssm_conv1d.as_deref().unwrap_or(&[]).len())?;
+            n("ssm_a", cfg.ssm_dt_rank, self.ssm_a.as_deref().unwrap_or(&[]).len())?;
+            n("ssm_dt_bias", cfg.ssm_dt_rank, self.ssm_dt_bias.as_deref().unwrap_or(&[]).len())?;
+            n("ssm_norm", cfg.ssm_state, self.ssm_norm.as_deref().unwrap_or(&[]).len())?;
+            n("ssm_out", ne * cfg.ssm_inner, self.ssm_out.as_deref().unwrap_or(&[]).len())?;
+            n("ssm_beta_alpha", 2 * cfg.ssm_dt_rank * ne, self.ssm_beta_alpha.as_deref().unwrap_or(&[]).len())?;
+            for (name, w) in [
+                ("attn_q", &self.attn_q),
+                ("attn_k", &self.attn_k),
+                ("attn_v", &self.attn_v),
+                ("attn_output", &self.attn_output),
+                ("attn_q_norm", &self.attn_q_norm),
+                ("attn_k_norm", &self.attn_k_norm),
+            ] {
+                if w.is_some() {
+                    return Err(LoadError::BadTensor {
+                        name: format!("blk.{bid}.{name}"),
+                        detail: "QSA field present on a GDN layer".into(),
+                    });
+                }
+            }
+        }
+        if full_attn {
+            let q_rows = cfg.n_head * 2 * cfg.key_length;
+            let kv_rows = cfg.n_head_kv * cfg.key_length;
+            n("attn_q", q_rows * ne, self.attn_q.as_deref().unwrap_or(&[]).len())?;
+            n("attn_k", kv_rows * ne, self.attn_k.as_deref().unwrap_or(&[]).len())?;
+            n("attn_v", kv_rows * ne, self.attn_v.as_deref().unwrap_or(&[]).len())?;
+            n("attn_output", ne * cfg.n_head * cfg.value_length, self.attn_output.as_deref().unwrap_or(&[]).len())?;
+            n("attn_q_norm", cfg.key_length, self.attn_q_norm.as_deref().unwrap_or(&[]).len())?;
+            n("attn_k_norm", cfg.key_length, self.attn_k_norm.as_deref().unwrap_or(&[]).len())?;
+            let iq_rows = cfg.indexer_heads * cfg.indexer_key_dim;
+            n("indexer.q_proj", iq_rows * ne, self.index_q.as_deref().unwrap_or(&[]).len())?;
+            n("indexer.k_proj", cfg.indexer_key_dim * ne, self.index_k.as_deref().unwrap_or(&[]).len())?;
+            n("indexer.q_norm", cfg.indexer_key_dim, self.index_q_norm.as_deref().unwrap_or(&[]).len())?;
+            n("indexer.k_norm", cfg.indexer_key_dim, self.index_k_norm.as_deref().unwrap_or(&[]).len())?;
+        }
+        Ok(())
+    }
+
     /// Require the PLE fields to be present and correctly sized (called by
     /// the driver for blocks in `PleConfig::ple_layers`; blk.1 is the only
     /// one). `ple_conv_kernel` is `PleConfig::conv_kernel` (4, docs §3).

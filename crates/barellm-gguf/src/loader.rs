@@ -274,6 +274,20 @@ pub fn load_block(
     ple: &PleConfig,
     bid: usize,
 ) -> Result<BlockWeights> {
+    load_block_inner(lazy, cfg, ple, bid, false)
+}
+
+/// Shared block loader. When `include_experts` is `true` the big routed-expert
+/// tensors (`ffn_gate_exps`/`ffn_up_exps`/`ffn_down_exps`) are read into the
+/// returned [`BlockWeights`]; when `false` they are left empty (the streaming
+/// path fills them from the VRAM cache on demand).
+fn load_block_inner(
+    lazy: &LazyGguf,
+    cfg: &ModelConfig,
+    ple: &PleConfig,
+    bid: usize,
+    include_experts: bool,
+) -> Result<BlockWeights> {
     let mut blk = BlockWeights {
         hc_attn_norm: block_gamma(lazy, cfg, bid, "hc_attn_norm.weight", true)?,
         hc_ffn_norm: block_gamma(lazy, cfg, bid, "hc_ffn_norm.weight", true)?,
@@ -292,9 +306,21 @@ pub fn load_block(
             lazy,
             &format!("blk.{bid}.ffn_gate_inp_shexp.weight"),
         )?,
-        gate_exps: read_f32_tensor(lazy, &format!("blk.{bid}.ffn_gate_exps.weight"))?,
-        up_exps: read_f32_tensor(lazy, &format!("blk.{bid}.ffn_up_exps.weight"))?,
-        down_exps: read_f32_tensor(lazy, &format!("blk.{bid}.ffn_down_exps.weight"))?,
+        gate_exps: if include_experts {
+            read_f32_tensor(lazy, &format!("blk.{bid}.ffn_gate_exps.weight"))?
+        } else {
+            Vec::new()
+        },
+        up_exps: if include_experts {
+            read_f32_tensor(lazy, &format!("blk.{bid}.ffn_up_exps.weight"))?
+        } else {
+            Vec::new()
+        },
+        down_exps: if include_experts {
+            read_f32_tensor(lazy, &format!("blk.{bid}.ffn_down_exps.weight"))?
+        } else {
+            Vec::new()
+        },
         sh_gate: read_f32_tensor(lazy, &format!("blk.{bid}.ffn_gate_shexp.weight"))?,
         sh_up: read_f32_tensor(lazy, &format!("blk.{bid}.ffn_up_shexp.weight"))?,
         sh_down: read_f32_tensor(lazy, &format!("blk.{bid}.ffn_down_shexp.weight"))?,
@@ -358,6 +384,34 @@ pub fn load_block(
     Ok(blk)
 }
 
+/// Load one transformer block **with the big MoE expert tensors omitted**, for
+/// the Stage 3/4 expert-streaming path (`barellm_cuda::moe::ExpertCache`).
+///
+/// Identical to [`load_block`] except that `gate_exps`/`up_exps`/`down_exps`
+/// (the ~110 GB-per-trunk tensor that dominates footprint) are left as empty
+/// `Vec`s instead of read into host memory. The shared expert (`sh_*`) and every
+/// non-expert weight (attention, norm, router, PLE) are loaded as usual — they
+/// are small and stay resident. At decode time the driver pulls each routed
+/// expert on demand via [`load_expert`] + the VRAM [`ExpertCache`], so only the
+/// TOP_K active experts are ever in host RAM at once.
+///
+/// `blk.validate(cfg, bid)` is *not* called here: the expert tensors are
+/// intentionally empty, and the expert-presence check happens against the
+/// on-demand fetch path instead.
+pub fn load_block_streaming(
+    lazy: &LazyGguf,
+    cfg: &ModelConfig,
+    ple: &PleConfig,
+    bid: usize,
+) -> Result<BlockWeights> {
+    // include_experts = false: routed-expert tensors stay empty; the driver
+    // pulls them on demand via `load_expert` + the VRAM cache.
+    let blk = load_block_inner(lazy, cfg, ple, bid, false)?;
+    // Expert tensors are intentionally empty; validate non-expert structure.
+    blk.validate_streaming(cfg, bid)?;
+    Ok(blk)
+}
+
 // ---------------------------------------------------------------------------
 // Eager driver
 // ---------------------------------------------------------------------------
@@ -402,6 +456,13 @@ impl LoadedModel {
     /// Load one transformer block (see [`load_block`]).
     pub fn load_block(&self, bid: usize) -> Result<BlockWeights> {
         load_block(&self.lazy, &self.config, &self.ple, bid)
+    }
+
+    /// Load one transformer block **without the big routed-expert tensors**
+    /// (see [`load_block_streaming`]). The Stage 3/4 expert-streaming driver
+    /// pulls routed experts on demand via [`load_expert`] + the VRAM cache.
+    pub fn load_block_streaming(&self, bid: usize) -> Result<BlockWeights> {
+        load_block_streaming(&self.lazy, &self.config, &self.ple, bid)
     }
 
     /// PLE row-gather view over shard 3's `per_layer_token_embd.weight`.
