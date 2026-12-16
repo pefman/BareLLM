@@ -7,6 +7,7 @@ members = [
     "crates/barellm-hf",
     "crates/barellm-cli",
     "crates/barellm-testkit",
+    "crates/barellm-cuda",
 ]
 
 [workspace.package]
@@ -22,6 +23,7 @@ barellm-gguf = { path = "crates/barellm-gguf" }
 barellm-tok = { path = "crates/barellm-tok" }
 barellm-hf = { path = "crates/barellm-hf" }
 barellm-testkit = { path = "crates/barellm-testkit" }
+barellm-cuda = { path = "crates/barellm-cuda" }
 
 # Phase A/B stubs declare deps ahead of wiring (tok/hf → core, cli → tok/hf,
 # testkit's first consumer lands later); silence cargo's unused-dependency
