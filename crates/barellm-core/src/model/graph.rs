@@ -157,7 +157,7 @@ impl DecodeState {
     }
 
     /// Roll the PLE window after processing a token.
-    fn roll_ple_window(&mut self, token: u32) {
+    pub fn roll_ple_window(&mut self, token: u32) {
         if self.ple_window.len() > 1 {
             self.ple_window.remove(0);
         }

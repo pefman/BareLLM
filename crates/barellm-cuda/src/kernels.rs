@@ -1551,6 +1551,11 @@ pub fn gpu_topk(kernel: &Kernel, values: &[f32], k: usize) -> Result<(Vec<f32>, 
 /// `+`/`·`/`/` rounding matches. Blocks = `n_q * n_q_heads`, 1 thread each
 /// (the serial softmax reduction is simplest and bit-faithful this way).
 pub const ATTENTION_SEL_KERNEL_SRC: &str = r#"
+// NVRTC does not predefine INFINITY; derive ±inf from the bit pattern so the
+// kernel compiles without <math_constants.h> (keeps the load flag set minimal).
+#define POS_INF (__int_as_float(0x7f800000))
+#define NEG_INF (__int_as_float(0xff800000))
+
 extern "C" __global__ void attention_sel(
     const float* __restrict__ q,
     const float* __restrict__ k,
@@ -1577,7 +1582,7 @@ extern "C" __global__ void attention_sel(
     int out_off = t * q_row_len + h * head_dim;
 
     // Pass 1: scores + max.
-    float m = -INFINITY;
+    float m = NEG_INF;
     for (int s = 0; s < n_kv; ++s) {
         int k_off = s * kv_row_len + hkv * head_dim;
         float dot = 0.0f;
@@ -1587,7 +1592,7 @@ extern "C" __global__ void attention_sel(
         float sc = dot * kq_scale + sel[t * n_kv + s];
         if (sc > m) m = sc;
     }
-    if (m == -INFINITY) {
+    if (m == NEG_INF) {
         for (int d = 0; d < head_dim; ++d) out[out_off + d] = 0.0f;
         return;
     }
