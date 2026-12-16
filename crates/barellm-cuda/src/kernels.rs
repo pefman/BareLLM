@@ -249,6 +249,263 @@ pub fn gpu_rmsnorm_1pw(
     Ok(out)
 }
 
+/// Plain-gamma RMSNorm kernel source (parity with `rmsnorm_plain`).
+///
+/// Same structure as `rmsnorm_1pw` but gamma is applied as-is (`out_i =
+/// x_i · inv · w_i`, NOT `· (1+w_i)`) — callers pass the pre-folded `1+w` the
+/// GGUF converter produces. Uses only `+ - * / sqrt`, so TIER 1 (bit-exact)
+/// under `-fmad=false`. One block, thread 0 serial ascending sum.
+pub const RMSNORM_PLAIN_KERNEL_SRC: &str = r#"
+extern "C" __global__ void rmsnorm_plain(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    int n,
+    float eps)
+{
+    __shared__ float inv_sh;
+    if (threadIdx.x == 0) {
+        float sum = 0.0f;
+        for (int i = 0; i < n; ++i) {
+            sum += x[i] * x[i];
+        }
+        inv_sh = 1.0f / sqrtf((sum / (float)n) + eps);
+    }
+    __syncthreads();
+    float inv = inv_sh;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        // 3-term multiply order preserved: x_i * inv * w_i.
+        out[i] = x[i] * inv * w[i];
+    }
+}
+"#;
+
+/// GPU rmsnorm_plain (Tier 1, bit-exact). Parity-tested below.
+pub fn gpu_rmsnorm_plain(
+    kernel: &Kernel,
+    x: &[f32],
+    w: &[f32],
+    eps: f32,
+    block_dim: u32,
+) -> Result<Vec<f32>, CudaError> {
+    assert_eq!(x.len(), w.len(), "gpu_rmsnorm_plain: x/w length");
+    let n = x.len();
+    if n == 0 {
+        return Ok(vec![]);
+    }
+    let dx = DeviceBuf::new(n)?;
+    let dw = DeviceBuf::new(n)?;
+    let dout = DeviceBuf::new(n)?;
+    dx.upload(x)?;
+    dw.upload(w)?;
+    let mut ax: CUdeviceptr = dx.as_ptr();
+    let mut aw: CUdeviceptr = dw.as_ptr();
+    let mut aout: CUdeviceptr = dout.as_ptr();
+    let mut an: i32 = n as i32;
+    let mut aeps: f32 = eps;
+    let arg_ptrs: [*mut std::ffi::c_void; 5] = [
+        &mut ax as *mut CUdeviceptr as *mut _,
+        &mut aw as *mut CUdeviceptr as *mut _,
+        &mut aout as *mut CUdeviceptr as *mut _,
+        &mut an as *mut i32 as *mut _,
+        &mut aeps as *mut f32 as *mut _,
+    ];
+    kernel.launch((1, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError {
+            code: last,
+            message: "cudaGetLastError after launch".into(),
+            context: "gpu_rmsnorm_plain",
+        });
+    }
+    crate::device::device_sync()?;
+    let mut out = vec![0.0f32; n];
+    dout.download(&mut out)?;
+    Ok(out)
+}
+
+/// Gated RMSNorm kernel source (parity with `rmsnorm_gated`).
+///
+/// `r_i = x_i · inv · (1 + w_i)`, then `out_i = r_i · sigmoid(gate_i)` — the
+/// Qwen3.5-style sigmoid output gate (NOT silu). The rmsnorm part is the same
+/// `(1+w)` reduction as `rmsnorm_1pw`; the extra sigmoid makes this TIER 2
+/// (tolerance): sigmoid's expf divergence (probe: up to 2 ULP) composes with
+/// the two preceding multiplies. One block, thread 0 serial ascending sum.
+pub const RMSNORM_GATED_KERNEL_SRC: &str = r#"
+extern "C" __global__ void rmsnorm_gated(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ gate,
+    float* __restrict__ out,
+    int n,
+    float eps)
+{
+    __shared__ float inv_sh;
+    if (threadIdx.x == 0) {
+        float sum = 0.0f;
+        for (int i = 0; i < n; ++i) {
+            sum += x[i] * x[i];
+        }
+        inv_sh = 1.0f / sqrtf((sum / (float)n) + eps);
+    }
+    __syncthreads();
+    float inv = inv_sh;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        float r = (x[i] * inv) * (1.0f + w[i]);
+        // sigmoid(gate) = 1/(1+exp(-gate)); matches rmsnorm_gated's gate.
+        out[i] = r * (1.0f / (1.0f + expf(-gate[i])));
+    }
+}
+"#;
+
+/// GPU rmsnorm_gated (Tier 2, tolerance). Parity-tested below.
+pub fn gpu_rmsnorm_gated(
+    kernel: &Kernel,
+    x: &[f32],
+    w: &[f32],
+    gate: &[f32],
+    eps: f32,
+    block_dim: u32,
+) -> Result<Vec<f32>, CudaError> {
+    assert_eq!(x.len(), w.len(), "gpu_rmsnorm_gated: x/w length");
+    assert_eq!(x.len(), gate.len(), "gpu_rmsnorm_gated: gate length");
+    let n = x.len();
+    if n == 0 {
+        return Ok(vec![]);
+    }
+    let dx = DeviceBuf::new(n)?;
+    let dw = DeviceBuf::new(n)?;
+    let dgate = DeviceBuf::new(n)?;
+    let dout = DeviceBuf::new(n)?;
+    dx.upload(x)?;
+    dw.upload(w)?;
+    dgate.upload(gate)?;
+    let mut ax: CUdeviceptr = dx.as_ptr();
+    let mut aw: CUdeviceptr = dw.as_ptr();
+    let mut agu: CUdeviceptr = dgate.as_ptr();
+    let mut aout: CUdeviceptr = dout.as_ptr();
+    let mut an: i32 = n as i32;
+    let mut aeps: f32 = eps;
+    let arg_ptrs: [*mut std::ffi::c_void; 6] = [
+        &mut ax as *mut CUdeviceptr as *mut _,
+        &mut aw as *mut CUdeviceptr as *mut _,
+        &mut agu as *mut CUdeviceptr as *mut _,
+        &mut aout as *mut CUdeviceptr as *mut _,
+        &mut an as *mut i32 as *mut _,
+        &mut aeps as *mut f32 as *mut _,
+    ];
+    kernel.launch((1, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError {
+            code: last,
+            message: "cudaGetLastError after launch".into(),
+            context: "gpu_rmsnorm_gated",
+        });
+    }
+    crate::device::device_sync()?;
+    let mut out = vec![0.0f32; n];
+    dout.download(&mut out)?;
+    Ok(out)
+}
+
+/// Per-column 3-D RMSNorm kernel source (parity with `rms_norm_col3d`).
+///
+/// `x` is row-major `[D·Hc][nt]`: element (d,h,t) at `d*(Hc*nt) + h*nt + t`.
+/// Each (h,t) column j (= h*nt + t) is normalized over `d` in ascending order,
+/// gamma flat `[D*Hc]` pre-folded `1+w` applied as-is:
+/// `out[d*cols+j] = x[d*cols+j] * inv_j * w[d*hc+h]`, where `cols = hc*nt`.
+///
+/// TIER 1 (bit-exact): sqrt/arith only. One block per column; thread 0 does
+/// the ascending-d reduction. `dim` (D) is the reduction length, `cols` the
+/// column count (grid).
+pub const RMS_NORM_COL3D_KERNEL_SRC: &str = r#"
+extern "C" __global__ void rms_norm_col3d(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    int dim,
+    int hc,
+    int nt,
+    float eps)
+{
+    int j = blockIdx.x;            // column index in [0, hc*nt)
+    int cols = hc * nt;            // stride between d layers
+    int h = j / nt;                // head for this column
+    __shared__ float inv_sh;
+    // Thread 0: ascending-d sum of squares (matches CPU serial loop).
+    if (threadIdx.x == 0) {
+        float sum = 0.0f;
+        for (int d = 0; d < dim; ++d) {
+            float v = x[(size_t)d * cols + j];
+            sum += v * v;
+        }
+        inv_sh = 1.0f / sqrtf((sum / (float)dim) + eps);
+    }
+    __syncthreads();
+    float inv = inv_sh;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+        size_t idx = (size_t)d * cols + j;
+        // gamma is flat [dim*hc], element (d, h) at d*hc + h.
+        out[idx] = x[idx] * inv * w[(size_t)d * hc + h];
+    }
+}
+"#;
+
+/// GPU rms_norm_col3d (Tier 1, bit-exact). Parity-tested below.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_rms_norm_col3d(
+    kernel: &Kernel,
+    x: &[f32],
+    w: &[f32],
+    dim: usize,
+    hc: usize,
+    nt: usize,
+    eps: f32,
+    block_dim: u32,
+) -> Result<Vec<f32>, CudaError> {
+    assert_eq!(x.len(), dim * hc * nt, "gpu_rms_norm_col3d: x length");
+    assert_eq!(w.len(), dim * hc, "gpu_rms_norm_col3d: w length");
+    assert!(hc > 0 && nt > 0 && dim > 0, "gpu_rms_norm_col3d: dims > 0");
+    let cols = hc * nt;
+
+    let dx = DeviceBuf::new(x.len())?;
+    let dw = DeviceBuf::new(w.len())?;
+    let dout = DeviceBuf::new(x.len())?;
+    dx.upload(x)?;
+    dw.upload(w)?;
+    let mut ax: CUdeviceptr = dx.as_ptr();
+    let mut aw: CUdeviceptr = dw.as_ptr();
+    let mut aout: CUdeviceptr = dout.as_ptr();
+    let mut adim: i32 = dim as i32;
+    let mut ahc: i32 = hc as i32;
+    let mut ant: i32 = nt as i32;
+    let mut aeps: f32 = eps;
+    let arg_ptrs: [*mut std::ffi::c_void; 7] = [
+        &mut ax as *mut CUdeviceptr as *mut _,
+        &mut aw as *mut CUdeviceptr as *mut _,
+        &mut aout as *mut CUdeviceptr as *mut _,
+        &mut adim as *mut i32 as *mut _,
+        &mut ahc as *mut i32 as *mut _,
+        &mut ant as *mut i32 as *mut _,
+        &mut aeps as *mut f32 as *mut _,
+    ];
+    kernel.launch((cols as u32, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError {
+            code: last,
+            message: "cudaGetLastError after launch".into(),
+            context: "gpu_rms_norm_col3d",
+        });
+    }
+    crate::device::device_sync()?;
+    let mut out = vec![0.0f32; x.len()];
+    dout.download(&mut out)?;
+    Ok(out)
+}
+
 /// Matvec kernel source (parity with `matvec_f32`).
 ///
 /// Row-major `A: (m x k)`, vector `x: (k)`, out `y = A*x : (m)`. One thread per
@@ -735,7 +992,7 @@ mod tests {
     use barellm_core::ops::act::{sigmoid_into, silu, softplus, swiglu_split};
     use barellm_core::ops::gdn::gdn_l2_norm;
     use barellm_core::ops::matmul::matvec_f32;
-    use barellm_core::ops::rmsnorm::rmsnorm_1pw;
+    use barellm_core::ops::rmsnorm::{rms_norm_col3d, rmsnorm_1pw, rmsnorm_gated, rmsnorm_plain};
     use barellm_core::ops::softmax::softmax;
 
     /// Build the rmsnorm kernel, or skip if no GPU is available.
@@ -833,6 +1090,75 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
 
         // Tier 1: bit-exact parity (the whole point of determinism-first).
         assert_bit_exact(&gpu_out, &cpu_out, "rmsnorm");
+    }
+
+    /// Parity: GPU rmsnorm_plain must match the CPU golden bit-for-bit
+    /// (Tier 1 — the QSA index_q/index_k norm path uses pre-folded `1+w`
+    /// gamma applied as-is).
+    #[test]
+    fn gpu_rmsnorm_plain_matches_cpu_golden() {
+        let k = match kernel_from_src(RMSNORM_PLAIN_KERNEL_SRC, "rmsnorm_plain") {
+            Some(k) => k,
+            None => return,
+        };
+        // QSA QK norm shape: head_dim 128.
+        let n = 128usize;
+        let x = lcg_range(n, 1.0, 0x9f1e_a6a1_0000_0004);
+        let w = lcg_range(n, 0.2, 0x9f1e_a6a1_0000_0005);
+        let eps = 1e-6f32;
+        let mut cpu = vec![0.0f32; n];
+        rmsnorm_plain(&mut cpu, &x, &w, eps);
+        let gpu = gpu_rmsnorm_plain(&k, &x, &w, eps, 128).expect("gpu rmsnorm_plain");
+        assert_bit_exact(&gpu, &cpu, "rmsnorm_plain");
+    }
+
+    /// Parity (Tier 2): GPU rmsnorm_gated must match the CPU golden within a
+    /// tight ULP budget. The sigmoid gate adds ~1 expf's divergence (probe:
+    /// up to 2 ULP) composed with the two preceding multiplies; budget 4 is
+    /// the same margin swiglu's inner silu held. Input over a wide range so
+    /// the gate saturates at both tails.
+    #[test]
+    fn gpu_rmsnorm_gated_matches_cpu_golden() {
+        let k = match kernel_from_src(RMSNORM_GATED_KERNEL_SRC, "rmsnorm_gated") {
+            Some(k) => k,
+            None => return,
+        };
+        // GDN ssm_norm shape: head_dim 128 (z-gate path).
+        let n = 128usize;
+        let x = lcg_range(n, 1.0, 0x6a74_0000_0000_0006);
+        let w = lcg_range(n, 0.2, 0x6a74_0000_0000_0007);
+        let gate = lcg_range(n, 6.0, 0x6a74_0000_0000_0008); // wide gate [-6,6]
+        let eps = 1e-6f32;
+        let mut cpu = vec![0.0f32; n];
+        rmsnorm_gated(&mut cpu, &x, &w, &gate, eps);
+        let gpu = gpu_rmsnorm_gated(&k, &x, &w, &gate, eps, 128).expect("gpu rmsnorm_gated");
+        assert_parity_ulp(&gpu, &cpu, 4, "rmsnorm_gated");
+    }
+
+    /// Parity: GPU rms_norm_col3d must match the CPU golden bit-for-bit
+    /// (Tier 1 — HC/PLE grouped per-column norm, sqrt/arith only). Exercises
+    /// a non-trivial [dim, hc, nt] shape with the flat [dim*hc] gamma.
+    #[test]
+    fn gpu_rms_norm_col3d_matches_cpu_golden() {
+        let k = match kernel_from_src(RMS_NORM_COL3D_KERNEL_SRC, "rms_norm_col3d") {
+            Some(k) => k,
+            None => return,
+        };
+        let dim = 16usize;
+        let hc = 4usize;
+        let nt = 5usize;
+        let mut state: u64 = 0xc013_d01d_0000_0009;
+        let mut nextf = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) as f32) / ((u32::MAX) as f32) * 2.0 - 1.0
+        };
+        let x: Vec<f32> = (0..dim * hc * nt).map(|_| nextf()).collect();
+        let w: Vec<f32> = (0..dim * hc).map(|_| nextf()).collect();
+        let eps = 1e-6f32;
+        let mut cpu = vec![0.0f32; x.len()];
+        rms_norm_col3d(&mut cpu, &x, &w, dim, hc, nt, eps);
+        let gpu = gpu_rms_norm_col3d(&k, &x, &w, dim, hc, nt, eps, 64).expect("gpu col3d");
+        assert_bit_exact(&gpu, &cpu, "rms_norm_col3d");
     }
 
     /// Build the matvec kernel, or skip if no GPU is available.
