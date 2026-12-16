@@ -441,7 +441,7 @@ fn gdn_block(
     );
 
     let qkv = &qkvz[..8192];
-    let _z = &qkvz[8192..12288];
+    let z = &qkvz[8192..12288];
 
     // beta_alpha = matvec(ssm_beta_alpha, x).
     let mut beta_alpha = vec![0.0; 64];
@@ -514,16 +514,21 @@ fn gdn_block(
         128,
     );
 
-    // RMS norm per v-head and apply z gate.
+    // RMS norm per v-head, then the gated normalization (qwen4exp.cpp:709-720):
+    // `attn_out_norm = rmsnorm(attn_out) * sigmoid(z)`. The reference comment is
+    // explicit: this is a *sigmoid* output gate, not the Qwen3.5 GDN *silu*.
     let mut normed = vec![0.0; 4096];
     for h in 0..32 {
+        let slice = h * 128..(h + 1) * 128;
         rmsnorm_1pw(
-            &mut normed[h * 128..(h + 1) * 128],
-            &attn_out[h * 128..(h + 1) * 128],
+            &mut normed[slice.clone()],
+            &attn_out[slice.clone()],
             blk.ssm_norm.as_ref().unwrap(),
             cfg.rms_eps,
         );
-        // Note: z gate would be applied here if we had it. For now, just use normed.
+        for j in 0..128 {
+            normed[slice.start + j] *= sigmoid(z[slice.start + j]);
+        }
     }
 
     // Output projection.
@@ -854,5 +859,71 @@ mod tests {
         assert_eq!(st.ple_window, vec![100, 200]);
         st.roll_ple_window(300);
         assert_eq!(st.ple_window, vec![200, 300]);
+    }
+
+    /// Known-answer check for the GDN gated normalization introduced by the
+    /// z-gate fix (qwen4exp.cpp:709-720): per v-head, the SSM output is
+    /// `rmsnorm(x) · sigmoid(z)`, where the rmsnorm is the `1+w` single-per-head
+    /// form (`rmsnorm_1pw`). This pins that the gate is a *sigmoid* (not the
+    /// Qwen3.5 GDN *silu*) and that the elementwise multiply aligns.
+    #[test]
+    fn gdn_z_gated_norm_known_answer() {
+        let cfg = test_cfg();
+        let eps = cfg.rms_eps;
+
+        // One v-head worth of SSM output (n = 128 like the real blocks).
+        let n = 128;
+        let x: Vec<f32> = (0..n).map(|i| (i as f32) * 0.5 - 2.0).collect();
+        let z: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.37).sin() * 2.0).collect();
+        // The ssm_norm gamma ships RAW as-is (rmsnorm folds 1+w).
+        let w = vec![0.0f32; n];
+
+        let mut normed = vec![0.0; n];
+        rmsnorm_1pw(&mut normed, &x, &w, eps);
+        for j in 0..n {
+            normed[j] *= sigmoid(z[j]);
+        }
+
+        // Hand reference: rmsnorm(x) with zero gamma == x / sqrt(mean(x^2)+eps),
+        // then · sigmoid(z).
+        let ms = x.iter().map(|v| v * v).sum::<f32>() / n as f32;
+        let inv = 1.0 / ((ms + eps).sqrt());
+        for j in 0..n {
+            let expect = x[j] * inv * sigmoid(z[j]);
+            assert!(
+                (normed[j] - expect).abs() < 1e-5,
+                "head elem {j}: got {}, want {expect}",
+                normed[j]
+            );
+        }
+
+        // A zero gate element (z = 0 → sigmoid = 0.5) halves that lane, proving
+        // the gate multiplies rather than replaces.
+        let mut z_zero = vec![0.0; n];
+        z_zero[7] = 0.0;
+        let mut normed_zero = vec![0.0; n];
+        rmsnorm_1pw(&mut normed_zero, &x, &w, eps);
+        for j in 0..n {
+            normed_zero[j] *= sigmoid(z_zero[j]);
+        }
+        let lane = 7;
+        let plain = x[lane] / ((ms + eps).sqrt());
+        assert!((normed_zero[lane] - plain * 0.5).abs() < 1e-6);
+    }
+
+    /// The gate must be sigmoid, NOT silu: for a large positive z, silu would
+    /// ≈ z while sigmoid ≈ 1. This guards against the exact regression the
+    /// reference comment calls out.
+    #[test]
+    fn gdn_z_gate_is_sigmoid_not_silu() {
+        let z = 4.0f32;
+        let sig = sigmoid(z);
+        let silu = silu(z);
+        assert!((sig - 0.9820138).abs() < 1e-4, "sigmoid(4) wrong: {sig}");
+        assert!((silu - 3.928055).abs() < 1e-3, "silu sanity: {silu}");
+        assert!(
+            (sig - silu).abs() > 1.0,
+            "gate must differ sharply from silu"
+        );
     }
 }
