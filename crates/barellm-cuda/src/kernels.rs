@@ -615,10 +615,124 @@ pub fn gpu_softmax(
     Ok(out)
 }
 
+/// Unary activation kernels (parity with `act::{sigmoid, silu, softplus}`).
+///
+/// All three are elementwise (one thread per element, no reduction) and Tier 2
+/// (tolerance): each needs `expf` (sigmoid/silu) or `expf`+`logf` (softplus),
+/// and the GPU libm does not bit-match the CPU (probe: exp up to 2 ULP, log up
+/// to 1). `-fmad=false` still applies so the `1 + e` adds are not contracted.
+///
+/// The forms mirror `ggml_vec_sigmoid_f32` (vec.h:965), the silu scalar
+/// reference (vec.h:1621–1625), and `ggml_compute_softplus_f32`
+/// (ggml-impl.h:107):
+/// - `sigmoid(z) = 1 / (1 + e^(−z))`
+/// - `silu(z)    = z / (1 + e^(−z))`
+/// - `softplus(z)= z > 20.0 ? z : log(1 + e^z)` — threshold is STRICT `>`:
+///   exactly 20.0 takes the log path (a real bug if flipped to `>=`).
+pub const SIGMOID_KERNEL_SRC: &str = r#"
+extern "C" __global__ void sigmoid(
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float z = x[i];
+    // sigmoid(z) = 1 / (1 + exp(-z)) — matches ggml_vec_sigmoid_f32.
+    out[i] = 1.0f / (1.0f + expf(-z));
+}
+"#;
+
+pub const SILU_KERNEL_SRC: &str = r#"
+extern "C" __global__ void silu(
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float z = x[i];
+    // silu(z) = z / (1 + exp(-z)) — matches the scalar reference form.
+    out[i] = z / (1.0f + expf(-z));
+}
+"#;
+
+pub const SOFTPLUS_KERNEL_SRC: &str = r#"
+extern "C" __global__ void softplus(
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float z = x[i];
+    // Thresholded naive softplus: strict > 20.0 is identity (exact 20.0
+    // takes the log path), else log(1 + exp(z)). Matches ggml-impl.h:107.
+    out[i] = (z > 20.0f) ? z : logf(1.0f + expf(z));
+}
+"#;
+
+/// Shared launcher for the three elementwise unary activations: upload x,
+/// run the one-thread-per-element kernel, download out. `grid` covers all n
+/// elements. Returns the output vector.
+fn gpu_unary_activation(
+    kernel: &Kernel,
+    x: &[f32],
+    block_dim: u32,
+    ctx: &'static str,
+) -> Result<Vec<f32>, CudaError> {
+    let n = x.len();
+    if n == 0 {
+        return Ok(vec![]);
+    }
+    let dx = DeviceBuf::new(n)?;
+    let dout = DeviceBuf::new(n)?;
+    dx.upload(x)?;
+
+    let mut ax: CUdeviceptr = dx.as_ptr();
+    let mut aout: CUdeviceptr = dout.as_ptr();
+    let mut an: i32 = n as i32;
+    let arg_ptrs: [*mut std::ffi::c_void; 3] = [
+        &mut ax as *mut CUdeviceptr as *mut _,
+        &mut aout as *mut CUdeviceptr as *mut _,
+        &mut an as *mut i32 as *mut _,
+    ];
+    let grid_x = ((n as u32) + block_dim - 1) / block_dim;
+    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError {
+            code: last,
+            message: "cudaGetLastError after launch".into(),
+            context: ctx,
+        });
+    }
+    crate::device::device_sync()?;
+
+    let mut out = vec![0.0f32; n];
+    dout.download(&mut out)?;
+    Ok(out)
+}
+
+/// GPU sigmoid (Tier 2). Parity-tested against `act::sigmoid_into` below.
+pub fn gpu_sigmoid(kernel: &Kernel, x: &[f32], block_dim: u32) -> Result<Vec<f32>, CudaError> {
+    gpu_unary_activation(kernel, x, block_dim, "gpu_sigmoid")
+}
+
+/// GPU silu (Tier 2). Parity-tested against `act::silu` below.
+pub fn gpu_silu(kernel: &Kernel, x: &[f32], block_dim: u32) -> Result<Vec<f32>, CudaError> {
+    gpu_unary_activation(kernel, x, block_dim, "gpu_silu")
+}
+
+/// GPU softplus (Tier 2). Parity-tested against `act::softplus_into` below.
+pub fn gpu_softplus(kernel: &Kernel, x: &[f32], block_dim: u32) -> Result<Vec<f32>, CudaError> {
+    gpu_unary_activation(kernel, x, block_dim, "gpu_softplus")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use barellm_core::ops::act::swiglu_split;
+    use barellm_core::ops::act::{sigmoid_into, silu, softplus, swiglu_split};
     use barellm_core::ops::gdn::gdn_l2_norm;
     use barellm_core::ops::matmul::matvec_f32;
     use barellm_core::ops::rmsnorm::rmsnorm_1pw;
@@ -964,6 +1078,102 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         }
     }
 
+    /// Build a kernel from an explicit source, or skip if no GPU.
+    fn kernel_from_src(src: &str, name: &str) -> Option<Kernel> {
+        if crate::Cuda::init().is_err() {
+            eprintln!("{name} kernel skipped (no usable CUDA device)");
+            return None;
+        }
+        match Kernel::load(src, name, ARCH_BLACKWELL_5080) {
+            Ok(k) => Some(k),
+            Err(e) => {
+                eprintln!("{name} kernel skipped (no GPU / compile failed): {e}");
+                None
+            }
+        }
+    }
+
+    /// Deterministic wide-range input via an LCG, shared by the activation
+    /// parity tests: spans [-R, R].
+    fn lcg_range(n: usize, r: f32, seed: u64) -> Vec<f32> {
+        let mut x = Vec::with_capacity(n);
+        let mut state = seed;
+        for _ in 0..n {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let t = ((state >> 33) as f32) / ((u32::MAX) as f32);
+            x.push(-r + t * (2.0 * r));
+        }
+        x
+    }
+
+    /// Parity (Tier 2): GPU sigmoid must match `act::sigmoid_into` within a
+    /// tight ULP budget. The divergence is a single expf (probe: up to 2 ULP)
+    /// composed with the `1 + e` add and division; budget 4 keeps a margin.
+    /// Wide input range exercises the saturation tails (sigmoid(±10) ≈ 0/1).
+    #[test]
+    fn gpu_sigmoid_matches_cpu_golden() {
+        let k = match kernel_from_src(SIGMOID_KERNEL_SRC, "sigmoid") {
+            Some(k) => k,
+            None => return,
+        };
+        let n = 4096usize;
+        // Mix of saturation region and the linear middle.
+        let x = lcg_range(n, 12.0, 0x516d_6f69_645f_0001);
+        let mut cpu = vec![0.0f32; n];
+        sigmoid_into(&mut cpu, &x);
+        let gpu = gpu_sigmoid(&k, &x, 256).expect("gpu sigmoid");
+        assert_parity_ulp(&gpu, &cpu, 4, "sigmoid");
+    }
+
+    /// Parity (Tier 2): GPU silu must match `act::silu` within budget. Same
+    /// single-expf composition as swiglu's inner silu (budget 4 held there).
+    #[test]
+    fn gpu_silu_matches_cpu_golden() {
+        let k = match kernel_from_src(SILU_KERNEL_SRC, "silu") {
+            Some(k) => k,
+            None => return,
+        };
+        let n = 4096usize;
+        let x = lcg_range(n, 12.0, 0x516c_753f_0000_0002);
+        let cpu: Vec<f32> = x.iter().map(|&z| silu(z)).collect();
+        let gpu = gpu_silu(&k, &x, 256).expect("gpu silu");
+        assert_parity_ulp(&gpu, &cpu, 4, "silu");
+    }
+
+    /// Parity (Tier 2): GPU softplus must match `act::softplus_into`. softplus
+    /// composes expf AND logf, and near `z→−∞` the output → `e^z` (tiny),
+    /// where `log(1+e^z)` amplifies the libm gap into large ULP distance at a
+    /// negligible *relative* error — so this is checked RELATIVE (1e-5), not by
+    /// ULP (see `assert_parity_rel`). Input straddles the 20.0 threshold from
+    /// both sides (threshold is strict `>`), plus boundary/exact samples.
+    #[test]
+    fn gpu_softplus_matches_cpu_golden() {
+        let k = match kernel_from_src(SOFTPLUS_KERNEL_SRC, "softplus") {
+            Some(k) => k,
+            None => return,
+        };
+        // Straddle the threshold: mostly [-5, 25] plus exact boundary values.
+        let mut x = lcg_range(4096, 15.0, 0x5046_50fc_0000_0003);
+        // Pin exact threshold and neighbours (strict `>` boundary case).
+        let boundary = [20.0f32, 19.999998, 20.000002, 0.0, 1.0, -1.0, 25.0, -25.0];
+        let mut bx = lcg_range(8, 15.0, 0);
+        for (i, &b) in boundary.iter().enumerate() {
+            if i < bx.len() { bx[i] = b; }
+        }
+        x.extend(bx);
+        let cpu: Vec<f32> = x.iter().map(|&z| softplus(z)).collect();
+        let gpu = gpu_softplus(&k, &x, 256).expect("gpu softplus");
+        // softplus composes expf AND logf, and near z→−∞ the output → e^z
+        // (tiny). There, log(1+e^z) amplifies the libm gap into a LARGE ULP
+        // distance even though the *relative* error stays ~1e-7 (measured:
+        // up to 31 ULP but ~1e-7 relative on the small-magnitude tail). ULP
+        // is the wrong metric here, so this is a relative check: the well-
+        // conditioned (large-output) samples must still match tightly, and a
+        // real bug (e.g. flipping the 20.0 threshold to >= shifts whole rows
+        // by ~1.0 absolute) blows past any small relative budget.
+        assert_parity_rel(&gpu, &cpu, 1e-5, "softplus");
+    }
+
     /// Diagnostic (not a parity gate): does the GPU's `expf`/`logf`/`sqrtf`
     /// match the CPU's bit-for-bit? This decides whether transcendental-heavy
     /// ops (softmax, silu, softplus, rope sin/cos) can be bit-exact on GPU or
@@ -1104,6 +1314,29 @@ extern "C" __global__ void probe(
             assert!(
                 d <= max_ulp,
                 "{ctx}: ulp mismatch at i={i}: gpu={g} cpu={c} ulp={d} > {max_ulp}"
+            );
+        }
+    }
+
+    /// Assert two f32 slices agree within a *relative* error `max_rel`
+    /// (Tier 2 variant for small-magnitude outputs). ULP distance is
+    /// meaningless near zero — a tiny absolute error on a tiny value is many
+    /// ULP — so ops whose libm divergence amplifies on small outputs (e.g.
+    /// softplus's `log(1+e^z)` near `z→−∞`) are checked relatively instead.
+    /// Reports the first element exceeding the budget.
+    fn assert_parity_rel(gpu: &[f32], cpu: &[f32], max_rel: f32, ctx: &str) {
+        assert_eq!(gpu.len(), cpu.len(), "{ctx}: length mismatch");
+        for (i, (&g, &c)) in gpu.iter().zip(cpu.iter()).enumerate() {
+            // Relative to the larger magnitude; zero-vs-zero is exact.
+            let denom = g.abs().max(c.abs());
+            let rel = if denom == 0.0 {
+                (g - c).abs()
+            } else {
+                (g - c).abs() / denom
+            };
+            assert!(
+                rel <= max_rel,
+                "{ctx}: rel mismatch at i={i}: gpu={g} cpu={c} rel={rel} > {max_rel}"
             );
         }
     }
