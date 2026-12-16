@@ -452,6 +452,117 @@ pub fn load_model<P: AsRef<Path>>(paths: &[P]) -> Result<LoadedModel> {
     LoadedModel::from_lazy(lazy)
 }
 
+// ---------------------------------------------------------------------------
+// Per-expert loading (GPU MoE residency, Stage 3)
+// ---------------------------------------------------------------------------
+
+/// One MoE expert's gate/up/down weights, loaded on demand from disk.
+///
+/// This is the cold-miss payload for the GPU `ExpertCache`
+/// (`barellm-cuda::moe`): the router picks TOP_K=8 of N_EXPERTS=256 experts
+/// per token, so instead of loading a whole block (~3 GB, all 256 experts) we
+/// read just the 8 experts that actually run. Layout matches
+/// `barellm-core`'s expert slicing (`graph.rs`: gate/up are
+/// `chunks_exact(n_ff_expert * n_embd)`, down `chunks_exact(n_embd *
+/// n_ff_expert)`), so each expert is a contiguous slice of the fused
+/// `ffn_{gate,up,down}_exps` tensor.
+///
+/// GGUF dims are fastest-first: `ffn_gate_exps.weight` ships
+/// `[n_embd, n_ff_expert, n_experts]` (ne0 = row width = n_embd), so expert
+/// `e`'s gate matrix is the contiguous `[n_ff_expert][n_embd]` block at
+/// `file_offset + e * (n_ff_expert * n_embd * elem_size)`. BF16 is promoted
+/// to f32 exactly (`bits << 16`), same as `decode.rs`.
+#[derive(Clone, Debug)]
+pub struct ExpertSlice {
+    pub gate: Vec<f32>,
+    pub up: Vec<f32>,
+    pub down: Vec<f32>,
+}
+
+/// Read expert `eid` of block `bid`'s fused gate/up/down tensors from disk,
+/// promoting BF16→f32. Returns the three matrices in the engine's row-major
+/// f32 layout (gate/up `[n_ff][n_embd]`, down `[n_embd][n_ff]`).
+///
+/// # Errors
+/// `LoadError::MissingTensor` if any of the three fused tensors is absent,
+/// `LoadError::BadTensor` if the tensor's dtype/shape doesn't match the
+/// expected unquantized layout, or `LoadError::Incomplete` on a short read.
+pub fn load_expert(lazy: &LazyGguf, cfg: &ModelConfig, bid: usize, eid: usize) -> Result<ExpertSlice> {
+    let n_embd = cfg.n_embd;
+    let n_ff = cfg.n_ff_expert;
+    let n_experts = cfg.n_experts;
+    if eid >= n_experts {
+        return Err(LoadError::Incomplete(format!(
+            "expert id {eid} >= n_experts {n_experts}"
+        )));
+    }
+
+    // Per-expert element counts (gate/up: n_ff*n_embd; down: n_embd*n_ff —
+    // same count, transposed role).
+    let gate_up_elems = n_ff * n_embd;
+    let down_elems = n_embd * n_ff;
+
+    let gate = read_expert_matrix(lazy, &format!("blk.{bid}.ffn_gate_exps.weight"), eid, gate_up_elems)?;
+    let up = read_expert_matrix(lazy, &format!("blk.{bid}.ffn_up_exps.weight"), eid, gate_up_elems)?;
+    let down = read_expert_matrix(lazy, &format!("blk.{bid}.ffn_down_exps.weight"), eid, down_elems)?;
+
+    Ok(ExpertSlice { gate, up, down })
+}
+
+/// Read one expert's matrix from a fused `[n_experts, ...]` tensor.
+///
+/// `per_expert_elems` is the element count per expert slice. Reads only that
+/// expert's bytes (not the whole fused tensor) via `LazyGguf::read_bytes` at
+/// `file_offset + eid * per_expert_bytes`. (The `eid < n_experts` bounds check
+/// lives in [`load_expert`].)
+fn read_expert_matrix(
+    lazy: &LazyGguf,
+    name: &str,
+    eid: usize,
+    per_expert_elems: usize,
+) -> Result<Vec<f32>> {
+    let t = lazy
+        .get(name.as_bytes())
+        .ok_or_else(|| LoadError::MissingTensor(name.to_string()))?;
+
+    // Only the two unquantized types are supported (decode.rs convention).
+    let elem_size = match t.ggml_type {
+        0 => 4usize, // f32
+        30 => 2usize, // BF16
+        other => {
+            return Err(LoadError::BadTensor {
+                name: name.to_string(),
+                detail: format!("unsupported ggml type {other} (expected f32/BF16)"),
+            })
+        }
+    };
+
+    let per_expert_bytes = per_expert_elems * elem_size;
+    let file_offset = t.file_offset + (eid as u64) * (per_expert_bytes as u64);
+
+    let mut buf = vec![0u8; per_expert_bytes];
+    lazy.read_bytes(t.shard, file_offset, &mut buf)
+        .map_err(|e| LoadError::Incomplete(format!("read {name} expert {eid}: {e}")))?;
+
+    // Promote to f32 (BF16 = bits << 16; f32 = LE u32).
+    let mut out = vec![0.0f32; per_expert_elems];
+    match t.ggml_type {
+        0 => {
+            for (i, chunk) in buf.chunks_exact(4).enumerate() {
+                out[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+        }
+        30 => {
+            for (i, chunk) in buf.chunks_exact(2).enumerate() {
+                let bits = u16::from_le_bytes([chunk[0], chunk[1]]) as u32;
+                out[i] = f32::from_bits(bits << 16);
+            }
+        }
+        _ => unreachable!("ggml_type validated above"),
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

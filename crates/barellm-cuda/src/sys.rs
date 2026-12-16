@@ -66,16 +66,24 @@ unsafe extern "C" {
     pub fn cudaMalloc(devPtr: *mut CUdeviceptr, size: usize) -> cudaError_t;
     /// Free device memory previously returned by `cudaMalloc`.
     pub fn cudaFree(devPtr: CUdeviceptr) -> cudaError_t;
-    /// Copy between host and device. `kind` selects direction.
+    /// Fill device memory with a constant byte value.
+    pub fn cudaMemset(devPtr: CUdeviceptr, value: i32, count: usize) -> cudaError_t;
+    /// Copy between host and device. Mirrors the C prototype
+    /// `cudaMemcpy(void* dst, const void* src, size_t count, cudaMemcpyKind kind)`
+    /// exactly: `dst` is the *destination* (host or device, per `kind`) and
+    /// `src` is the *source*. For host->device pass the device pointer as
+    /// `dst` and the host pointer as `src`; for device->host the reverse.
+    /// (Earlier revisions typed `dst` as `CUdeviceptr`, which forced callers to
+    /// swap arg order on D2H and produced silent no-op copies.)
     pub fn cudaMemcpy(
-        dst: CUdeviceptr,
+        dst: *mut c_void,
         src: *const c_void,
         count: usize,
         kind: cudaMemcpyKind,
     ) -> cudaError_t;
     /// Synchronous variant of memcpy on a stream (stream may be null).
     pub fn cudaMemcpyAsync(
-        dst: CUdeviceptr,
+        dst: *mut c_void,
         src: *const c_void,
         count: usize,
         kind: cudaMemcpyKind,
@@ -95,4 +103,85 @@ unsafe extern "C" {
     pub fn cudaStreamSynchronize(stream: CUDAStream) -> cudaError_t;
     /// Block the host until all device work across all streams completes.
     pub fn cudaDeviceSynchronize() -> cudaError_t;
+    /// Return the last error from any runtime call in this host thread (and
+    /// clear it). Used to surface async launch errors that `cuLaunchKernel`
+    /// itself does not report.
+    pub fn cudaGetLastError() -> cudaError_t;
+}
+
+// ---------------------------------------------------------------------------
+// NVRTC — runtime CUDA compilation (dep-free kernel source → PTX)
+// ---------------------------------------------------------------------------
+//
+// We compile kernel source strings at runtime with NVRTC instead of shipping
+// a prebuilt `.cu`/nvcc step or a wrapper crate. This keeps the build offline
+// and dependency-free while still producing real device code. `libnvrtc` is
+// linked by build.rs (see below); the Driver API then loads the PTX.
+
+/// NVRTC result code. `0` == `NVRTC_SUCCESS`.
+pub type nvrtcResult = i32;
+pub const NVRTC_SUCCESS: nvrtcResult = 0;
+
+/// An NVRTC program handle (opaque). Mirrors `nvrtcProgram`.
+pub type nvrtcProgram = *mut c_void;
+
+unsafe extern "C" {
+    /// Create a program from `src` (NUL-terminated), named `name`.
+    pub fn nvrtcCreateProgram(
+        prog: *mut nvrtcProgram,
+        src: *const std::os::raw::c_char,
+        name: *const std::os::raw::c_char,
+        num_headers: i32,
+        headers: *const *const std::os::raw::c_char,
+        include_names: *const *const std::os::raw::c_char,
+    ) -> nvrtcResult;
+    /// Compile the program with `num_opts` option strings.
+    pub fn nvrtcCompileProgram(prog: nvrtcProgram, num_opts: i32, opts: *const *const std::os::raw::c_char) -> nvrtcResult;
+    /// Size of the compiled PTX in bytes.
+    pub fn nvrtcGetPTXSize(prog: nvrtcProgram, ptx_size_ret: *mut usize) -> nvrtcResult;
+    /// Copy the compiled PTX into `ptx` (must be `ptx_size` bytes).
+    pub fn nvrtcGetPTX(prog: nvrtcProgram, ptx: *mut std::os::raw::c_char) -> nvrtcResult;
+    /// Size of the compilation log.
+    pub fn nvrtcGetProgramLogSize(prog: nvrtcProgram, log_size_ret: *mut usize) -> nvrtcResult;
+    /// Copy the compilation log into `log`.
+    pub fn nvrtcGetProgramLog(prog: nvrtcProgram, log: *mut std::os::raw::c_char) -> nvrtcResult;
+    /// Destroy the program.
+    pub fn nvrtcDestroyProgram(prog: *mut nvrtcProgram) -> nvrtcResult;
+}
+
+// ---------------------------------------------------------------------------
+// Driver API — load PTX module + launch kernel
+// ---------------------------------------------------------------------------
+//
+// After NVRTC produces PTX, the Driver API loads it into a module and we
+// launch the kernel via cuLaunchKernel. These are the minimal entry points for
+// that path (single-GPU, default context).
+
+/// A Driver-API module handle (opaque). Mirrors `CUmodule`.
+pub type CUmodule = *mut c_void;
+/// A Driver-API function handle (opaque). Mirrors `CUfunction`.
+pub type CUfunction = *mut c_void;
+
+unsafe extern "C" {
+    /// Load a PTX/CUBIN image into a module.
+    pub fn cuModuleLoadData(module: *mut CUmodule, image: *const c_void) -> cudaError_t;
+    /// Unload a module.
+    pub fn cuModuleUnload(module: CUmodule) -> cudaError_t;
+    /// Look up a kernel function by name in a module.
+    pub fn cuModuleGetFunction(f: *mut CUfunction, module: CUmodule, name: *const std::os::raw::c_char) -> cudaError_t;
+    /// Launch a kernel: `grid`/`block` are (x,y,z); `args` is an array of
+    /// pointers to each kernel argument; `shared_mem_bytes` is dynamic smem.
+    pub fn cuLaunchKernel(
+        f: CUfunction,
+        grid_dim_x: u32,
+        grid_dim_y: u32,
+        grid_dim_z: u32,
+        block_dim_x: u32,
+        block_dim_y: u32,
+        block_dim_z: u32,
+        shared_mem_bytes: u32,
+        stream: CUDAStream,
+        kernel_params: *mut *mut c_void,
+        extra: *mut *mut c_void,
+    ) -> cudaError_t;
 }

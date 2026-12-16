@@ -109,6 +109,9 @@ fn main() {
         println!("cargo:rustc-link-search=native={}", lib_dir.display());
         // Runtime API: cudaMalloc, cudaMemcpy, kernel launch host stubs, etc.
         println!("cargo:rustc-link-lib=dylib=cudart");
+        // NVRTC: runtime compilation of kernel source strings to PTX. Lives in
+        // the same toolkit lib dir as cudart.
+        println!("cargo:rustc-link-lib=dylib=nvrtc");
     } else {
         println!(
             "cargo:warning=barellm-cuda: found toolkit at {} but no libcudart.so under lib64/lib",

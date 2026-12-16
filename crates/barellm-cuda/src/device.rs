@@ -82,6 +82,13 @@ impl Cuda {
         // Single-GPU path: target device 0 (RTX 5080 on this box).
         check(unsafe { cudaSetDevice(0) }, "cudaSetDevice")?;
 
+        // Force a current CUDA context to exist. The Runtime API creates one
+        // lazily, but Driver-API calls like `cuModuleLoadData` (used to load
+        // NVRTC-compiled PTX) require a *current* context and fail with
+        // CUDA_ERROR_INVALID_CONTEXT (201) otherwise. `cudaFree(0)` is the
+        // canonical way to force context initialization without allocating.
+        check(unsafe { cudaFree(0) }, "cudaFree(0) context init")?;
+
         Ok(Cuda { device_count: count, _private: () })
     }
 
@@ -137,7 +144,15 @@ impl<T> DeviceBuf<T> {
         assert_eq!(host.len(), self.len, "DeviceBuf::upload length mismatch");
         let bytes = host.len() * std::mem::size_of::<T>();
         check(
-            unsafe { cudaMemcpy(self.ptr, host.as_ptr() as *const _, bytes, MEMCPY_HOST_TO_DEVICE) },
+            // H2D: dst = device buffer, src = host slice.
+            unsafe {
+                cudaMemcpy(
+                    self.ptr as *mut _,
+                    host.as_ptr() as *const _,
+                    bytes,
+                    MEMCPY_HOST_TO_DEVICE,
+                )
+            },
             "cudaMemcpy H2D",
         )
     }
@@ -147,7 +162,16 @@ impl<T> DeviceBuf<T> {
         assert_eq!(host.len(), self.len, "DeviceBuf::download length mismatch");
         let bytes = host.len() * std::mem::size_of::<T>();
         check(
-            unsafe { cudaMemcpy(self.ptr, host.as_mut_ptr() as *mut _, bytes, MEMCPY_DEVICE_TO_HOST) },
+            // D2H: dst = host slice, src = device buffer. (Arg order matters:
+            // swapping these makes CUDA treat it as a wrong-direction copy.)
+            unsafe {
+                cudaMemcpy(
+                    host.as_mut_ptr() as *mut _,
+                    self.ptr as *const _,
+                    bytes,
+                    MEMCPY_DEVICE_TO_HOST,
+                )
+            },
             "cudaMemcpy D2H",
         )
     }
@@ -159,7 +183,14 @@ impl<T> DeviceBuf<T> {
         let bytes = self.len * std::mem::size_of::<T>();
         let zeros = vec![0u8; bytes];
         check(
-            unsafe { cudaMemcpy(self.ptr, zeros.as_ptr() as *const _, bytes, MEMCPY_HOST_TO_DEVICE) },
+            unsafe {
+                cudaMemcpy(
+                    self.ptr as *mut _,
+                    zeros.as_ptr() as *const _,
+                    bytes,
+                    MEMCPY_HOST_TO_DEVICE,
+                )
+            },
             "cudaMemcpy zero",
         )
     }

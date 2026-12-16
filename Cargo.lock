@@ -19,6 +19,10 @@ version = "0.1.0"
 [[package]]
 name = "barellm-cuda"
 version = "0.1.0"
+dependencies = [
+ "barellm-core",
+ "barellm-gguf",
+]
 
 [[package]]
 name = "barellm-gguf"

@@ -6,6 +6,8 @@ license.workspace = true
 description = "Dep-free CUDA bring-up layer: raw Driver/Runtime FFI + MoE VRAM residency for Blackwell"
 
 [dependencies]
+barellm-core.workspace = true
+barellm-gguf.workspace = true
 
 [build-dependencies]
 
