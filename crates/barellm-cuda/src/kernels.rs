@@ -330,9 +330,110 @@ pub fn gpu_matvec_f32(
     Ok(y)
 }
 
+/// GDN L2 (RMS) norm kernel source (parity with `gdn_l2_norm`).
+///
+/// Per contiguous row of length `n`:
+/// - `inv_rms = 1.0 / sqrt((sum x²)/n + eps/n)`, sum ascending f32;
+/// - `y_i = (x_i * inv_rms) * (1.0/sqrt(n))` — the 3-step multiply order is
+///   preserved for bit-fidelity (rms result first, then the 1/sqrt(n) scale).
+///
+/// Uses only `+`,`*`,`/`,`sqrt` (no exp/log), so it is fully bit-exact on the
+/// GPU under `-fmad=false` (separate mul/add roundings match the CPU). One
+/// block per row; thread 0 does the serial ascending sum into shared memory,
+/// all threads sync and read it, then each writes its element. Mirrors the
+/// rmsnorm kernel's reduction structure.
+pub const GDN_L2_NORM_KERNEL_SRC: &str = r#"
+extern "C" __global__ void gdn_l2_norm(
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int n,
+    int rows,
+    float eps)
+{
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    const float* xr = x + (size_t)row * (size_t)n;
+    float* orow = out + (size_t)row * (size_t)n;
+
+    // Static shared: the row's inverse-RMS scalar (no dynamic smem needed).
+    __shared__ float inv_rms_sh;
+
+    // Thread 0: ascending sum of squares (matches the CPU serial loop).
+    if (threadIdx.x == 0) {
+        float sum = 0.0f;
+        for (int i = 0; i < n; ++i) {
+            sum += xr[i] * xr[i];
+        }
+        float nf = (float)n;
+        float eps_div = eps / nf;
+        inv_rms_sh = 1.0f / sqrtf((sum / nf) + eps_div);
+    }
+    __syncthreads();
+    float inv_rms = inv_rms_sh;
+    float nf = (float)n;
+    float inv_sqrt_n = 1.0f / sqrtf(nf);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        // 3-step multiply order, ported for bit-fidelity.
+        orow[i] = (xr[i] * inv_rms) * inv_sqrt_n;
+    }
+}
+"#;
+
+/// GPU gdn_l2_norm: upload x, run one-block-per-row kernel, download out.
+///
+/// Parity-tested against `barellm_core::ops::gdn::gdn_l2_norm` below. Each of
+/// the `rows = x.len()/n` rows is normalised independently; launches `rows`
+/// blocks of `block_dim` threads (thread 0 does the serial reduction).
+pub fn gpu_gdn_l2_norm(
+    kernel: &Kernel,
+    x: &[f32],
+    n: usize,
+    eps: f32,
+    block_dim: u32,
+) -> Result<Vec<f32>, CudaError> {
+    assert!(n > 0, "gpu_gdn_l2_norm: n > 0");
+    assert_eq!(x.len() % n, 0, "gpu_gdn_l2_norm: x multiple of n");
+    let rows = x.len() / n;
+    if x.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let dx = DeviceBuf::new(x.len())?;
+    let dout = DeviceBuf::new(x.len())?;
+    dx.upload(x)?;
+
+    let mut ax: CUdeviceptr = dx.as_ptr();
+    let mut aout: CUdeviceptr = dout.as_ptr();
+    let mut an: i32 = n as i32;
+    let mut arows: i32 = rows as i32;
+    let mut aeps: f32 = eps;
+    let arg_ptrs: [*mut std::ffi::c_void; 5] = [
+        &mut ax as *mut CUdeviceptr as *mut _,
+        &mut aout as *mut CUdeviceptr as *mut _,
+        &mut an as *mut i32 as *mut _,
+        &mut arows as *mut i32 as *mut _,
+        &mut aeps as *mut f32 as *mut _,
+    ];
+    kernel.launch((rows as u32, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError {
+            code: last,
+            message: "cudaGetLastError after launch".into(),
+            context: "gpu_gdn_l2_norm",
+        });
+    }
+    crate::device::device_sync()?;
+
+    let mut out = vec![0.0f32; x.len()];
+    dout.download(&mut out)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use barellm_core::ops::gdn::gdn_l2_norm;
     use barellm_core::ops::matmul::matvec_f32;
     use barellm_core::ops::rmsnorm::rmsnorm_1pw;
 
@@ -429,19 +530,8 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         // GPU.
         let gpu_out = gpu_rmsnorm_1pw(&some_kernel, &x, &w, eps, 256).expect("gpu rmsnorm");
 
-        // Bit-exact parity (the whole point of determinism-first).
-        assert_eq!(
-            gpu_out.len(),
-            cpu_out.len(),
-            "length mismatch"
-        );
-        for (i, (&g, &c)) in gpu_out.iter().zip(cpu_out.iter()).enumerate() {
-            assert_eq!(
-                g.to_bits(),
-                c.to_bits(),
-                "bit mismatch at i={i}: gpu={g} cpu={c}"
-            );
-        }
+        // Tier 1: bit-exact parity (the whole point of determinism-first).
+        assert_bit_exact(&gpu_out, &cpu_out, "rmsnorm");
     }
 
     /// Build the matvec kernel, or skip if no GPU is available.
@@ -494,13 +584,201 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         // GPU.
         let gpu_out = gpu_matvec_f32(&some_kernel, &a, m, k, &x, 256).expect("gpu matvec");
 
-        // Bit-exact parity.
-        assert_eq!(gpu_out.len(), cpu_out.len(), "length mismatch");
-        for (i, (&g, &c)) in gpu_out.iter().zip(cpu_out.iter()).enumerate() {
+        // Tier 1: bit-exact parity.
+        assert_bit_exact(&gpu_out, &cpu_out, "matvec");
+    }
+
+    /// Build the gdn_l2_norm kernel, or skip if no GPU is available.
+    fn gdn_l2_norm_kernel_or_skip() -> Option<Kernel> {
+        if crate::Cuda::init().is_err() {
+            eprintln!("gdn_l2_norm kernel skipped (no usable CUDA device)");
+            return None;
+        }
+        match Kernel::load(GDN_L2_NORM_KERNEL_SRC, "gdn_l2_norm", ARCH_BLACKWELL_5080) {
+            Ok(k) => Some(k),
+            Err(e) => {
+                eprintln!("gdn_l2_norm kernel skipped (no GPU / compile failed): {e}");
+                None
+            }
+        }
+    }
+
+    /// Parity: GPU gdn_l2_norm must match the CPU golden bit-for-bit.
+    ///
+    /// Uses the real GDN head_dim (n=128) across several rows with a
+    /// deterministic LCG input, so the test exercises the actual production
+    /// shape. gdn_l2_norm is sqrt/arith-only, so bit-exact parity is expected.
+    #[test]
+    fn gpu_gdn_l2_norm_matches_cpu_golden() {
+        let some_kernel = match gdn_l2_norm_kernel_or_skip() {
+            Some(k) => k,
+            None => return,
+        };
+
+        // Real GDN head dim; a handful of rows to exercise per-row independence.
+        let n = 128usize;
+        let rows = 7usize;
+        let mut x = Vec::with_capacity(n * rows);
+        let mut state: u64 = 0x0f1e_2d3c_4b5a_6978;
+        for _ in 0..(n * rows) {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let v = ((state >> 33) as f32) / ((u32::MAX) as f32) * 2.0 - 1.0;
+            x.push(v);
+        }
+        let eps = 1e-6f32; // f_norm_rms_eps, the caller's raw value.
+
+        // CPU golden.
+        let mut cpu_out = vec![0.0f32; n * rows];
+        gdn_l2_norm(&mut cpu_out, &x, n, eps);
+
+        // GPU.
+        let gpu_out = gpu_gdn_l2_norm(&some_kernel, &x, n, eps, 128).expect("gpu gdn_l2_norm");
+
+        // Tier 1: bit-exact parity.
+        assert_bit_exact(&gpu_out, &cpu_out, "gdn_l2_norm");
+    }
+
+    /// Diagnostic (not a parity gate): does the GPU's `expf`/`logf`/`sqrtf`
+    /// match the CPU's bit-for-bit? This decides whether transcendental-heavy
+    /// ops (softmax, silu, softplus, rope sin/cos) can be bit-exact on GPU or
+    /// need a tolerance-based parity strategy. Prints per-function match stats.
+    #[test]
+    fn gpu_transcendental_parity_probe() {
+        let src = r#"
+extern "C" __global__ void probe(
+    const float* __restrict__ x,
+    float* __restrict__ oe,
+    float* __restrict__ ol,
+    float* __restrict__ os,
+    int n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    oe[i] = expf(x[i]);
+    ol[i] = logf(x[i]);
+    os[i] = sqrtf(x[i]);
+}
+"#;
+        if crate::Cuda::init().is_err() { eprintln!("probe skipped (no GPU)"); return; }
+        let k = match Kernel::load(src, "probe", ARCH_BLACKWELL_5080) {
+            Ok(k) => k,
+            Err(e) => { eprintln!("probe skipped: {e}"); return; }
+        };
+
+        // Positive inputs spanning a useful range for exp/log/sqrt.
+        let n = 4096usize;
+        let mut x = Vec::with_capacity(n);
+        let mut state: u64 = 0xabcd_1234_5678_9def;
+        for _ in 0..n {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let v = ((state >> 33) as f32) / ((u32::MAX) as f32) * 10.0 - 5.0; // [-5, 5]
+            x.push(v);
+        }
+        // log/sqrt need positive input; clamp to a positive range for those.
+        let x_pos: Vec<f32> = x.iter().map(|&v| v.abs() + 0.01).collect();
+
+        let dx = DeviceBuf::new(n).unwrap();
+        let doe = DeviceBuf::new(n).unwrap();
+        let dol = DeviceBuf::new(n).unwrap();
+        let dos = DeviceBuf::new(n).unwrap();
+        dx.upload(&x_pos).unwrap();
+        let mut ax: CUdeviceptr = dx.as_ptr();
+        let mut aoe: CUdeviceptr = doe.as_ptr();
+        let mut aol: CUdeviceptr = dol.as_ptr();
+        let mut aos: CUdeviceptr = dos.as_ptr();
+        let mut an: i32 = n as i32;
+        let args: [*mut std::ffi::c_void; 5] = [
+            &mut ax as *mut CUdeviceptr as *mut _,
+            &mut aoe as *mut CUdeviceptr as *mut _,
+            &mut aol as *mut CUdeviceptr as *mut _,
+            &mut aos as *mut CUdeviceptr as *mut _,
+            &mut an as *mut i32 as *mut _,
+        ];
+        let grid = ((n as u32) + 255) / 256;
+        k.launch((grid, 1, 1), (256, 1, 1), &args).unwrap();
+        crate::device::device_sync().unwrap();
+        let mut ge = vec![0.0f32; n];
+        let mut gl = vec![0.0f32; n];
+        let mut gs = vec![0.0f32; n];
+        doe.download(&mut ge).unwrap();
+        dol.download(&mut gl).unwrap();
+        dos.download(&mut gs).unwrap();
+
+        let mut exp_match = 0; let mut log_match = 0; let mut sqrt_match = 0;
+        let mut exp_maxulp = 0u32; let mut log_maxulp = 0u32; let mut sqrt_maxulp = 0u32;
+        for i in 0..n {
+            let ce = x_pos[i].exp();
+            let cl = x_pos[i].ln();
+            let cs = x_pos[i].sqrt();
+            if ce.to_bits() == ge[i].to_bits() { exp_match += 1; }
+            if cl.to_bits() == gl[i].to_bits() { log_match += 1; }
+            if cs.to_bits() == gs[i].to_bits() { sqrt_match += 1; }
+            exp_maxulp = exp_maxulp.max(ulp_diff(ce, ge[i]));
+            log_maxulp = log_maxulp.max(ulp_diff(cl, gl[i]));
+            sqrt_maxulp = sqrt_maxulp.max(ulp_diff(cs, gs[i]));
+        }
+        println!("PROBE n={n} exp bit-match {}/{} maxULP={} | log {}/{} maxULP={} | sqrt {}/{} maxULP={}",
+            exp_match, n, exp_maxulp, log_match, n, log_maxulp, sqrt_match, n, sqrt_maxulp);
+    }
+
+    /// ULP distance between two f32 (for diagnostics only).
+    fn ulp_diff(a: f32, b: f32) -> u32 {
+        let ai = if a.to_bits() & 0x8000_0000 != 0 { (!a.to_bits()).wrapping_add(1) } else { a.to_bits() };
+        let bi = if b.to_bits() & 0x8000_0000 != 0 { (!b.to_bits()).wrapping_add(1) } else { b.to_bits() };
+        ai.abs_diff(bi)
+    }
+
+    // -------------------------------------------------------------------
+    // Two-tier parity strategy (plan §9 determinism, decided 2026-12-16)
+    // -------------------------------------------------------------------
+    //
+    // The GPU libm probe (`gpu_transcendental_parity_probe`) established that
+    // on this toolchain GPU `sqrtf` is bit-exact with the CPU but `expf`/`logf`
+    // are NOT (CPU glibc and GPU libm use different polynomial approximations;
+    // exp differs by up to 2 ULP, log by up to 1). So parity is enforced in
+    // two tiers:
+    //
+    //   TIER 1 — BIT-EXACT (`to_bits` equality). For ops built only from
+    //   `+ - * / sqrt` and comparisons: rmsnorm, matvec, gdn_l2_norm, and any
+    //   future sqrt/arith op. These MUST match the CPU byte-for-byte under
+    //   `-fmad=false`. Use `assert_bit_exact`.
+    //
+    //   TIER 2 — TOLERANCE (ULP-bounded). For ops that need `exp`/`log`
+    //   (softmax, silu, sigmoid, softplus, GDN decay, rope sin/cos): native
+    //   GPU libm cannot bit-match the CPU, so we assert the result is within a
+    //   small ULP budget instead. Use `assert_parity_ulp`. The budget is kept
+    //   tight (a handful of ULP) so a real logic bug still fails loudly while
+    //   benign libm rounding differences pass. This mirrors how llama.cpp
+    //   validates its CUDA kernels (it does not bit-match the CPU either).
+    //
+    // Never "fix" a Tier-2 tolerance failure by loosening the budget without
+    // understanding the mismatch; a sudden jump in ULP usually means a real
+    // bug (wrong arg order, FMA contraction left on, etc.).
+
+    /// Assert two f32 slices are bit-for-bit identical (Tier 1). Reports the
+    /// first mismatching index with both values and their ULP distance.
+    fn assert_bit_exact(gpu: &[f32], cpu: &[f32], ctx: &str) {
+        assert_eq!(gpu.len(), cpu.len(), "{ctx}: length mismatch");
+        for (i, (&g, &c)) in gpu.iter().zip(cpu.iter()).enumerate() {
             assert_eq!(
                 g.to_bits(),
                 c.to_bits(),
-                "bit mismatch at i={i}: gpu={g} cpu={c}"
+                "{ctx}: bit mismatch at i={i}: gpu={g} cpu={c} (ulp={})",
+                ulp_diff(g, c)
+            );
+        }
+    }
+
+    /// Assert two f32 slices agree within `max_ulp` (Tier 2). Reports the
+    /// first element exceeding the budget.
+    #[allow(dead_code)]
+    fn assert_parity_ulp(gpu: &[f32], cpu: &[f32], max_ulp: u32, ctx: &str) {
+        assert_eq!(gpu.len(), cpu.len(), "{ctx}: length mismatch");
+        for (i, (&g, &c)) in gpu.iter().zip(cpu.iter()).enumerate() {
+            let d = ulp_diff(g, c);
+            assert!(
+                d <= max_ulp,
+                "{ctx}: ulp mismatch at i={i}: gpu={g} cpu={c} ulp={d} > {max_ulp}"
             );
         }
     }
