@@ -51,6 +51,8 @@ Commands:
                                        (weight matrices to q4_k/nvfp4, default q4_k;
                                        embeddings/norms/router/bias pass through as
                                        BF16/F32)
+  convert <input_dir> <output.barellm> Convert NVFP4 safetensors shards to .barellm format
+                                       (input_dir must contain model.safetensors.index.json)
 
 Options:
   -h, --help       Print this help
@@ -1513,6 +1515,34 @@ fn checktok_report(vocab: &Vocab, fixture_text: &str) -> Result<(usize, String),
 }
 
 /// Pure argument handling so tests can call it without spawning the process.
+
+/// `convert` subcommand: safetensors → .barellm
+fn convert_cmd(args: &[String]) -> i32 {
+    if args.len() < 2 {
+        eprintln!("usage: barellm convert <input_dir> <output.barellm>");
+        eprintln!("  <input_dir>      directory containing model.safetensors.index.json and shards");
+        eprintln!("  <output.barellm> output container path");
+        return 1;
+    }
+    
+    let input_dir = Path::new(&args[0]);
+    let output_path = Path::new(&args[1]);
+    
+    println!("Converting NVFP4 safetensors → .barellm");
+    println!("  Input:  {}", input_dir.display());
+    println!("  Output: {}", output_path.display());
+    
+    match convert::convert_safetensors_to_barellm(input_dir, output_path) {
+        Ok(()) => {
+            println!("✓ Conversion complete");
+            0
+        }
+        Err(e) => {
+            eprintln!("✗ Conversion failed: {e}");
+            1
+        }
+    }
+}
 pub fn run(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         None | Some("--help") | Some("-h") | Some("help") => {
@@ -1529,6 +1559,7 @@ pub fn run(args: &[String]) -> i32 {
         Some("serve") => serve_cmd(&args[1..]),
         Some("quantize") => quantize::quantize_cmd(&args[1..]),
         Some("quantize-trunk") => quantize_trunk::quantize_trunk_cmd(&args[1..]),
+        Some("convert") => convert_cmd(&args[1..]),
         Some(arg) if arg.starts_with('-') => {
             eprintln!("barellm: unknown option '{arg}' (try --help)");
             eprint!("{HELP}");
