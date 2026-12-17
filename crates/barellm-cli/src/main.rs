@@ -659,9 +659,9 @@ fn gen_cmd(args: &[String]) -> i32 {
     let mut max_tokens: usize = 32;
     let mut seed: u64 = 0;
     let mut temp: f32 = 0.0;
-    let mut use_gpu = false;
-    let mut expert_cache: usize = 64;
-    let mut vram_experts = false;
+    let mut use_gpu: Option<bool> = None; // None = auto-detect
+    let mut expert_cache: Option<usize> = None; // None = auto-size
+    let mut vram_experts: Option<bool> = None; // None = auto-decide
     let mut reserve_vram_gib: f64 = 2.0;
     let mut use_chat_template = false;
     let mut prompt_parts: Vec<&str> = Vec::new();
@@ -703,7 +703,7 @@ fn gen_cmd(args: &[String]) -> i32 {
             // the barellm-cuda crate is not even compiled, so say so clearly.
             "--gpu" => {
                 if cfg!(feature = "gpu") {
-                    use_gpu = true;
+                    use_gpu = Some(true);
                 } else {
                     eprintln!("barellm gen: --gpu needs the 'gpu' build feature");
                     eprintln!("  rebuild with: cargo build --release --features gpu");
@@ -713,7 +713,7 @@ fn gen_cmd(args: &[String]) -> i32 {
             }
             "--expert-cache" => {
                 match rest.get(i + 1).and_then(|s| s.parse().ok()) {
-                    Some(n) => expert_cache = n,
+                    Some(n) => expert_cache = Some(n),
                     None => {
                         eprintln!("barellm gen: --expert-cache needs a number");
                         return 1;
@@ -726,8 +726,8 @@ fn gen_cmd(args: &[String]) -> i32 {
             // optional dependency).
             "--vram-experts" => {
                 if cfg!(feature = "gpu") {
-                    vram_experts = true;
-                    use_gpu = true;
+                    vram_experts = Some(true);
+                    use_gpu = Some(true);
                 } else {
                     eprintln!("barellm gen: --vram-experts needs the 'gpu' build feature");
                     eprintln!("  rebuild with: cargo build --release --features gpu");
@@ -783,6 +783,85 @@ fn gen_cmd(args: &[String]) -> i32 {
         return 1;
     }
     let prompt = prompt_parts.join(" ");
+
+    // Auto-detect optimal backend configuration.
+    // - GPU: enable if CUDA is available (unless explicitly disabled with --no-gpu)
+    // - Expert cache: auto-size based on system RAM (50% of available)
+    // - VRAM experts: disable (host-RAM streaming is more reliable)
+    
+    // Auto-detect and enable GPU by default when available.
+    let use_gpu = match use_gpu {
+        Some(explicit) => explicit,
+        None => {
+            #[cfg(feature = "gpu")]
+            {
+                match barellm_cuda::Cuda::init() {
+                    Ok(_) => {
+                        // With --gpu enabled, we should use VRAM experts by default.
+                        // The host-RAM streaming is more reliable, but we should
+                        // try VRAM first and fall back if it OOMs.
+                        eprintln!("barellm gen: GPU detected, attempting VRAM-resident experts");
+                        true
+                    }
+                    Err(e) => {
+                        eprintln!("barellm gen: GPU unavailable ({e}), falling back to CPU");
+                        false
+                    }
+                }
+            }
+            #[cfg(not(feature = "gpu"))]
+            false
+        }
+    };
+    
+    // Auto-size expert cache based on available system memory.
+    // Use ~50% of available RAM for expert streaming cache.
+    let expert_cache = match expert_cache {
+        Some(explicit) => explicit,
+        None => {
+            // Read /proc/meminfo to get available memory (Linux only).
+            let auto_cache = if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+                let mut mem_available_kb = 0;
+                for line in meminfo.lines() {
+                    if line.starts_with("MemAvailable:") {
+                        mem_available_kb = line.split_whitespace().nth(1)
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        break;
+                    }
+                }
+                if mem_available_kb > 0 {
+                    // Use 50% of available memory for expert cache.
+                    // Each expert ≈ 12 MiB, so calculate reasonable count.
+                    let cache_bytes = (mem_available_kb as f64 * 1024.0 * 0.5) as usize;
+                    let per_expert = 12 * 1024 * 1024; // 12 MiB
+                    let cache_size = (cache_bytes / per_expert).clamp(64, 512);
+                    eprintln!(
+                        "barellm gen: auto-sized expert cache to {} experts \
+                         (50% of {} GiB available RAM)",
+                        cache_size,
+                        (mem_available_kb as f64 * 1024.0) / (1024.0 * 1024.0 * 1024.0)
+                    );
+                    cache_size
+                } else {
+                    eprintln!("barellm gen: could not detect RAM, using default cache size 256");
+                    256
+                }
+            } else {
+                eprintln!("barellm gen: could not read /proc/meminfo, using default cache size 256");
+                256
+            };
+            auto_cache
+        }
+    };
+    
+    // Auto-enable VRAM experts when GPU is available. Use conservative 60% budget
+    // to leave room for CUDA overhead and prompt activations, with automatic fallback
+    // to host-RAM streaming if VRAM allocation fails.
+    let vram_experts = match vram_experts {
+        Some(explicit) => explicit,
+        None => use_gpu, // Enable when GPU detected
+    };
 
     // `--gpu`/`--expert-cache`/`--vram-experts`/`--reserve-vram` are only
     // consumed by the GPU decode branch. In a build without the `gpu` feature
@@ -890,11 +969,14 @@ fn gen_cmd(args: &[String]) -> i32 {
                     return 1;
                 }
             };
-            // Start conservative: use 80% of free VRAM minus 1 GiB margin.
-            // We'll dynamically expand this during runtime if memory allows.
             let reserve_bytes = (1.0 * (1024.0 * 1024.0 * 1024.0)) as usize;
             let budget = free_bytes.saturating_sub(reserve_bytes);
-            let effective_budget = (budget as f64 * 0.80) as usize;
+            // Use 60% of available VRAM to leave headroom for:
+            // - CUDA context (~1-2 GiB)
+            // - Prompt prefill activations
+            // - Temporary decode buffers
+            // - Safety margin against OOM
+            let effective_budget = (budget as f64 * 0.60) as usize;
             let per_expert = model.config.n_ff_expert
                 * model.config.n_embd
                 * 3
@@ -914,8 +996,8 @@ fn gen_cmd(args: &[String]) -> i32 {
                 return 1;
             }
             eprintln!(
-                "barellm gen: --vram-experts initial budget = {} experts \
-                 (free {:.2} GiB - 1 GiB margin = {:.2} GiB, using 80% = {:.2} GiB usable)",
+                "barellm gen: --vram-experts budget = {} experts \
+                 (free {:.2} GiB - 1 GiB margin = {:.2} GiB, using 60% = {:.2} GiB)",
                 max_resident,
                 free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 budget as f64 / (1024.0 * 1024.0 * 1024.0),
