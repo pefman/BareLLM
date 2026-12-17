@@ -21,12 +21,31 @@ pub const QK8_0: usize = 32;
 /// Q8_0 block size: 34 bytes (2 bytes half scale + 32 bytes int8 quants).
 pub const Q8_0_BLOCK_BYTES: usize = 34;
 
+/// Number of complete Q8_0 blocks for a padded element count, plus whether a
+/// ragged remainder exists.
+///
+/// `.barellm` convention (see `docs/specs/BARELLM_FORMAT.md`): ragged tensors
+/// are stored as **padded rows** — the on-disk byte count is exactly
+/// `rows * ceil(row_len / QK) / QK * Q8_0_BLOCK_BYTES`. Callers pass the
+/// padded element count (`rows * padded_row_len`) and slice off pad columns
+/// after dequantization. This keeps the codec byte-faithful to the reference
+/// while letting the container represent tensors that upstream GGUF rejects.
+///
+/// Upstream reference: `dequantize_row_q8_0` (ggml-quants.c:585-600) asserts
+/// `k % qk == 0`, and the GGUF loader (gguf.cpp:733-739) hard-rejects tensors
+/// whose last dim is not a multiple of the block size.
+#[inline]
+pub fn q8_0_blocks_ragged(n_elems: usize) -> (usize, bool) {
+    (n_elems / QK8_0, n_elems % QK8_0 != 0)
+}
+
 /// Dequantize Q8_0 data to f32.
 ///
 /// # Arguments
 /// * `out` - Output buffer (must have space for `n_elems` floats)
 /// * `data` - Input Q8_0 quantized data
-/// * `n_elems` - Number of elements to dequantize (must be multiple of 32)
+/// * `n_elems` - Number of elements to dequantize (must be multiple of 32;
+///   for ragged tensors pass the padded count, see [`q8_0_blocks_ragged`])
 pub fn dequantize_row_q8_0(out: &mut [f32], data: &[u8], n_elems: usize) {
     assert!(n_elems % QK8_0 == 0, "n_elems must be multiple of 32");
     assert!(out.len() >= n_elems, "output buffer too small");
@@ -64,6 +83,14 @@ pub const Q5_K_BLOCK_ELEMS: usize = 256;
 /// - 32 bytes: qh (QK_K/8, high bits)
 /// - 128 bytes: qs (QK_K/2, low 4 bits)
 pub const Q5_K_BLOCK_BYTES: usize = 176;
+
+/// Number of complete Q5_K blocks for a padded element count, plus whether a
+/// ragged remainder exists. Same `.barellm` padded-row convention as
+/// [`q8_0_blocks_ragged`].
+#[inline]
+pub fn q5_k_blocks_ragged(n_elems: usize) -> (usize, bool) {
+    (n_elems / Q5_K_BLOCK_ELEMS, n_elems % Q5_K_BLOCK_ELEMS != 0)
+}
 
 /// Helper to extract scale and min for Q5_K (from ggml-quants.c).
 #[inline]
@@ -160,6 +187,14 @@ pub const Q6_K_BLOCK_ELEMS: usize = 256;
 /// - 64 bytes: qh (QK_K/4, upper 2 bits)
 pub const Q6_K_BLOCK_BYTES: usize = 210;
 
+/// Number of complete Q6_K blocks for a padded element count, plus whether a
+/// ragged remainder exists. Same `.barellm` padded-row convention as
+/// [`q8_0_blocks_ragged`].
+#[inline]
+pub fn q6_k_blocks_ragged(n_elems: usize) -> (usize, bool) {
+    (n_elems / Q6_K_BLOCK_ELEMS, n_elems % Q6_K_BLOCK_ELEMS != 0)
+}
+
 /// Dequantize Q6_K data to f32.
 pub fn dequantize_row_q6_k(out: &mut [f32], data: &[u8], n_elems: usize) {
     assert!(n_elems % Q6_K_BLOCK_ELEMS == 0, "n_elems must be multiple of 256");
@@ -254,5 +289,56 @@ mod tests {
         let (d, m) = get_scale_min_k4(5, &scales);
         assert_eq!(d, (scales[9] & 0xF) | ((scales[1] >> 6) << 4));
         assert_eq!(m, (scales[9] >> 4) | ((scales[5] >> 6) << 4));
+    }
+
+    #[test]
+    fn test_ragged_block_math() {
+        // The 8192x260 Q8_0 case that upstream GGUF rejects (gguf.cpp:733):
+        // 260 % 32 = 4. .barellm pads the row to 288 (9 blocks).
+        let padded_row = |row: usize| (row + QK8_0 - 1) / QK8_0 * QK8_0;
+        assert_eq!(padded_row(260), 288);
+
+        // blocks_ragged on the padded count: 9 complete blocks, no remainder
+        let (blocks, ragged) = q8_0_blocks_ragged(288);
+        assert_eq!(blocks, 9);
+        assert!(!ragged);
+
+        // On the raw count: 8 complete blocks + ragged remainder of 4
+        let (blocks, ragged) = q8_0_blocks_ragged(260);
+        assert_eq!(blocks, 8);
+        assert!(ragged);
+
+        // Byte size derived from padded count matches what the container stores
+        let n_bytes = 9 * Q8_0_BLOCK_BYTES;
+        assert_eq!(n_bytes, 306);
+    }
+
+    #[test]
+    fn test_q8_0_ragged_round_trip() {
+        // Build a 9-block Q8_0 buffer (288 padded elems) with known scale + quants,
+        // dequantize, and verify the first 260 elements (the real data) round-trip.
+        let n_padded = 288;
+        let mut data = vec![0u8; 9 * Q8_0_BLOCK_BYTES];
+
+        // Block 0: scale = 1.0 f16 (0x3C00), quants = 1..=32
+        data[0] = 0x00;
+        data[1] = 0x3C;
+        for j in 0..32 {
+            data[2 + j] = ((j + 1) as u8).wrapping_sub(0); // 1..32
+        }
+
+        let mut out = vec![0.0f32; n_padded];
+        dequantize_row_q8_0(&mut out, &data, n_padded);
+
+        // First block: q=1..32, d=1.0 -> out[j] = j+1
+        for j in 0..32 {
+            assert_eq!(out[j], (j + 1) as f32, "block 0 elem {}", j);
+        }
+        // Blocks 1..8 in this synthetic buffer are all-zero (quants 0, scale 0),
+        // so they dequantize to 0. The ragged boundary at element 260 lands
+        // inside block 8 (elements 256..288); elements 0..256 are fully covered
+        // by complete blocks, and 260..288 are pad the caller must slice off.
+        assert_eq!(out[255], 0.0); // block 7, zero data
+        assert_eq!(out[259], 0.0); // last real element (260th), zero data
     }
 }

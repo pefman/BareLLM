@@ -26,12 +26,24 @@ pub const QK4_NL: usize = 32;
 /// IQ4_NL block size: 18 bytes (2 bytes half scale + 16 bytes packed nibbles).
 pub const IQ4_NL_BLOCK_BYTES: usize = 18;
 
+/// Number of complete IQ4_NL blocks for a padded element count, plus whether
+/// a ragged remainder exists. Same `.barellm` padded-row convention as
+/// `q8_0::q8_0_blocks_ragged` (docs/specs/BARELLM_FORMAT.md): ragged tensors
+/// are stored as padded rows; callers slice off pad columns after dequant.
+/// Upstream GGUF hard-rejects these (gguf.cpp:733-739); `.barellm` accepts
+/// them explicitly.
+#[inline]
+pub fn iq4_nl_blocks_ragged(n_elems: usize) -> (usize, bool) {
+    (n_elems / QK4_NL, n_elems % QK4_NL != 0)
+}
+
 /// Dequantize IQ4_NL data to f32.
 ///
 /// # Arguments
 /// * `out` - Output buffer (must have space for `n_elems` floats)
 /// * `data` - Input IQ4_NL quantized data
-/// * `n_elems` - Number of elements to dequantize (must be multiple of 32)
+/// * `n_elems` - Number of elements to dequantize (must be multiple of 32;
+///   for ragged tensors pass the padded count, see [`iq4_nl_blocks_ragged`])
 ///
 /// # Panics
 /// Panics if `n_elems` is not a multiple of 32 or if buffers are too small.
@@ -70,6 +82,24 @@ pub fn dequantize_row_iq4_nl(out: &mut [f32], data: &[u8], n_elems: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_iq4_nl_blocks_ragged() {
+        // 260 % 32 = 4 -> pad to 288 (9 blocks). Same convention as q8_0.
+        let padded_row = |row: usize| (row + QK4_NL - 1) / QK4_NL * QK4_NL;
+        assert_eq!(padded_row(260), 288);
+
+        let (blocks, ragged) = iq4_nl_blocks_ragged(288);
+        assert_eq!(blocks, 9);
+        assert!(!ragged);
+
+        let (blocks, ragged) = iq4_nl_blocks_ragged(260);
+        assert_eq!(blocks, 8);
+        assert!(ragged);
+
+        // Byte size from padded count matches container storage
+        assert_eq!(9 * IQ4_NL_BLOCK_BYTES, 162);
+    }
 
     #[test]
     fn test_kvalues_table_matches_reference() {

@@ -134,6 +134,21 @@ Example: Tensor `8192 x 260` with Q8_0 (block_size=32)
 - GGUF: Must pad to `8192 x 288` (260 → 288 = 9 blocks of 32)
 - BareLLM: Store `8192 x 260` exactly, pad to `8192 x 288` in RAM during dequantization
 
+#### Upstream Reference Verification (2026-12-17)
+
+Verified from `~/.unsloth/llama.cpp`:
+- GGUF loader (gguf.cpp:730-739): **hard-rejects** tensors where `ne[0] % blck_size != 0`
+- Dequant functions (ggml-quants.c): `assert(k % qk == 0)` on all paths
+
+**Implication**: The 8192x260 Q8_0 tensor in UD models is malformed **per upstream GGUF spec**.
+BareLLM extends support by explicitly declaring ragged tensors via a **padded-row convention**:
+- Container stores: `rows * ceil(row_len / block_size) * block_size` elements (e.g., 260 → 288)
+- Metadata declares: `shape: [8192, 288]` (padded), with optional `logical_shape: [8192, 260]`
+- Codec dequantizes: full padded rows (no assert)
+- Model loader: slices off pad columns after dequant (e.g., first 260 of 288)
+
+This is documented in codec docs (`crates/barellm-core/src/quant/q8_0.rs`, `iq4_nl.rs`).
+
 ## Zero-Copy Loading Strategy
 
 ```rust
