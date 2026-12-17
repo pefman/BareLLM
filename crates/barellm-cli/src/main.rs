@@ -37,8 +37,9 @@ Commands:
   tok vocab <model.gguf>                Print vocabulary size
   tok checktok <model.gguf> <fixture.json>
                                        Cross-check tokenizer against a fixture
-  gen <shard1.gguf> <prompt> [--max-tokens N] [--seed N] [--temp T]
+  gen <shard1.gguf> <prompt> [--max-tokens N] [--seed N] [--temp T] [--chat]
                                        Greedy/temperature decode (CPU reference)
+                                       --chat: apply Qwen4 chat template formatting
   serve <shard1.gguf> [--host H] [--port P] [--model ID]
                                        OpenAI-compatible /v1 HTTP server
   quantize <in.gguf> --type q4_k|nvfp4 --output <out.gguf> [--skip n1,n2]
@@ -572,6 +573,17 @@ fn run_decode<D: Decoder>(
     Ok(())
 }
 
+/// Apply Qwen4 chat template formatting to a prompt.
+/// Wraps the user prompt with the expected special token format:
+/// `<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n`
+/// This is required for Qwen4 models to produce coherent output.
+fn apply_chat_template(user_prompt: &str) -> String {
+    format!(
+        "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+        user_prompt
+    )
+}
+
 /// `gen <shard1.gguf> <prompt> [--max-tokens N] [--seed N] [--temp T]` —
 /// the generation loop. Loads the shard set, tokenizes the prompt, seeds the
 /// decode state, and loops `decode_token` → sample → append, decoding each
@@ -594,6 +606,7 @@ fn gen_cmd(args: &[String]) -> i32 {
     let mut expert_cache: usize = 64;
     let mut vram_experts = false;
     let mut reserve_vram_gib: f64 = 1.0;
+    let mut use_chat_template = false;
     let mut prompt_parts: Vec<&str> = Vec::new();
 
     let mut i = 0;
@@ -691,6 +704,10 @@ fn gen_cmd(args: &[String]) -> i32 {
                 print!("{GEN_USAGE}");
                 return 0;
             }
+            "--chat" => {
+                use_chat_template = true;
+                i += 1;
+            }
             other if other.starts_with("--") => {
                 eprintln!("barellm gen: unknown option '{other}'");
                 eprint!("{GEN_USAGE}");
@@ -716,7 +733,7 @@ fn gen_cmd(args: &[String]) -> i32 {
     // unused warnings without changing behavior. VramExpertProvider has no
     // type here, so only the scalars are silenced.
     #[cfg(not(feature = "gpu"))]
-    let _ = (use_gpu, expert_cache, vram_experts, reserve_vram_gib);
+    let _ = (use_gpu, expert_cache, vram_experts, reserve_vram_gib, use_chat_template);
 
     // Discover the shard set and load the model.
     let shards = discover_shards(shard1);
@@ -737,7 +754,15 @@ fn gen_cmd(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let prompt_ids = vocab.encode(&prompt);
+    
+    // Apply chat template if --chat flag is set.
+    let final_prompt = if use_chat_template {
+        apply_chat_template(&prompt)
+    } else {
+        prompt.clone()
+    };
+    
+    let prompt_ids = vocab.encode(&final_prompt);
     if prompt_ids.is_empty() {
         eprintln!("barellm gen: prompt tokenized to zero tokens");
         return 1;
