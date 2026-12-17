@@ -31,22 +31,37 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::json;
 
-/// A loaded model + vocab + shard set, shared across all requests. Built once
-/// by `serve_cmd` (expensive: shard discovery + vocab load + eager top
+/// A loaded model + vocab, shared across all requests. Built once
+/// by `serve_cmd` (expensive: file load + vocab extraction + eager top
 /// weights) and held for the process lifetime behind an `Arc`.
 ///
 /// The trunk is NOT resident: `decode_token` streams one block from disk per
-/// layer via the `load_block` closure (see `crate::gen_cmd`), so only ~one
-/// block + the eager top weights stay in RAM. The `Arc<LoadedModel>` is
-/// shared immutable; each request gets its own `DecodeState`.
+/// layer via the `load_block` closure, so only ~one block + the eager top
+/// weights stay in RAM. The model is shared immutable (RefCell interior
+/// mutability); each request gets its own `DecodeState`.
 pub struct Engine {
     /// Model identifier advertised by `/v1/models` and used as the response
     /// `model` field (OpenAI clients echo it back).
     pub model_id: String,
-    /// The loaded model (config + PLE + eager top weights + lazy shard set).
-    pub model: Arc<barellm_gguf::loader::LoadedModel>,
+    /// The loaded model (config + PLE + eager top weights).
+    pub model: Arc<crate::barellm_loader::BarellmLoadedModel>,
     /// The Qwen4 BPE vocab (encode prompt → ids, decode ids → text).
     pub vocab: Arc<barellm_tok::vocab::Vocab>,
+}
+
+impl Engine {
+    /// Build from a loaded `.barellm` model + vocab.
+    pub fn new_barellm(
+        model_id: String,
+        model: crate::barellm_loader::BarellmLoadedModel,
+        vocab: barellm_tok::vocab::Vocab,
+    ) -> Self {
+        Self {
+            model_id,
+            model: Arc::new(model),
+            vocab: Arc::new(vocab),
+        }
+    }
 }
 
 /// Start the server and serve requests until the listener errors or the
@@ -263,7 +278,10 @@ fn generate(engine: &Engine, prompt: &str, max_tokens: usize, temperature: f32, 
 
     // Fresh per-request decode state; the trunk streams via load_block.
     let mut state = barellm_core::model::graph::DecodeState::new(&model.config, &model.ple);
-    let ple_rows = model.ple_rows();
+    let ple_rows = match model.ple_rows() {
+        Ok(r) => r,
+        Err(_) => return String::new(),
+    };
 
     // On-demand block loader (borrows the shared model immutably; each block
     // is dropped after use so only ~one block stays resident).

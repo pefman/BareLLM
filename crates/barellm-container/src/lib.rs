@@ -14,7 +14,7 @@ pub mod metadata;
 
 pub use reader::BarellmReader;
 pub use writer::BarellmWriter;
-pub use metadata::{BarellmMetadata, TensorMeta, ModelInfo};
+pub use metadata::{BarellmMetadata, TensorMeta, ModelInfo, MetadataInfo, TokenizerInfo};
 
 /// Magic bytes identifying a `.barellm` file: "BARELLM\0"
 pub const BARELLM_MAGIC: [u8; 8] = [

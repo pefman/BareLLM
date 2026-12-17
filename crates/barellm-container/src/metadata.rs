@@ -83,6 +83,21 @@ pub struct KVCacheInfo {
     pub dtype: String,
 }
 
+/// Tokenizer data (BPE vocab, matching GGUF tokenizer KV layout).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenizerInfo {
+    /// Model type — must be "gpt2" for Qwen4 BPE.
+    pub model: String,
+    /// Pre-tokenizer — must be "qwen4" for Qwen4.
+    pub pre: String,
+    /// Token strings indexed by token id (index = id).
+    pub tokens: Vec<String>,
+    /// Token type per id: 1=NORMAL, 2=UNKNOWN, 3=CONTROL, 5=UNUSED.
+    pub token_types: Vec<i32>,
+    /// BPE merges in rank order.
+    pub merges: Vec<String>,
+}
+
 /// Additional metadata
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetadataInfo {
@@ -92,6 +107,9 @@ pub struct MetadataInfo {
     /// Model architecture configuration (Qwen4 config.json fields).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<serde_json::Value>,
+    /// BPE tokenizer data (tokens, types, merges).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokenizer: Option<TokenizerInfo>,
     /// Additional key-value metadata (e.g., PLE hash constants).
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub extra: std::collections::HashMap<String, Vec<i64>>,

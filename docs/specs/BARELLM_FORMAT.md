@@ -1,225 +1,173 @@
-# .barellm Binary Format Specification
+# `.barellm` Format Specification
 
-Version: 0.1.0  
-Status: Draft  
-Date: 2026-12-17
+**Version**: 1.0  
+**Date**: 2026-12-17  
+**Status**: Stable (in active use)
 
 ## Overview
 
-`.barellm` is a purpose-built binary container format optimized for Rust-based GPU inference. It solves three key problems with GGUF:
+`.barellm` is the native inference container for BareLLM. It is a purpose-built format optimized for fast loading and zero-copy inference. The format is **self-contained**: weights, model config, PLE constants, and tokenizer data all live in a single file — no external GGUF, tokenizers.json, or chat templates needed.
 
-1. **Alignment-free storage**: No requirement for tensor dimensions to be block-aligned
-2. **Zero-copy loading**: Memory-mapped file access with instant tensor slicing
-3. **Single-file simplicity**: All model weights and metadata in one file
-
-## File Structure
+## File Layout
 
 ```
-Offset  Size    Description
-------  ----    -----------
-0       8B      Magic Header
-8       4B      Version (u32, little-endian)
-12      4B      Flags (u32, little-endian)
-16      8B      Metadata offset (u64, from file start)
-24      8B      Metadata size (u64, bytes)
-32      ...     Tensor data region
-...     ...     JSON metadata (at metadata_offset)
+┌─────────────────────────────────────┐
+│  Header (64 bytes)                  │
+├─────────────────────────────────────┤
+│  Tensor Data Region                 │
+│  (aligned tensor payloads)          │
+├─────────────────────────────────────┤
+│  Metadata JSON (at end of file)     │
+│  - config                           │
+│  - extra (PLE constants)            │
+│  - tokenizer                        │
+│  - tensor_map                       │
+└─────────────────────────────────────┘
 ```
 
-### Magic Header (8 bytes)
+### Header (64 bytes)
 
-```rust
-const BARELLM_MAGIC: [u8; 8] = [
-    0x42, 0x41, 0x52, 0x45, 0x4C, 0x4C, 0x4D, 0x00  // "BARELLM\0"
-];
+| Offset | Size | Field           | Type    | Description                        |
+|--------|------|-----------------|---------|------------------------------------|
+| 0      | 8    | magic           | u64 LE  | `BARELLM` (0x4D4D4C4552454142)    |
+| 8      | 2    | version         | u16 LE  | Format version (1)                  |
+| 10     | 2    | flags           | u16 LE  | Feature flags (reserved, 0)         |
+| 12     | 4    | _padding        | -       | 4 bytes reserved                    |
+| 16     | 8    | metadata_offset | u64 LE  | Byte offset to metadata start       |
+| 24     | 8    | metadata_size   | u64 LE  | Metadata size in bytes              |
+| 32     | 8    | data_offset     | u64 LE  | Byte offset to tensor data region   |
+| 40     | 4    | tensor_count    | u32 LE  | Number of tensors                   |
+| 44     | 4    | alignment       | u32 LE  | Tensor alignment (bytes, always 64) |
+| 48     | 16   | reserved        | -       | Reserved for future use             |
+
+### Metadata (JSON at end of file)
+
+UTF-8 JSON following immediately after tensor data. Contains:
+
+- **`config`**: All hyperparameters needed by the decode engine (context_len, hidden_size, num_hidden_layers, num_experts, experts_per_tok, layer_types, rope_theta, vocab_size, mamba config, etc.) — no separate config file.
+- **`extra.ple_hash_constants`**: PLE hash scales and biases per linear-attention layer, computed during conversion. Stored as f32 values.
+- **`tokenizer`**: BPE vocab (`model`, `pre`, `tokens` array, `token_types` flags, `merges`) embedded so the engine can tokenize/decode without external files.
+  - Token types: `1` = NORMAL, `3` = CONTROL (special tokens)
+- **`tensor_map`**: Per-tensor `{offset, length, dtype}` entries mapping BareLLM internal names to data-region positions.
+
+## Data Types
+
+Same mapping as GGUF for compatibility:
+
+| Type | Value | Size (bytes) | Description       |
+|------|-------|--------------|-------------------|
+| F32  | 0     | 4            | float32           |
+| F16  | 1     | 2            | float16 (IEEE)    |
+| BF16 | 8     | 2            | bfloat16          |
+| Q4_K | 14    | 144+256      | Q4_K quantized ¼  |
+| Q6_K | 15    | 256          | Q6_K quantized ⅓  |
+
+NVFP4 expert weights are stored as raw packed 4-bit values (49,152 bytes per `[1536, 512]` weight, plus 256-byte FP8 E4M3 scales per group), treated as opaque payloads by the container and interpreted by the codec.
+
+## Loading Semantics
+
+- **Random-access reads**: The loader stores the file path and a `File` handle. Tensors are read on demand via `File::read_at` / `read_exact_at` at the tensor's `data_offset + offset`. No mmap — just POSIX pread, which gets the Linux page cache for free.
+- **Interior mutability**: `BarellmLoadedModel` holds a `RefCell<reader>` so `load_block(&self)` works under `&self`, enabling the model behind `Arc` in the server path.
+- **Streaming blocks**: Trunk blocks (with 512 experts each) are loaded one block at a time per decode step. Each block is ~3 GB resident. The model does NOT preload all blocks — it re-reads the active block's tensors from disk on every token. This keeps memory bounded to ~1 block + ~4 GB eager head weights.
+
+## Naming Convention
+
+Tensors use the BareLLM internal name map:
+
+```
+blk.{N}.attn_norm.w                  (RMSNorm weight, F32)
+blk.{N}.attn_q_b.norm.w              (Q norm, F32)
+blk.{N}.attn_q_proj.w                (Q projection, BF16)
+blk.{N}.linear_attn_x_proj.w         (GDN input projection, BF16)
+blk.{N}.mlp.gate_proj.w              (gate projection, BF16)
+blk.{N}.mlp.up_proj.w                (up projection, BF16)
+blk.{N}.mlp.down_proj.w              (down projection, BF16 or NVFP4 expert)
+blk.{N}.mlp.experts.{E}.gate_proj.w  (routed expert, BF16 or NVFP4)
+blk.{N}.mlp.experts.{E}.up_proj.w    (routed expert, BF16 or NVFP4)
+blk.{N}.mlp.experts.{E}.down_proj.w  (routed expert, BF16 or NVFP4)
+blk.{N}.hyperconn_1.w                (Hyper-Connection mixer_1, BF16)
+blk.{N}.hyperconn_2.w                (Hyper-Connection mixer_2, BF16)
+blk.{N}.ssm_conv.w                   (GDN conv1d weight)
+blk.{N}.ple_embedding.w              (PLE row table, BF16)
+blk.{N}.ple_hash_norm.w              (PLE hash norm, F32)
+blk.{N}.ple_out_norm.w               (PLE output norm, F32)
+attn_norm.w                          (final norm, F32)
+output_norm.w                        (output head, F32)
+ple.conv.w                           (PLE conv weight)
+ple.hash_norm.w                      (PLE hash norm)
+ple.out_norm.w                       (PLE output norm)
 ```
 
-### Version Field
+## Implementation Modules
 
-Current version: `0x00000100` (1.0.0 in u32)
+| Module | Purpose |
+|--------|---------|
+| `crates/barellm-container/` | Header read/write, JSON metadata, tensor layout |
+| `crates/barellm-cli/src/barellm_loader.rs` | `BarellmLoadedModel` — `load_block(&self)`, `read_f32()`, `ple_rows()`, `load_vocab_from_barellm()` |
+| `crates/barellm-cli/src/convert.rs` | `barellm convert` — NVFP4 safetensors → .barellm with embedded config, PLE constants, tokenizer |
+| `crates/barellm-cli/src/main.rs` | `barellm gen`, `barellm serve` — both `.barellm`-only |
 
-Version rules:
-- Major: Breaking format changes
-- Minor: Backward-compatible additions
-- Patch: Bug fixes, no format impact
+## Usage
 
-### Flags Field
+```bash
+# Convert HF safetensors checkpoint → .barellm
+barellm convert models/nvfp4-official qwen4-complete.barellm
 
-Bit flags for future extensions:
-- `0x00000001`: Metadata is compressed (zstd)
-- `0x00000002`: Tensor data is encrypted
-- `0x00000004`: Little-endian byte order (default, always set in v1)
+# Tokenize / encode (vocab loaded from .barellm metadata)
+barellm tok encode qwen4-complete.barellm "Hello world"
+barellm tok decode qwen4-complete.barellm 12345
+barellm tok vocab qwen4-complete.barellm | head
 
-### Metadata Section
+# Generate (CPU decode, block-streaming from disk)
+barellm gen qwen4-complete.barellm "The capital of France is" --max-tokens 16
 
-JSON-encoded structure (or binary format in future versions):
-
-```json
-{
-  "version": "barellm-1.0",
-  "model": {
-    "name": "Qwen4-35B-A3B",
-    "architecture": "qwen4exp",
-    "size_label": "35B-A3B",
-    "license": "Apache-2.0"
-  },
-  "quantization": {
-    "strategy": "mixed",
-    "calibrated": true,
-    "per_layer_scales": true
-  },
-  "tensors": [
-    {
-      "name": "blk.0.attention.wq.weight",
-      "dtype": "BF16",
-      "shape": [2048, 2048],
-      "offset": 0,
-      "size": 8388608,
-      "alignment": 2,
-      "quant_type": null
-    },
-    {
-      "name": "blk.1.feed_forward.experts.0.weight",
-      "dtype": "IQ4_NL",
-      "shape": [512, 2048],
-      "offset": 8388608,
-      "size": 294912,
-      "alignment": 256,
-      "quant_type": "iq4_nl",
-      "scales": [0.0023, 0.0019, ...]
-    }
-  ],
-  "kv_cache": {
-    "block_size": 256,
-    "num_layers": 41,
-    "head_dim": 128,
-    "dtype": "BF16"
-  },
-  "metadata": {
-    "created": "2026-12-17T10:30:00Z",
-    "tool": "barellm-convert v0.1.0",
-    "checksum": "sha256:abc123..."
-  }
-}
+# Serve (OpenAI-compatible HTTP API)
+barellm serve qwen4-complete.barellm --port 8080
 ```
 
-### Tensor Data Region
+## Design Decisions
 
-- Begins immediately after fixed header (offset 32 + padding if needed)
-- Tensors are stored contiguously at their declared offsets
-- Alignment is per-tensor (not global), stored in metadata
-- For quantized tensors: store raw quantized blocks + scales
+### Why not GGUF?
 
-## Tensor Layout Details
+- **No compatibility layer**: GGUF adds complexity we don't need. We own the format.
+- **Simpler loading**: Flat file with embedded metadata. No key-value store parsing, no tensor naming translation layer.
+- **Native metadata embedding**: Config, PLE constants, and tokenizer live inside the file — no external files to find.
+- **Purpose-built for our architecture**: We know exactly what a BareLLM checkpoint needs (block-streaming, PLE constants, MoE expert layout).
 
-### Quantized Tensor Example (IQ4_NL)
+### Why no mmap / zero-copy?
 
-For a tensor with `shape: [512, 2048]` and `quant_type: "iq4_nl"`:
+The current implementation uses `File::read_at` (POSIX pread) rather than mmap. This avoids `unsafe` code and the `memmap2` external dependency while still benefiting from the OS page cache for repeated access patterns. For the streaming decode path (re-reads ~3 GB from disk per token), mmap would add complexity without measurable benefit since we're IO-bound regardless.
 
-- Block size: 32 elements (IQ4_NL standard)
-- Number of blocks: `(512 * 2048) / 32 = 32768`
-- Bytes per block: 18 (from GGUF spec)
-- Total size: `32768 * 18 = 589824` bytes
+### Why embed the tokenizer?
 
-The data region stores:
-- 32768 blocks of 18 bytes each
-- Followed by scale factors (usually 1 float per 256 elements)
+Inference requires BPE tokenization. Previously this needed a separate GGUF file or HF tokenizer files. Embedding the tokenizer in the metadata JSON makes the `.barellm` file truly self-contained.
 
-### Alignment-Free Handling
+### Why embed PLE constants?
 
-GGUF requires: `dim % block_size == 0`  
-BareLLM allows: Any dimension, padded at compute time only
+The PLE (Position Lookup Embedding) hash uses architecture-specific scales and biases computed during conversion. Storing them in `extra.ple_hash_constants` avoids recomputation and ensures the decode engine has exactly the same values the converter intended.
 
-Example: Tensor `8192 x 260` with Q8_0 (block_size=32)
-- GGUF: Must pad to `8192 x 288` (260 → 288 = 9 blocks of 32)
-- BareLLM: Store `8192 x 260` exactly, pad to `8192 x 288` in RAM during dequantization
+### Why 64-byte alignment?
 
-#### Upstream Reference Verification (2026-12-17)
+Tensors are aligned to 64-byte boundaries for SIMD-friendly access (AVX2/AVX-512 load widths). This is a common requirement for high-performance inference.
 
-Verified from `~/.unsloth/llama.cpp`:
-- GGUF loader (gguf.cpp:730-739): **hard-rejects** tensors where `ne[0] % blck_size != 0`
-- Dequant functions (ggml-quants.c): `assert(k % qk == 0)` on all paths
+## Conversion
 
-**Implication**: The 8192x260 Q8_0 tensor in UD models is malformed **per upstream GGUF spec**.
-BareLLM extends support by explicitly declaring ragged tensors via a **padded-row convention**:
-- Container stores: `rows * ceil(row_len / block_size) * block_size` elements (e.g., 260 → 288)
-- Metadata declares: `shape: [8192, 288]` (padded), with optional `logical_shape: [8192, 260]`
-- Codec dequantizes: full padded rows (no assert)
-- Model loader: slices off pad columns after dequant (e.g., first 260 of 288)
+The converter (`barellm convert`) takes an HF safetensors directory and produces a `.barellm` file:
 
-This is documented in codec docs (`crates/barellm-core/src/quant/q8_0.rs`, `iq4_nl.rs`).
+1. Reads the index from `model.safetensors.index.json`
+2. Classifies tensors: NVFP4 groups (packed expert weights), direct BF16 weights, PLE table, skips visual/embedding layers
+3. Writes header, then streams tensor data region grouped by layer block
+4. Computes PLE hash constants from HF source values
+5. Extracts tokenizer from HF `tokenizer.json` / `vocab.json` / `tokenizer_config.json`
+6. Writes metadata JSON (config + PLE constants + tokenizer + tensor map) at end of file
 
-## Zero-Copy Loading Strategy
+### Skip list
 
-```rust
-// Pseudo-code for BareLLM loader
-let file = File::open("model.barellm")?;
-let mmap = unsafe { MmapOptions::new().map(&file)? };
+The converter skips visual/multimodal tensors (~333) and explicitly unmapped architecture tensors (MTP head, ngram embedding scale, etc. — ~32) that aren't needed for text-only inference.
 
-// Parse header (32 bytes)
-let magic = &mmap[0..8];
-assert_eq!(magic, BARELLM_MAGIC);
+## Future Extensions (v2)
 
-// Read metadata offset
-let meta_offset = u64::from_le_bytes(mmap[16..24].try_into()?);
-let meta_size = u64::from_le_bytes(mmap[24..32].try_into()?);
-
-// Parse JSON metadata (or deserialize from offset)
-let metadata: BareLLMMetadata = serde_json::from_slice(&mmap[meta_offset..meta_offset+meta_size])?;
-
-// For each tensor, create a zero-copy view
-for tensor in &metadata.tensors {
-    let data_slice = &mmap[tensor.offset..tensor.offset + tensor.size];
-    let tensor_view = TensorView::new(data_slice, tensor.shape, tensor.dtype);
-    // No allocation, no parsing — just pointer arithmetic
-}
-```
-
-## Advantages Over GGUF
-
-| Feature | GGUF | BareLLM |
-|---------|------|---------|
-| File format | Complex (GGUF v3) | Simple (32B header + JSON + data) |
-| Alignment requirement | Block-aligned (rigid) | Alignment-free (flexible) |
-| Parsing overhead | Required (header walk) | Zero (mmap + slice) |
-| Metadata format | Specialized (GGUF KV) | Standard JSON (or binary extensible) |
-| Memory mapping | Not supported natively | Native (zerocopy) |
-| Quantization flexibility | Fixed block sizes | Per-tensor block sizes + padding |
-
-## Migration Path
-
-Tools will be provided to convert:
-1. `gguf-to-barellm`: Upgrade existing GGUF models
-2. `barellm-to-gguf`: Downgrade for compatibility (lossy for alignment edge cases)
-
-## Implementation Phases
-
-### Phase 1: Container Format (Rust crate)
-- Reader/Writer for `.barellm` files
-- Zero-copy mmap implementation
-- Round-trip tests
-
-### Phase 2: Codec Integration
-- Extend existing quant codecs (Q4_K, Q6_K, IQ4_NL) to work without alignment constraints
-- Add padding logic for dequantization
-
-### Phase 3: Loader Integration
-- Update `barellm-gguf` to detect and load `.barellm` files
-- Fallback to GGUF for legacy compatibility
-
-### Phase 4: Conversion Tooling
-- `barellm convert` command for GGUF → BareLLM
-- Validation and checksum verification
-
-## Future Extensions (v2+)
-
-- [ ] Binary metadata (MessagePack/Cap'n Proto) for faster parsing
-- [ ] Encrypted tensor data (for licensed models)
-- [ ] Incremental updates (append-only for model patches)
-- [ ] Distributed sharding metadata (for multi-GPU inference)
-
-## References
-
-- GGUF Spec: https://github.com/ggerganov/ggml/blob/master/docs/gguf.md
-- Basalt Format: https://github.com/Niko1221/Basalt
-- Zero-copy design patterns: https://docs.rust-lang.org/book/ch16-01-threads.html
+- **Compression**: Brotli or Zstd for metadata and tensor payloads
+- **Indexing**: B-tree or sorted table for faster binary search on tensor names
+- **Encryption**: AES-GCM for sensitive model deployment
+- **Partial loading**: On-demand tensor access for models too large for streaming decode

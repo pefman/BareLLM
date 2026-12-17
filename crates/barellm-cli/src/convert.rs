@@ -382,6 +382,33 @@ fn extract_config_kv(config: &serde_json::Value) -> Result<serde_json::Value, St
     kv.insert("qwen4exp.rope.dimension_sections".to_string(), serde_json::json!(dimension_sections));
     kv.insert("qwen4exp.attention.compress_ratios".to_string(), serde_json::json!(vec![4u64; num_layers as usize]));
     
+    // ---- PLE config keys (needed by PleConfig::from_kv) ----
+    let ngram_size = text.get("ngram_size").and_then(|v| v.as_u64())
+        .ok_or("missing text_config.ngram_size")?;
+    let heads_per_ngram = text.get("heads_per_ngram").and_then(|v| v.as_u64())
+        .ok_or("missing text_config.heads_per_ngram")?;
+    let ple_conv_kernel = text.get("linear_conv_kernel_dim").and_then(|v| v.as_u64())
+        .ok_or("missing text_config.linear_conv_kernel_dim")?;
+    let eos_token = config.get("image_token_id").and_then(|v| v.as_u64())
+        .or_else(|| text.get("bos_token_id").and_then(|v| v.as_u64()))
+        .ok_or("missing bos/eos token id")?;
+    let image_token = config.get("image_token_id").and_then(|v| v.as_u64())
+        .ok_or("missing image_token_id")?;
+    let embed_per_layer = 128; // Hardcoded: qwen4exp.embedding_length_per_layer_input
+    
+    kv.insert("qwen4exp.ple.layers".to_string(), serde_json::json!([1]));
+    kv.insert("qwen4exp.ple.ngram_size".to_string(), serde_json::json!(ngram_size));
+    kv.insert("qwen4exp.ple.heads_per_ngram".to_string(), serde_json::json!(heads_per_ngram));
+    kv.insert("qwen4exp.ple.conv_kernel".to_string(), serde_json::json!(ple_conv_kernel));
+    kv.insert("qwen4exp.ple.eos_token_id".to_string(), serde_json::json!(eos_token));
+    kv.insert("qwen4exp.ple.image_token_id".to_string(), serde_json::json!(image_token));
+    kv.insert("qwen4exp.embedding_length_per_layer_input".to_string(), serde_json::json!(embed_per_layer));
+    
+    // PLE ssm_inner: linear_value_head_dim * linear_num_value_heads.
+    let ssm_inner = text.get("linear_num_value_heads").and_then(|v| v.as_u64())
+        .unwrap_or(32) * text.get("linear_value_head_dim").and_then(|v| v.as_u64()).unwrap_or(128);
+    kv.insert("qwen4exp.ssm.inner_size".to_string(), serde_json::json!(ssm_inner));
+    
     Ok(serde_json::Value::Object(kv))
 }
 
@@ -482,6 +509,7 @@ impl StreamingWriter {
         size_label: &str,
         license: &str,
         config: Option<serde_json::Value>,
+        tokenizer: Option<barellm_container::metadata::TokenizerInfo>,
     ) -> Result<(), String> {
         let metadata = BarellmMetadata {
             version: "barellm-1.0".to_string(),
@@ -501,6 +529,7 @@ impl StreamingWriter {
                 tool: format!("barellm-convert ({} tensors)", self.entries.len()),
                 checksum: None,
                 config,
+                tokenizer,
                 extra: std::mem::take(&mut self.extra),
             }),
         };
@@ -772,6 +801,127 @@ fn pack_nvfp4(
     blob.extend_from_slice(input_scale);
 
     Ok((blob, shape))
+}
+
+// ---------------------------------------------------------------------------
+// Tokenizer extraction
+// ---------------------------------------------------------------------------
+
+/// Read the HF tokenizer files and produce GGUF-format arrays for embedding
+/// in the `.barellm` metadata. Expects `vocab.json` (token → id map) and
+/// `tokenizer.json` (which contains merges) in the `tokenizer-compat`
+/// subdirectory. Token types follow the llama.cpp convention:
+///   1 = NORMAL (regular BPE tokens)
+///   3 = CONTROL (special tokens like bos/eos/pad)
+///   5 = UNUSED (padding/unused)
+/// The `added_tokens` section in `tokenizer.json` lists special tokens.
+fn extract_tokenizer(input_dir: &Path) -> Result<barellm_container::metadata::TokenizerInfo, String> {
+    let tok_dir = input_dir.join("tokenizer-compat");
+
+    // Read vocab.json: { token_string: id } — invert to id → token.
+    let vocab_path = tok_dir.join("vocab.json");
+    let vocab_str = std::fs::read_to_string(&vocab_path)
+        .map_err(|e| format!("read {}: {e}", vocab_path.display()))?;
+    let vocab_map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&vocab_str)
+        .map_err(|e| format!("parse vocab.json: {e}"))?;
+
+    // Find max id to size the tokens array.
+    let mut max_id: usize = 0;
+    for (_, v) in &vocab_map {
+        let id = v.as_u64().ok_or("vocab.json: non-u64 id")? as usize;
+        if id > max_id { max_id = id; }
+    }
+    let n_tokens = max_id + 1;
+
+    let mut tokens: Vec<String> = vec![String::new(); n_tokens];
+    for (token, v) in &vocab_map {
+        let id = v.as_u64().ok_or("vocab.json: non-u64 id")? as usize;
+        if id < n_tokens {
+            tokens[id] = token.clone();
+        }
+    }
+
+    // Read tokenizer.json for merges and added_tokens.
+    let tok_json_path = tok_dir.join("tokenizer.json");
+    let tok_json_str = std::fs::read_to_string(&tok_json_path)
+        .map_err(|e| format!("read {}: {e}", tok_json_path.display()))?;
+    let tok_json: serde_json::Value = serde_json::from_str(&tok_json_str)
+        .map_err(|e| format!("parse tokenizer.json: {e}"))?;
+
+    let merges: Vec<String> = tok_json
+        .get("model")
+        .and_then(|m| m.get("merges"))
+        .and_then(|v| v.as_array())
+        .ok_or("tokenizer.json missing model.merges")?
+        .iter()
+        .map(|v| v.as_str().unwrap_or("").to_string())
+        .collect();
+
+    // Determine token types: NORMAL by default, CONTROL for added_tokens.
+    let mut token_types: Vec<i32> = vec![1; n_tokens]; // 1 = NORMAL
+
+    // Mark special tokens from added_tokens as CONTROL (type 3).
+    if let Some(added) = tok_json.get("added_tokens").and_then(|v| v.as_array()) {
+        for at in added {
+            if let (Some(content), Some(id)) = (
+                at.get("content").and_then(|v| v.as_str()),
+                at.get("id").and_then(|v| v.as_u64()),
+            ) {
+                // content may be a raw string or a list of byte values.
+                let token_str = if content.is_empty() {
+                    String::new()
+                } else {
+                    content.to_string()
+                };
+                let id = id as usize;
+                if id < n_tokens {
+                    // Only override if this matches a vocab entry.
+                    if tokens.get(id).map(|t| t.is_empty() || t == &token_str).unwrap_or(false) {
+                        token_types[id] = 3; // CONTROL
+                    }
+                }
+            }
+        }
+    }
+
+    // Also check tokenizer_config.json for additional special tokens.
+    let tok_config_path = input_dir.join("tokenizer_config.json");
+    if let Ok(cfg_str) = std::fs::read_to_string(&tok_config_path) {
+        if let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&cfg_str) {
+            if let Some(additional) = cfg.get("additional_special_tokens").and_then(|v| v.as_array()) {
+                for at in additional {
+                    let content = at.as_str().unwrap_or("");
+                    if !content.is_empty() {
+                        // Look up the token in vocab to find its id.
+                        if let Some((_, v)) = vocab_map.get_key_value(content) {
+                            if let Some(id) = v.as_u64() {
+                                let id = id as usize;
+                                if id < n_tokens {
+                                    token_types[id] = 3; // CONTROL
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pad tokens/types to the max of tokens.len() and merges (llama.cpp allows
+    // token_types.len() >= tokens.len(); we just need tokens.len() elements).
+    eprintln!(
+        "  tokenizer: {} tokens, {} merges",
+        tokens.len(),
+        merges.len()
+    );
+
+    Ok(barellm_container::metadata::TokenizerInfo {
+        model: "gpt2".to_string(),
+        pre: "qwen4".to_string(),
+        tokens,
+        token_types,
+        merges,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1106,6 +1256,15 @@ pub fn convert_safetensors_to_barellm(
 
     progress.finish();
 
+    // Extract tokenizer from HF tokenizer-compat directory.
+    let tokenizer = match extract_tokenizer(input_dir) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            eprintln!("warning: tokenizer extraction failed ({e}), .barellm will lack tokenizer");
+            None
+        }
+    };
+
     let tensor_count = writer.tensor_count();
     let payload = writer.payload;
     writer.finish(
@@ -1114,6 +1273,7 @@ pub fn convert_safetensors_to_barellm(
         "35B-A3B",
         "Apache 2.0",
         Some(config_kv),
+        tokenizer,
     )?;
 
     eprintln!(

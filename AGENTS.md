@@ -74,17 +74,19 @@ wins (it was read from the real shards; the plan was the hypothesis).
   declared-but-unused dependencies.
 - GGUF tensor offsets are **data-region-relative**: absolute file position =
   header `data offset` + stored offset. Getting this wrong is the classic way
-  to read garbage (tested in `crates/barellm-gguf`).
-- `barellm` CLI: `barellm <model.gguf>` (header inspection), `barellm tok
-  encode|decode|vocab|checktok <model.gguf> ...` (BPE vocab streamed from
-  shard-1 KV), and `barellm gen <shard1.gguf> <prompt> [--max-tokens N]
-  [--seed N] [--temp T]` (CPU reference decode; sibling shards are
-  auto-discovered from the `-NNNNN-of-MMMMM` filename suffix).
+  to read garbage (tested in `crates/barellm-gguf`). GGUF is legacy/historical
+  for inference — `.barellm` is the primary format.
+- `barellm` CLI: `barellm convert <input_dir> <output.barellm>` (NVFP4 HF safetensors → .barellm
+  with embedded config, PLE constants, and tokenizer), `barellm tok encode|decode|vocab <model.barellm> ...`
+  (vocab loaded from embedded tokenizer), and `barellm gen <model.barellm> <prompt> [--max-tokens N]
+  [--seed N] [--temp T]` (CPU decode with block-streaming from disk; `.barellm` is now the only
+  supported inference format — GGUF is legacy/historical). Also `barellm serve <model.barellm> --port N`
+  (OpenAI-compatible HTTP API server).
 - **Decode streams trunk blocks per token**: the full model is ~120 GB BF16
   (~240 GB as f32) and does not fit in host RAM, so `decode_token` takes a
   `load_block` closure and keeps only ~one block (~3 GB) + the eager top
-  weights (~4 GB) resident (`barellm-gguf/src/loader.rs`,
-  `barellm-cli/src/main.rs`). Never "simplify" this back to preloading blocks.
+  weights (~4 GB) resident (`barellm-cli/src/barellm_loader.rs: BarellmLoadedModel`).
+  Never "simplify" this back to preloading blocks.
 - Commit style: `<crate>: <summary> (todo #N)` with the body recording gate
   evidence (`cargo test --workspace: N passed / 0 failed`, per-crate split,
   warning count).
@@ -102,9 +104,10 @@ crates/barellm-gguf      GGUF reader (reader/kvfile/shards/decode), Qwen4Exp nam
 crates/barellm-tok       BPE tokenizer (vocab/unicode/gguf_kv) + generated unicode_data.rs
 crates/barellm-hf        HF checkpoint helpers (MTP key filtering)
 crates/barellm-testkit   shared test helpers (re-exports barellm-core::test_helpers)
-crates/barellm-cli       `barellm` binary: GGUF inspection + tok + gen subcommands
+crates/barellm-cli       `barellm` binary: convert + tok + gen + serve subcommands,
+                         barellm_loader.rs (BarellmLoadedModel — .barellm reader)
 docs/                    verified ground truth (gguf/tokenizer writeups, tensors.tsv,
-                         chat template)
+                         chat template), specs/BARELLM_FORMAT.md (format spec v1.0)
 tools/                   gguf_header_walk.py, gen_unicode_tables.py, tokenizer_crosscheck.py
 qwen4-rust-engine-plan.md  five-stage engine plan (§9 = oracle)
 ```

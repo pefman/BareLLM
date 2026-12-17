@@ -9,6 +9,7 @@
 //! BPE vocab via `barellm-tok`. The generation loop (Qwen4Exp forward pass)
 //! builds on this entrypoint in a later phase.
 
+mod barellm_loader;
 mod convert;
 mod json;
 mod quantize;
@@ -38,10 +39,10 @@ Commands:
   tok vocab <model.gguf>                Print vocabulary size
   tok checktok <model.gguf> <fixture.json>
                                        Cross-check tokenizer against a fixture
-  gen <shard1.gguf> <prompt> [--max-tokens N] [--seed N] [--temp T] [--chat]
+  gen <model.barellm> <prompt> [--max-tokens N] [--seed N] [--temp T] [--chat]
                                        Greedy/temperature decode (CPU reference)
                                        --chat: apply Qwen4 chat template formatting
-  serve <shard1.gguf> [--host H] [--port P] [--model ID]
+  serve <model.barellm> [--host H] [--port P] [--model ID]
                                        OpenAI-compatible /v1 HTTP server
   quantize <in.gguf> --type q4_k|nvfp4 --output <out.gguf> [--skip n1,n2]
                                        Re-emit a single GGUF with tensors
@@ -237,12 +238,17 @@ fn tok_err(msg: &str) -> i32 {
     1
 }
 
-/// Stream the KV section (streaming parser, no whole-file read — the real
-/// shards are 36–41 GB) and build the Qwen4 BPE vocab from it.
+/// Load the BPE vocab from a model file. Detects `.barellm` (reads
+/// embedded tokenizer metadata) vs `.gguf` (streams the GGUF KV section).
 fn load_vocab(path: &str) -> Result<Vocab, String> {
-    let kv = read_kv_file(Path::new(path))
-        .map_err(|e| format!("cannot read tokenizer KV from '{path}': {e}"))?;
-    vocab_from_kv(&kv).map_err(|e| format!("bad tokenizer in '{path}': {e}"))
+    if path.ends_with(".barellm") {
+        barellm_loader::load_vocab_from_barellm(path)
+            .map_err(|e| format!("bad tokenizer in '{path}': {e}"))
+    } else {
+        let kv = read_kv_file(Path::new(path))
+            .map_err(|e| format!("cannot read tokenizer KV from '{path}': {e}"))?;
+        vocab_from_kv(&kv).map_err(|e| format!("bad tokenizer in '{path}': {e}"))
+    }
 }
 
 fn tok_cmd(args: &[String]) -> i32 {
@@ -264,32 +270,17 @@ fn tok_cmd(args: &[String]) -> i32 {
 
 /// `gen --help` usage.
 const GEN_USAGE: &str = "\
-usage: barellm gen <shard1.gguf> <prompt> [--max-tokens N] [--seed N] [--temp T]
-                   [--gpu] [--expert-cache N] [--vram-experts]
-                   [--reserve-vram GIB] [--chat]
+usage: barellm gen <model.barellm> <prompt> [--max-tokens N] [--seed N] [--temp T]
+                   [--chat]
 
-  <shard1.gguf>   path to the first GGUF shard (siblings -00002/-00003 are
-                  discovered automatically in the same directory)
-  <prompt>        prompt text to condition on (greedy if --temp 0, the default)
+  <model.barellm>   path to the .barellm container (self-contained: weights +
+                    config + tokenizer)
+  <prompt>          prompt text to condition on (greedy if --temp 0, the default)
 
 Options:
   --max-tokens N    generate at most N tokens (default 32)
   --seed N          RNG seed for temperature sampling (default 0)
   --temp T          sampling temperature; 0 = greedy argmax (default 0)
-  --gpu             decode on the GPU mirror (needs --features gpu and an
-                    NVIDIA driver). One expert cache looks in VRAM, then host
-                    RAM, then the shards. Slot counts, trunk and n-gram
-                    residency, and the context cap come from free VRAM,
-                    available RAM and a measured NVMe read. The CPU path stays
-                    the parity golden.
-  --expert-cache N  override the RAM expert-slot count from the memory budget.
-                    N is used as given (no 64..512 clamp), capped only by the
-                    number of experts in the model.
-  --vram-experts    force the GPU path. The cache is the same unified one
-                    --gpu uses (VRAM, then RAM, then NVMe). Implies --gpu.
-  --reserve-vram GIB  VRAM held back from the budget for activations and the
-                    driver (default 2.0). Accepts a bare number or a 'gib'
-                    suffix.
   --chat            apply the Qwen4 chat template around the prompt
 ";
 
@@ -302,6 +293,7 @@ Options:
 ///
 /// - "Qwen4-35B-A3B-BF16-00001-of-00003.gguf" -> Some(1)
 /// - "model-00001-of-00010.gguf"              -> Some(1)
+#[allow(dead_code)]
 fn shard_index_of(name: &str) -> Option<u32> {
     let of = name.find("-of-")?;
     let before = &name[..of];
@@ -318,6 +310,7 @@ fn shard_index_of(name: &str) -> Option<u32> {
     before[start..].parse::<u32>().ok()
 }
 
+#[allow(dead_code)]
 fn discover_shards(shard1: &str) -> Vec<String> {
     let p = Path::new(shard1);
     // A bare relative filename has an empty parent; read_dir("") would fail,
@@ -810,10 +803,19 @@ fn gen_cmd(args: &[String]) -> i32 {
     #[cfg(not(feature = "gpu"))]
     let _ = (use_gpu, expert_cache, reserve_vram_gib);
 
-    // Discover the shard set and load the model.
-    let shards = discover_shards(shard1);
-    eprintln!("barellm gen: loading {} shard(s)…", shards.len());
-    let model = match barellm_gguf::loader::load_model(&shards) {
+    // Load model — .barellm only. GPU paths are GGUF-only for now; if the
+    // user asks for GPU with a .barellm file, fall back to CPU.
+    let is_barellm = shard1.ends_with(".barellm");
+    if !is_barellm {
+        eprintln!("barellm gen: only .barellm files are supported (got '{shard1}')");
+        return 1;
+    }
+    if use_gpu {
+        eprintln!("barellm gen: GPU decode from .barellm not yet wired, using CPU");
+    }
+
+    eprintln!("barellm gen: loading .barellm file…");
+    let model = match barellm_loader::load_barellm_model(shard1) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("barellm gen: failed to load model: {e}");
@@ -821,85 +823,39 @@ fn gen_cmd(args: &[String]) -> i32 {
         }
     };
 
-    #[cfg(feature = "gpu")]
-    let gpu_plan = if use_gpu {
-        match make_gpu_plan(&model, reserve_vram_gib, expert_cache, nvme_bps) {
-            Ok(p) => {
-                eprintln!("barellm gen: {p}");
-                if p.ram_expert_slots.saturating_mul(p.expert_bytes) > p.ram_after_weights {
-                    eprintln!(
-                        "barellm gen: --expert-cache {} needs more RAM than is free \
-                         after trunk and the n-gram table; context budget is {} tokens",
-                        p.ram_expert_slots, p.max_context_tokens
-                    );
-                }
-                Some(p)
-            }
-            Err(e) => {
-                eprintln!("barellm gen: {e}");
-                return 1;
-            }
-        }
-    } else {
-        None
-    };
-
-    // Tokenize the prompt.
-    let vocab = match load_vocab(shard1) {
+    // Tokenize the prompt — from embedded .barellm metadata.
+    let vocab = match barellm_loader::load_vocab_from_barellm(shard1) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("barellm gen: {e}");
             return 1;
         }
     };
-    
+
     // Apply chat template if --chat flag is set.
     let final_prompt = if use_chat_template {
         apply_chat_template(&prompt)
     } else {
         prompt.clone()
     };
-    
+
     let prompt_ids = vocab.encode(&final_prompt);
     if prompt_ids.is_empty() {
         eprintln!("barellm gen: prompt tokenized to zero tokens");
         return 1;
     }
 
-    // The budget's context cap is host KV bytes left after trunk, n-gram and
-    // the RAM expert tier. Generation stops at that cap.
-    #[cfg(feature = "gpu")]
-    if let Some(plan) = gpu_plan.as_ref() {
-        let cap = plan.max_context_tokens as usize;
-        if prompt_ids.len() > cap {
-            eprintln!(
-                "barellm gen: prompt is {} tokens but the memory budget allows \
-                 {cap} tokens of context",
-                prompt_ids.len()
-            );
-            return 1;
-        }
-        let room = cap - prompt_ids.len();
-        if max_tokens > room {
-            eprintln!(
-                "barellm gen: clamping --max-tokens from {max_tokens} to {room} \
-                 (context budget {cap})"
-            );
-            max_tokens = room;
-        }
-    }
-
-    // CPU reference streams one full block (experts included) per layer. The
-    // GPU path follows the memory budget and may keep non-expert trunk blocks
-    // and the n-gram table resident instead.
+    // CPU decode: stream one full block (experts included) per layer.
     let mut state = barellm_core::model::graph::DecodeState::new(&model.config, &model.ple);
-    let ple_rows = model.ple_rows();
+    let ple_rows = model.ple_rows().map_err(|e| {
+        eprintln!("barellm gen: PLE rows failed: {e}");
+        1
+    });
+    // Unwrap after the error message.
+    let ple_rows = ple_rows.unwrap();
 
-    // The on-demand block loader handed to the decoder. It borrows the loaded
-    // model immutably (load_block takes &self); each trunk iteration drops the
-    // returned BlockWeights, so memory stays bounded. The decoder's error type
-    // is core's GraphError, so a disk load failure is mapped into it.
-    let mut load_block = |bid: usize| -> Result<
+    // Block loader: load_block takes &self (interior mutability via RefCell).
+    let mut load_block = |bid: usize| -> std::result::Result<
         barellm_core::model::loader::BlockWeights,
         barellm_core::model::graph::GraphError,
     > {
@@ -915,158 +871,14 @@ fn gen_cmd(args: &[String]) -> i32 {
     print!("{prompt}");
     std::io::stdout().flush().ok();
 
-    // Build the backend decoder and run the shared prefill + sample loop. The
-    // GPU path uses one VRAM → RAM → NVMe expert cache sized by the budget;
-    // the CPU path is the parity golden. Both share `run_decode`.
-    #[cfg(feature = "gpu")]
-    let decode_result = if use_gpu {
-        // Bring up the CUDA context + compile/load the kernel set once. The
-        // arch string targets Blackwell (RTX 5080 dev / 5090 target, both
-        // compute_120); block_dim 256 matches the parity-tested kernel config.
-        if let Err(e) = barellm_cuda::Cuda::init() {
-            eprintln!("barellm gen: CUDA init failed: {e}");
-            return 1;
-        }
-        let gpu = match barellm_cuda::DecodeGpu::new(
-            barellm_cuda::ARCH_BLACKWELL_5080,
-            256,
-        ) {
-            Ok(g) => g,
-            Err(e) => {
-                eprintln!("barellm gen: GPU kernel load failed: {e}");
-                return 1;
-            }
-        };
-        let plan = gpu_plan.as_ref().expect("gpu plan");
-        use barellm_core::model::budget::Placement;
-
-        // Non-expert trunk blocks. Routed experts stay in the tiered cache.
-        let mut trunk_ram = Vec::new();
-        let mut trunk_vram = None;
-        match plan.trunk {
-            Placement::Ram => {
-                eprintln!(
-                    "barellm gen: loading {} trunk blocks into RAM",
-                    model.config.trunk_layers
-                );
-                for bid in 0..model.config.trunk_layers {
-                    match model.load_block_streaming(bid) {
-                        Ok(b) => trunk_ram.push(b),
-                        Err(e) => {
-                            eprintln!("barellm gen: trunk block {bid} load failed: {e}");
-                            return 1;
-                        }
-                    }
-                }
-            }
-            Placement::Vram => {
-                eprintln!(
-                    "barellm gen: loading {} trunk blocks into VRAM",
-                    model.config.trunk_layers
-                );
-                match barellm_cuda::VramTrunk::load_streaming(
-                    model.config.trunk_layers,
-                    |bid| model.load_block_streaming(bid),
-                ) {
-                    Ok(t) => trunk_vram = Some(t),
-                    Err(e) => {
-                        eprintln!("barellm gen: {e}");
-                        return 1;
-                    }
-                }
-            }
-            Placement::Stream => {
-                eprintln!("barellm gen: trunk blocks stream from disk");
-            }
-        }
-
-        let ngram_ram = if plan.ngram == Placement::Ram {
-            eprintln!("barellm gen: loading n-gram table into RAM");
-            match barellm_gguf::MemoryPleRows::load(&model.lazy, model.ple.embed_dim) {
-                Ok(rows) => Some(rows),
-                Err(e) => {
-                    eprintln!("barellm gen: n-gram table load failed: {e}");
-                    return 1;
-                }
-            }
-        } else {
-            None
-        };
-        let ngram_vram = if plan.ngram == Placement::Vram {
-            eprintln!("barellm gen: loading n-gram table into VRAM");
-            match barellm_cuda::VramPleRows::load(&model.lazy, model.ple.embed_dim) {
-                Ok(rows) => Some(rows),
-                Err(e) => {
-                    eprintln!("barellm gen: {e}");
-                    return 1;
-                }
-            }
-        } else {
-            None
-        };
-        if plan.ngram == Placement::Stream {
-            eprintln!("barellm gen: n-gram table streams from disk");
-        }
-        let ngram_disk = model.ple_rows();
-        let ple_src: &dyn barellm_core::model::loader::PleRowSource =
-            if let Some(rows) = ngram_ram.as_ref() {
-                rows
-            } else if let Some(rows) = ngram_vram.as_ref() {
-                rows
-            } else {
-                &ngram_disk
-            };
-
-        let vram_slots = usize::try_from(plan.vram_expert_slots).unwrap_or(usize::MAX);
-        let ram_slots = usize::try_from(plan.ram_expert_slots).unwrap_or(usize::MAX);
-        let experts = barellm_cuda::TieredExpertProvider::new(
-            &model.lazy,
-            &model.config,
-            vram_slots,
-            ram_slots,
-            model.config.n_ff_expert,
-            model.config.n_embd,
-        );
-
-        // Resident trunk blocks are cloned (RAM) or unpacked (VRAM) per layer.
-        // Streaming keeps the on-demand shard read. Routed experts are not in
-        // these blocks — the tiered cache pages those.
-        let trunk_home = plan.trunk;
-        let mut gpu_load_block = |bid: usize| -> std::result::Result<
-            barellm_core::model::loader::BlockWeights,
-            barellm_cuda::DecodeError,
-        > {
-            match trunk_home {
-                Placement::Ram => trunk_ram.get(bid).cloned().ok_or_else(|| {
-                    barellm_cuda::DecodeError::Other(format!(
-                        "trunk block {bid} is not resident"
-                    ))
-                }),
-                Placement::Vram => {
-                    let trunk = trunk_vram.as_mut().ok_or_else(|| {
-                        barellm_cuda::DecodeError::Other("VRAM trunk was not loaded".into())
-                    })?;
-                    trunk
-                        .materialize(bid)
-                        .map_err(barellm_cuda::DecodeError::Other)
-                }
-                Placement::Stream => model.load_block_streaming(bid).map_err(|e| {
-                    barellm_cuda::DecodeError::from(
-                        barellm_core::model::graph::GraphError::Other(format!(
-                            "block {bid} streaming load failed: {e}"
-                        )),
-                    )
-                }),
-            }
-        };
-        let mut decoder = GpuDecoder {
-            gpu,
+    // Build the decoder and run the shared prefill + sample loop.
+    let decode_result = {
+        let mut decoder = CpuDecoder {
             config: &model.config,
             ple: &model.ple,
             top: &model.top,
-            load_block: &mut gpu_load_block,
-            ple_rows: ple_src,
-            experts,
+            load_block: &mut load_block,
+            ple_rows: &ple_rows,
         };
         run_decode(
             &mut decoder,
@@ -1081,32 +893,7 @@ fn gen_cmd(args: &[String]) -> i32 {
                 std::io::stdout().flush().ok();
             },
         )
-    } else {
-        run_cpu_decode(
-            &model,
-            &mut load_block,
-            &ple_rows,
-            &prompt_ids,
-            &vocab,
-            &mut state,
-            max_tokens,
-            temp,
-            seed,
-        )
     };
-
-    #[cfg(not(feature = "gpu"))]
-    let decode_result = run_cpu_decode(
-        &model,
-        &mut load_block,
-        &ple_rows,
-        &prompt_ids,
-        &vocab,
-        &mut state,
-        max_tokens,
-        temp,
-        seed,
-    );
 
     match decode_result {
         Ok(()) => {
@@ -1197,57 +984,16 @@ fn make_gpu_plan(
     .map_err(|e| e.to_string())
 }
 
-/// Run the shared decode loop on the CPU reference backend. Extracted so the
-/// `--gpu` branch (only compiled under the `gpu` feature) and the default
-/// build share one code path; the `gpu` build calls this for `--gpu`-off runs.
-#[allow(clippy::too_many_arguments)]
-fn run_cpu_decode(
-    model: &barellm_gguf::loader::LoadedModel,
-    load_block: &mut dyn FnMut(usize) -> std::result::Result<
-        barellm_core::model::loader::BlockWeights,
-        barellm_core::model::graph::GraphError,
-    >,
-    ple_rows: &dyn barellm_core::model::loader::PleRowSource,
-    prompt_ids: &[i32],
-    vocab: &Vocab,
-    state: &mut barellm_core::model::graph::DecodeState,
-    max_tokens: usize,
-    temp: f32,
-    seed: u64,
-) -> std::result::Result<(), String> {
-    let mut decoder = CpuDecoder {
-        config: &model.config,
-        ple: &model.ple,
-        top: &model.top,
-        load_block,
-        ple_rows,
-    };
-    run_decode(
-        &mut decoder,
-        prompt_ids,
-        vocab,
-        state,
-        max_tokens,
-        temp,
-        seed,
-        |text| {
-            use std::io::Write;
-            print!("{text}");
-            std::io::stdout().flush().ok();
-        },
-    )
-}
-
 /// `serve --help` usage.
 const SERVE_USAGE: &str = "\
-usage: barellm serve <shard1.gguf> [--host H] [--port P] [--model ID]
+usage: barellm serve <model.barellm> [--host H] [--port P] [--model ID]
 
-  <shard1.gguf>   path to the first GGUF shard (siblings are auto-discovered)
+  <model.barellm>   path to the .barellm container
 
 Options:
   --host H        bind address (default 127.0.0.1)
   --port P        bind port (default 8080)
-  --model ID      model id advertised by /v1/models (default: shard file stem)
+  --model ID      model id advertised by /v1/models (default: file stem)
 
 Endpoints (OpenAI-compatible):
   GET  /health
@@ -1309,22 +1055,26 @@ fn serve_cmd(args: &[String]) -> i32 {
     });
 
     // Load the model + vocab ONCE (expensive); share across requests.
-    let shards = discover_shards(shard1);
-    eprintln!("barellm serve: loading {} shard(s)…", shards.len());
-    let model = match barellm_gguf::loader::load_model(&shards) {
+    // Only .barellm files are supported.
+    if !shard1.ends_with(".barellm") {
+        eprintln!("barellm serve: only .barellm files are supported (got '{shard1}')");
+        return 1;
+    }
+    eprintln!("barellm serve: loading .barellm file…");
+    let model = match barellm_loader::load_barellm_model(shard1) {
         Ok(m) => m,
         Err(e) => { eprintln!("barellm serve: failed to load model: {e}"); return 1; }
     };
-    let vocab = match load_vocab(shard1) {
+    let vocab = match barellm_loader::load_vocab_from_barellm(shard1) {
         Ok(v) => v,
         Err(e) => { eprintln!("barellm serve: {e}"); return 1; }
     };
 
-    let engine = Arc::new(server::Engine {
+    let engine = Arc::new(server::Engine::new_barellm(
         model_id,
-        model: Arc::new(model),
-        vocab: Arc::new(vocab),
-    });
+        model,
+        vocab,
+    ));
 
     let bind = format!("{host}:{port}");
     if let Err(e) = server::run(&bind, engine) {

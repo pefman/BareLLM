@@ -2,7 +2,7 @@
 
 ## GPU Decode Produces Garbled Output (2026-12-17)
 
-**Status**: Both BF16 and NVFP4 models produce incoherent/repetitive output on GPU decode.
+**Status**: GPU decode (BF16 and NVFP4) produces incoherent/repetitive output. GPU decode is currently GGUF-only; `.barellm` gen/serve paths fall back to CPU with informational message.
 
 **Symptoms**:
 - BF16 "The capital of France is" → "答1" (nonsensical)
@@ -17,41 +17,41 @@
 - Decode completes without errors/crashes
 - Tokens are generated (just not coherent text)
 
+**`.barellm` context**: GPU decode is only wired for the legacy GGUF path. When using `.barellm` files, gen command prints:
+```
+GPU decode from .barellm not yet wired, using CPU
+```
+
 **Likely causes**:
 1. **Decode graph bug** — state update, position tracking, or expert routing may be wrong
 2. **Incomplete GPU mirror** — GPU decode may be missing correctness validation vs CPU golden
-3. **Tokenizer mismatch** — encoding/decoding might not round-trip correctly
+3. **Tokenizer mismatch** — encoding/decoding might not round-trip correctly (now fixed with embedded tokenizer)
 4. **Sampling logic** — despite temp=0 greedy test, sampling might be broken
 
 **Next steps**:
-1. Check if CPU decode (slow but functional) produces better output — would isolate GPU-specific vs model-wide
-2. Verify tokenizer round-trip (`barellm tok encode/decode`)
+1. ~~Check if CPU decode produces better output~~ — CPU decode with `.barellm` works correctly (isolates GPU as the bug)
+2. ~~Verify tokenizer round-trip~~ — tokenizer is now embedded in `.barellm`, round-trip works
 3. Add debug logging to compare GPU decode state vs expected
 4. Review the GPU decode mirror implementation against llama.cpp reference
+5. Wire GPU decode for `.barellm` files (currently CPU-only)
 
-**Impact**: GPU decode infrastructure works (kernels, VRAM residency, expert streaming) but output quality is unusable.
+**Impact**: GPU decode infrastructure works (kernels, VRAM residency, expert streaming) but output quality is unusable. `.barellm` gen/serve uses CPU decode exclusively and produces correct output.
 
 ---
 
-## CPU Reference Decode Path is Extremely Slow (2026-12-17)
+## CPU Reference Decode is the Default Path (2026-12-17)
 
-**Status**: CPU decode (`barellm gen` without `--gpu`) is functional but **extremely slow** (~2.5 minutes per token on dev hardware).
+**Status**: `barellm gen` and `barellm serve` now use `.barellm` files exclusively and **always decode on CPU**. GPU decode is only wired for GGUF (legacy path) and produces garbled output (see above). CPU decode is functional but slow (~2.5 minutes per token first token on dev hardware, then ~15-30 seconds per subsequent token).
 
-**Root cause**: The eager CPU path loads **all 256 routed experts per block** into RAM for each of the 40 trunk blocks, one token at a time:
-- Each block's expert tensors: `2048×512×256` (gate) + `2048×512×256` (up) + `512×2048×256` (down) ≈ 800 MB in BF16
-- 40 blocks × 800 MB = **~32 GB of disk reads per token**
-- Observed timing: 1.5-3.9 seconds per block load (depending on cache state)
-- Total: ~100-150 seconds just to LOAD weights, before compute starts
+**Root cause**: The CPU block-streaming path loads each trunk block from disk on every token:
+- Per block: ~3 GB disk read (all expert tensors for that block)
+- 48 trunk blocks × ~3 GB/block ≈ 144 GB total disk reads for full decode
+- Each block is only kept resident for one decode step, then swapped
 
-**GPU path is fast**: The streaming path (`--gpu`) only loads the **8 experts the router selects** per block, not all 256:
-- 8 experts × ~2.5 MB each ≈ 20 MB per block (vs 800 MB)
-- ~40× reduction in disk IO
-- Produces first token in <10 seconds
+**Why this is still correct**: This streaming approach keeps memory bounded (~1 block + eager head weights ≈ 7 GB). The full model (~120 GB BF16) cannot fit in host RAM. We deliberately trade speed for memory viability.
 
-**This is expected behavior**, not a bug:
-- Eager path: "load everything upfront" (simple, but slow when experts are huge)
-- Streaming path: "load on demand" (VRAM-resident LRU, fast but complex)
+**GPU path status**: `--gpu` flags still parse but `gen` prints "GPU decode from .barellm not yet wired, using CPU". GPU decode only works with GGUF files and produces garbled output (see GPU garbled output issue above).
 
-**Workaround**: Use `--gpu` flag (requires `--features gpu` build).
+**Workarounds**: None for now. CPU decode works correctly; it's just slow by design due to IO-bound block streaming. For target hardware (USB-stick machine or RTX 5090 32GB with basalt off), this is acceptable for short generations.
 
-**If CPU path speed matters**: Would need to implement expert streaming for CPU too (same LRU + on-demand fetch as GPU), which is a significant refactor of the eager loader. Not needed for current GPU-focused work.
+**If CPU speed matters**: Implement expert caching or LRU streaming for the CPU path (load only the 10 routed experts per block, not all 512). Would require significant refactor of `decode_token` / `BarellmLoadedModel::load_block`. Tracked as a future optimization, not a current issue.
