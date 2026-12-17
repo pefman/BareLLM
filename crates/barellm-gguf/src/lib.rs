@@ -39,7 +39,10 @@ pub use kvfile::{KvFile, parse_kv, read_kv_file};
 
 // M4 weight loading: `KvProvider`/`PleRowSource` impls over a shard set,
 // the per-block loader, and the eager top-level driver.
-pub use loader::{load_block, load_block_streaming, load_model, GgufProvider, GgufPleRows, LoadedModel};
+pub use loader::{
+    load_block, load_block_streaming, load_model, GgufProvider, GgufPleRows, LoadedModel,
+    MemoryPleRows,
+};
 
 // Lazy multi-shard reader (tensor table + per-shard data-region starts;
 // tensor bytes are read on demand, never copied eagerly)

@@ -263,7 +263,7 @@ fn tok_cmd(args: &[String]) -> i32 {
 const GEN_USAGE: &str = "\
 usage: barellm gen <shard1.gguf> <prompt> [--max-tokens N] [--seed N] [--temp T]
                    [--gpu] [--expert-cache N] [--vram-experts]
-                   [--reserve-vram GIB]
+                   [--reserve-vram GIB] [--chat]
 
   <shard1.gguf>   path to the first GGUF shard (siblings -00002/-00003 are
                   discovered automatically in the same directory)
@@ -273,19 +273,21 @@ Options:
   --max-tokens N    generate at most N tokens (default 32)
   --seed N          RNG seed for temperature sampling (default 0)
   --temp T          sampling temperature; 0 = greedy argmax (default 0)
-  --gpu             decode on the GPU (barellm-cuda mirror; needs --features gpu
-                    and an NVIDIA driver). Experts stream from disk into a
-                    host-RAM LRU cache; the CPU path stays the parity golden.
-  --expert-cache N  max MoE experts held resident in the --gpu LRU cache
-                    (default 64). Cold misses re-fetch from the GGUF shards.
-  --vram-experts    keep MoE experts resident in VRAM (not host RAM): cold
-                    misses stream disk->VRAM once and stay until LRU-evicted, so
-                    expert weights are reused across tokens (only the activation
-                    shuttles). Auto-sized from free VRAM (see --reserve-vram);
-                    --expert-cache is ignored. Implies --gpu.
-  --reserve-vram GIB  free VRAM (GiB) to leave for the OS/display when
-                    --vram-experts auto-sizes its resident budget (default 1.0;
-                    accept a bare number or 'gib'). Ignored without --vram-experts.
+  --gpu             decode on the GPU mirror (needs --features gpu and an
+                    NVIDIA driver). One expert cache looks in VRAM, then host
+                    RAM, then the shards. Slot counts, trunk and n-gram
+                    residency, and the context cap come from free VRAM,
+                    available RAM and a measured NVMe read. The CPU path stays
+                    the parity golden.
+  --expert-cache N  override the RAM expert-slot count from the memory budget.
+                    N is used as given (no 64..512 clamp), capped only by the
+                    number of experts in the model.
+  --vram-experts    force the GPU path. The cache is the same unified one
+                    --gpu uses (VRAM, then RAM, then NVMe). Implies --gpu.
+  --reserve-vram GIB  VRAM held back from the budget for activations and the
+                    driver (default 2.0). Accepts a bare number or a 'gib'
+                    suffix.
+  --chat            apply the Qwen4 chat template around the prompt
 ";
 
 /// Expand a shard-1 path to the full ordered shard set by scanning the
@@ -448,9 +450,8 @@ impl<'a> Decoder for CpuDecoder<'a> {
     }
 }
 
-/// GPU decode mirror: drives [`barellm_cuda::decode_token_gpu`] with a
-/// [`StreamingExpertProvider`] that pages MoE experts from the GGUF shards
-/// into a bounded host-RAM LRU cache. Only compiled under the `gpu` feature
+/// GPU decode mirror. Experts come from one three-level cache (VRAM, then
+/// host RAM, then the GGUF shards). Only compiled under the `gpu` feature
 /// (the crate is an optional dependency, so without it this type does not
 /// exist and `--gpu` is rejected at parse time).
 #[cfg(feature = "gpu")]
@@ -459,25 +460,15 @@ struct GpuDecoder<'a> {
     config: &'a barellm_core::model::loader::ModelConfig,
     ple: &'a barellm_core::model::loader::PleConfig,
     top: &'a barellm_core::model::loader::TopWeights,
-    /// Block loader typed to the GPU mirror's error (`DecodeError`); the shared
-    /// `GraphError`-returning loader is adapted into this at construction.
+    /// Block loader typed to the GPU mirror's error (`DecodeError`). Resident
+    /// trunk blocks are served from RAM or VRAM; otherwise the closure reads
+    /// the shard.
     load_block: &'a mut dyn FnMut(usize) -> std::result::Result<
         barellm_core::model::loader::BlockWeights,
         barellm_cuda::DecodeError,
     >,
     ple_rows: &'a dyn barellm_core::model::loader::PleRowSource,
-    experts: GpuExperts<'a>,
-}
-
-/// Either GPU expert provider, so one [`GpuDecoder`] type serves both the
-/// host-RAM streaming path (default) and the `--vram-experts` VRAM-resident
-/// path. Both implement [`ExpertProvider`](barellm_cuda::ExpertProvider), so
-/// `decode_token_gpu` accepts either; `GpuDecoder::decode` dispatches by
-/// variant (each arm calls the same generic decode with its concrete type).
-#[cfg(feature = "gpu")]
-enum GpuExperts<'a> {
-    Stream(barellm_cuda::StreamingExpertProvider<'a>),
-    Vram(barellm_cuda::VramExpertProvider<'a>),
+    experts: barellm_cuda::TieredExpertProvider<'a>,
 }
 
 #[cfg(feature = "gpu")]
@@ -488,40 +479,21 @@ impl<'a> Decoder for GpuDecoder<'a> {
         token: u32,
     ) -> std::result::Result<Vec<f32>, String> {
         // The GPU mirror takes its own error type; fold it into a String so the
-        // shared loop treats both backends identically. Dispatch the expert
-        // provider by variant: both paths call the same generic
-        // decode_token_gpu (which branches host-slices vs device-resident via
-        // the provider's moe_ready).
-        match &mut self.experts {
-            GpuExperts::Stream(p) => {
-                barellm_cuda::decode_token_gpu(
-                    &self.gpu,
-                    self.config,
-                    self.ple,
-                    self.top,
-                    &mut *self.load_block,
-                    self.ple_rows,
-                    state,
-                    token,
-                    p,
-                )
-                .map_err(|e| e.to_string())
-            }
-            GpuExperts::Vram(p) => {
-                barellm_cuda::decode_token_gpu(
-                    &self.gpu,
-                    self.config,
-                    self.ple,
-                    self.top,
-                    &mut *self.load_block,
-                    self.ple_rows,
-                    state,
-                    token,
-                    p,
-                )
-                .map_err(|e| e.to_string())
-            }
-        }
+        // shared loop treats both backends identically. `moe_ready` returns
+        // device pointers when the routed batch fits in VRAM and host slices
+        // otherwise. The kernels are the parity kernels either way.
+        barellm_cuda::decode_token_gpu(
+            &self.gpu,
+            self.config,
+            self.ple,
+            self.top,
+            &mut *self.load_block,
+            self.ple_rows,
+            state,
+            token,
+            &mut self.experts,
+        )
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -660,8 +632,9 @@ fn gen_cmd(args: &[String]) -> i32 {
     let mut seed: u64 = 0;
     let mut temp: f32 = 0.0;
     let mut use_gpu: Option<bool> = None; // None = auto-detect
-    let mut expert_cache: Option<usize> = None; // None = auto-size
-    let mut vram_experts: Option<bool> = None; // None = auto-decide
+    let mut expert_cache: Option<usize> = None; // None = memory budget
+    // Default 2 GiB: held back from measured free VRAM before trunk, n-gram
+    // and expert slots are carved out. `--reserve-vram` overwrites it.
     let mut reserve_vram_gib: f64 = 2.0;
     let mut use_chat_template = false;
     let mut prompt_parts: Vec<&str> = Vec::new();
@@ -721,12 +694,9 @@ fn gen_cmd(args: &[String]) -> i32 {
                 }
                 i += 2;
             }
-            // --vram-experts: keep experts VRAM-resident (auto-sized). Implies
-            // --gpu; needs the gpu feature (the barellm-cuda crate is an
-            // optional dependency).
+            // --vram-experts: force the GPU unified cache. Same path as --gpu.
             "--vram-experts" => {
                 if cfg!(feature = "gpu") {
-                    vram_experts = Some(true);
                     use_gpu = Some(true);
                 } else {
                     eprintln!("barellm gen: --vram-experts needs the 'gpu' build feature");
@@ -735,8 +705,8 @@ fn gen_cmd(args: &[String]) -> i32 {
                 }
                 i += 1;
             }
-            // --reserve-vram GIB (or bare number): free VRAM to leave for the
-            // OS when --vram-experts auto-sizes its resident budget.
+            // --reserve-vram GIB (or bare number): VRAM held back from the
+            // unified memory budget (trunk, n-gram, expert slots).
             "--reserve-vram" => {
                 match rest.get(i + 1) {
                     Some(s) => {
@@ -784,12 +754,8 @@ fn gen_cmd(args: &[String]) -> i32 {
     }
     let prompt = prompt_parts.join(" ");
 
-    // Auto-detect optimal backend configuration.
-    // - GPU: enable if CUDA is available (unless explicitly disabled with --no-gpu)
-    // - Expert cache: auto-size based on system RAM (50% of available)
-    // - VRAM experts: disable (host-RAM streaming is more reliable)
-    
-    // Auto-detect and enable GPU by default when available.
+    // Auto-detect the GPU. The expert cache, trunk home, n-gram home and
+    // context cap are one budget computed after the model config is known.
     let use_gpu = match use_gpu {
         Some(explicit) => explicit,
         None => {
@@ -797,10 +763,7 @@ fn gen_cmd(args: &[String]) -> i32 {
             {
                 match barellm_cuda::Cuda::init() {
                     Ok(_) => {
-                        // With --gpu enabled, we should use VRAM experts by default.
-                        // The host-RAM streaming is more reliable, but we should
-                        // try VRAM first and fall back if it OOMs.
-                        eprintln!("barellm gen: GPU detected, attempting VRAM-resident experts");
+                        eprintln!("barellm gen: GPU detected, sizing one memory budget");
                         true
                     }
                     Err(e) => {
@@ -813,63 +776,36 @@ fn gen_cmd(args: &[String]) -> i32 {
             false
         }
     };
-    
-    // Auto-size expert cache based on available system memory.
-    // Use ~50% of available RAM for expert streaming cache.
-    let expert_cache = match expert_cache {
-        Some(explicit) => explicit,
-        None => {
-            // Read /proc/meminfo to get available memory (Linux only).
-            let auto_cache = if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
-                let mut mem_available_kb = 0;
-                for line in meminfo.lines() {
-                    if line.starts_with("MemAvailable:") {
-                        mem_available_kb = line.split_whitespace().nth(1)
-                            .and_then(|s| s.parse().ok())
-                            .unwrap_or(0);
-                        break;
-                    }
-                }
-                if mem_available_kb > 0 {
-                    // Use 50% of available memory for expert cache.
-                    // Each expert ≈ 12 MiB, so calculate reasonable count.
-                    let cache_bytes = (mem_available_kb as f64 * 1024.0 * 0.5) as usize;
-                    let per_expert = 12 * 1024 * 1024; // 12 MiB
-                    let cache_size = (cache_bytes / per_expert).clamp(64, 512);
-                    eprintln!(
-                        "barellm gen: auto-sized expert cache to {} experts \
-                         (50% of {} GiB available RAM)",
-                        cache_size,
-                        (mem_available_kb as f64 * 1024.0) / (1024.0 * 1024.0 * 1024.0)
-                    );
-                    cache_size
-                } else {
-                    eprintln!("barellm gen: could not detect RAM, using default cache size 256");
-                    256
-                }
-            } else {
-                eprintln!("barellm gen: could not read /proc/meminfo, using default cache size 256");
-                256
-            };
-            auto_cache
+
+    // Floor first, before the multi-GB weight load. Totals, not free bytes:
+    // a busy machine with the right hardware still passes and is then sized
+    // from whatever is actually free.
+    #[cfg(feature = "gpu")]
+    if use_gpu {
+        if let Err(e) = check_gpu_floor() {
+            eprintln!("barellm gen: {e}");
+            return 1;
         }
-    };
-    
-    // Auto-enable VRAM experts when GPU is available. Use conservative 60% budget
-    // to leave room for CUDA overhead and prompt activations, with automatic fallback
-    // to host-RAM streaming if VRAM allocation fails.
-    let vram_experts = match vram_experts {
-        Some(explicit) => explicit,
-        None => use_gpu, // Enable when GPU detected
+    }
+
+    // Time a sequential read before the loader touches the shard, so the
+    // sample is not taken while the weight load is in flight. A failed probe
+    // is 0, which the budget treats as a slow disk.
+    #[cfg(feature = "gpu")]
+    let nvme_bps: u64 = if use_gpu {
+        barellm_core::model::budget::measure_sequential_read_bps(
+            std::path::Path::new(shard1),
+            32 * 1024 * 1024,
+        )
+        .unwrap_or(0)
+    } else {
+        0
     };
 
-    // `--gpu`/`--expert-cache`/`--vram-experts`/`--reserve-vram` are only
-    // consumed by the GPU decode branch. In a build without the `gpu` feature
-    // those vars are dead (the flags error out at parse time), so silence the
-    // unused warnings without changing behavior. VramExpertProvider has no
-    // type here, so only the scalars are silenced.
+    // Without the gpu feature these stay unread (the flags that require it
+    // error at parse time). `use_chat_template` is consumed below.
     #[cfg(not(feature = "gpu"))]
-    let _ = (use_gpu, expert_cache, vram_experts, reserve_vram_gib, use_chat_template);
+    let _ = (use_gpu, expert_cache, reserve_vram_gib);
 
     // Discover the shard set and load the model.
     let shards = discover_shards(shard1);
@@ -880,6 +816,29 @@ fn gen_cmd(args: &[String]) -> i32 {
             eprintln!("barellm gen: failed to load model: {e}");
             return 1;
         }
+    };
+
+    #[cfg(feature = "gpu")]
+    let gpu_plan = if use_gpu {
+        match make_gpu_plan(&model, reserve_vram_gib, expert_cache, nvme_bps) {
+            Ok(p) => {
+                eprintln!("barellm gen: {p}");
+                if p.ram_expert_slots.saturating_mul(p.expert_bytes) > p.ram_after_weights {
+                    eprintln!(
+                        "barellm gen: --expert-cache {} needs more RAM than is free \
+                         after trunk and the n-gram table; context budget is {} tokens",
+                        p.ram_expert_slots, p.max_context_tokens
+                    );
+                }
+                Some(p)
+            }
+            Err(e) => {
+                eprintln!("barellm gen: {e}");
+                return 1;
+            }
+        }
+    } else {
+        None
     };
 
     // Tokenize the prompt.
@@ -904,10 +863,32 @@ fn gen_cmd(args: &[String]) -> i32 {
         return 1;
     }
 
-    // Streaming decode: do NOT preload the trunk. The full model is ~120 GB
-    // (BF16) and does not fit in host RAM, so the decoder calls a driver
-    // closure that loads one block from disk, uses it, and drops it before the
-    // next — keeping only ~one block (~3 GB) + the eager top weights resident.
+    // The budget's context cap is host KV bytes left after trunk, n-gram and
+    // the RAM expert tier. Generation stops at that cap.
+    #[cfg(feature = "gpu")]
+    if let Some(plan) = gpu_plan.as_ref() {
+        let cap = plan.max_context_tokens as usize;
+        if prompt_ids.len() > cap {
+            eprintln!(
+                "barellm gen: prompt is {} tokens but the memory budget allows \
+                 {cap} tokens of context",
+                prompt_ids.len()
+            );
+            return 1;
+        }
+        let room = cap - prompt_ids.len();
+        if max_tokens > room {
+            eprintln!(
+                "barellm gen: clamping --max-tokens from {max_tokens} to {room} \
+                 (context budget {cap})"
+            );
+            max_tokens = room;
+        }
+    }
+
+    // CPU reference streams one full block (experts included) per layer. The
+    // GPU path follows the memory budget and may keep non-expert trunk blocks
+    // and the n-gram table resident instead.
     let mut state = barellm_core::model::graph::DecodeState::new(&model.config, &model.ple);
     let ple_rows = model.ple_rows();
 
@@ -932,8 +913,8 @@ fn gen_cmd(args: &[String]) -> i32 {
     std::io::stdout().flush().ok();
 
     // Build the backend decoder and run the shared prefill + sample loop. The
-    // GPU path streams MoE experts from the shards into a bounded host-RAM LRU
-    // cache; the CPU path is the parity golden. Both share `run_decode`.
+    // GPU path uses one VRAM → RAM → NVMe expert cache sized by the budget;
+    // the CPU path is the parity golden. Both share `run_decode`.
     #[cfg(feature = "gpu")]
     let decode_result = if use_gpu {
         // Bring up the CUDA context + compile/load the kernel set once. The
@@ -953,100 +934,127 @@ fn gen_cmd(args: &[String]) -> i32 {
                 return 1;
             }
         };
-        // Expert residency: --vram-experts keeps experts in VRAM (auto-sized);
-        // the default streams them through a host-RAM LRU (expert_cache). Both
-        // are wrapped in GpuExperts so one GpuDecoder type serves either.
-        let experts = if vram_experts {
-            // Auto-size the resident expert count from free VRAM minus the
-            // reserve. Per-expert VRAM ≈ n_ff_expert * n_embd * 3 * 4 bytes
-            // (f32 gate/up/down). Query the device's free memory first.
-            let (free_bytes, total_bytes) = match barellm_cuda::Cuda::init()
-                .and_then(|c| c.mem_info())
-            {
-                Ok(m) => m,
+        let plan = gpu_plan.as_ref().expect("gpu plan");
+        use barellm_core::model::budget::Placement;
+
+        // Non-expert trunk blocks. Routed experts stay in the tiered cache.
+        let mut trunk_ram = Vec::new();
+        let mut trunk_vram = None;
+        match plan.trunk {
+            Placement::Ram => {
+                eprintln!(
+                    "barellm gen: loading {} trunk blocks into RAM",
+                    model.config.trunk_layers
+                );
+                for bid in 0..model.config.trunk_layers {
+                    match model.load_block_streaming(bid) {
+                        Ok(b) => trunk_ram.push(b),
+                        Err(e) => {
+                            eprintln!("barellm gen: trunk block {bid} load failed: {e}");
+                            return 1;
+                        }
+                    }
+                }
+            }
+            Placement::Vram => {
+                eprintln!(
+                    "barellm gen: loading {} trunk blocks into VRAM",
+                    model.config.trunk_layers
+                );
+                match barellm_cuda::VramTrunk::load_streaming(
+                    model.config.trunk_layers,
+                    |bid| model.load_block_streaming(bid),
+                ) {
+                    Ok(t) => trunk_vram = Some(t),
+                    Err(e) => {
+                        eprintln!("barellm gen: {e}");
+                        return 1;
+                    }
+                }
+            }
+            Placement::Stream => {
+                eprintln!("barellm gen: trunk blocks stream from disk");
+            }
+        }
+
+        let ngram_ram = if plan.ngram == Placement::Ram {
+            eprintln!("barellm gen: loading n-gram table into RAM");
+            match barellm_gguf::MemoryPleRows::load(&model.lazy, model.ple.embed_dim) {
+                Ok(rows) => Some(rows),
                 Err(e) => {
-                    eprintln!("barellm gen: VRAM query failed: {e}");
+                    eprintln!("barellm gen: n-gram table load failed: {e}");
                     return 1;
                 }
-            };
-            let reserve_bytes = (1.0 * (1024.0 * 1024.0 * 1024.0)) as usize;
-            let budget = free_bytes.saturating_sub(reserve_bytes);
-            // Use 60% of available VRAM to leave headroom for:
-            // - CUDA context (~1-2 GiB)
-            // - Prompt prefill activations
-            // - Temporary decode buffers
-            // - Safety margin against OOM
-            let effective_budget = (budget as f64 * 0.60) as usize;
-            let per_expert = model.config.n_ff_expert
-                * model.config.n_embd
-                * 3
-                * std::mem::size_of::<f32>();
-            let max_resident = if per_expert == 0 {
-                0
-            } else {
-                effective_budget / per_expert
-            };
-            if max_resident == 0 {
-                eprintln!(
-                    "barellm gen: --vram-experts budget too small \
-                     (free {:.2} GiB − reserve 1.00 GiB < one expert ≈ {:.1} MiB)",
-                    free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                    per_expert as f64 / (1024.0 * 1024.0),
-                );
-                return 1;
             }
-            eprintln!(
-                "barellm gen: VRAM experts: {} experts resident \
-                 (free {:.2} GiB, using {:.2} GiB = {:.0}% of available)",
-                max_resident,
-                free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                effective_budget as f64 / (1024.0 * 1024.0 * 1024.0),
-                (effective_budget as f64 / budget as f64) * 100.0,
-            );
-            eprintln!("barellm gen: experts load on-demand from disk (LRU cache)");
-            // Note: Dynamic expansion requires modifying VramExpertProvider
-            // to support runtime budget increases. For now, use conservative
-            // startup budget and rely on LRU eviction to cycle experts.
-            GpuExperts::Vram(
-                barellm_cuda::VramExpertProvider::new(
-                    &model.lazy,
-                    &model.config,
-                    max_resident,
-                    model.config.n_ff_expert,
-                    model.config.n_embd,
-                ),
-            )
         } else {
-            GpuExperts::Stream(
-                barellm_cuda::StreamingExpertProvider::new(
-                    &model.lazy,
-                    &model.config,
-                    expert_cache,
-                ),
-            )
+            None
         };
-        // Adapt the shared GraphError-returning block loader into the GPU
-        // mirror's DecodeError type (DecodeError: From<GraphError>). The wrapper
-        // borrows `load_block` mutably; it lives only for this branch.
+        let ngram_vram = if plan.ngram == Placement::Vram {
+            eprintln!("barellm gen: loading n-gram table into VRAM");
+            match barellm_cuda::VramPleRows::load(&model.lazy, model.ple.embed_dim) {
+                Ok(rows) => Some(rows),
+                Err(e) => {
+                    eprintln!("barellm gen: {e}");
+                    return 1;
+                }
+            }
+        } else {
+            None
+        };
+        if plan.ngram == Placement::Stream {
+            eprintln!("barellm gen: n-gram table streams from disk");
+        }
+        let ngram_disk = model.ple_rows();
+        let ple_src: &dyn barellm_core::model::loader::PleRowSource =
+            if let Some(rows) = ngram_ram.as_ref() {
+                rows
+            } else if let Some(rows) = ngram_vram.as_ref() {
+                rows
+            } else {
+                &ngram_disk
+            };
+
+        let vram_slots = usize::try_from(plan.vram_expert_slots).unwrap_or(usize::MAX);
+        let ram_slots = usize::try_from(plan.ram_expert_slots).unwrap_or(usize::MAX);
+        let experts = barellm_cuda::TieredExpertProvider::new(
+            &model.lazy,
+            &model.config,
+            vram_slots,
+            ram_slots,
+            model.config.n_ff_expert,
+            model.config.n_embd,
+        );
+
+        // Resident trunk blocks are cloned (RAM) or unpacked (VRAM) per layer.
+        // Streaming keeps the on-demand shard read. Routed experts are not in
+        // these blocks — the tiered cache pages those.
+        let trunk_home = plan.trunk;
         let mut gpu_load_block = |bid: usize| -> std::result::Result<
             barellm_core::model::loader::BlockWeights,
             barellm_cuda::DecodeError,
         > {
-            // EXPERT-STREAMING path: use the streaming loader (routed-expert
-            // tensors omitted; the expert provider pages just the TOP_K active
-            // experts — into a bounded host-RAM LRU or VRAM cache). The eager
-            // `model.load_block` would pull all 256 experts (~3 GB/block) into
-            // host RAM for every one of the 41 trunk blocks per token, which
-            // defeats streaming and stalls on disk IO.
-            model
-                .load_block_streaming(bid)
-                .map_err(|e| {
+            match trunk_home {
+                Placement::Ram => trunk_ram.get(bid).cloned().ok_or_else(|| {
+                    barellm_cuda::DecodeError::Other(format!(
+                        "trunk block {bid} is not resident"
+                    ))
+                }),
+                Placement::Vram => {
+                    let trunk = trunk_vram.as_mut().ok_or_else(|| {
+                        barellm_cuda::DecodeError::Other("VRAM trunk was not loaded".into())
+                    })?;
+                    trunk
+                        .materialize(bid)
+                        .map_err(barellm_cuda::DecodeError::Other)
+                }
+                Placement::Stream => model.load_block_streaming(bid).map_err(|e| {
                     barellm_cuda::DecodeError::from(
                         barellm_core::model::graph::GraphError::Other(format!(
                             "block {bid} streaming load failed: {e}"
                         )),
                     )
-                })
+                }),
+            }
         };
         let mut decoder = GpuDecoder {
             gpu,
@@ -1054,7 +1062,7 @@ fn gen_cmd(args: &[String]) -> i32 {
             ple: &model.ple,
             top: &model.top,
             load_block: &mut gpu_load_block,
-            ple_rows: &ple_rows,
+            ple_rows: ple_src,
             experts,
         };
         run_decode(
@@ -1107,6 +1115,83 @@ fn gen_cmd(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// Refuse a GPU run when total VRAM or total RAM is under the floor.
+/// [`make_gpu_plan`] sizes the run after the model loads and free memory moves.
+#[cfg(feature = "gpu")]
+fn check_gpu_floor() -> std::result::Result<(), String> {
+    use barellm_core::model::budget::{floor_error, read_linux_meminfo, MachineSample};
+    let cuda = barellm_cuda::Cuda::init().map_err(|e| format!("CUDA init failed: {e}"))?;
+    let (free, total) = cuda
+        .mem_info()
+        .map_err(|e| format!("VRAM query failed: {e}"))?;
+    let (total_ram, avail_ram) = read_linux_meminfo()
+        .ok_or("could not read /proc/meminfo (MemTotal / MemAvailable)")?;
+    let sample = MachineSample {
+        total_vram_bytes: total as u64,
+        free_vram_bytes: free as u64,
+        total_ram_bytes: total_ram,
+        available_ram_bytes: avail_ram,
+        nvme_bytes_per_sec: 0,
+    };
+    if let Some(msg) = floor_error(&sample) {
+        return Err(msg);
+    }
+    Ok(())
+}
+
+/// Re-measure free VRAM and available RAM (the weight load has landed) and
+/// build the one memory plan. `nvme_bps` was sampled before the load.
+#[cfg(feature = "gpu")]
+fn make_gpu_plan(
+    model: &barellm_gguf::loader::LoadedModel,
+    reserve_vram_gib: f64,
+    ram_override: Option<usize>,
+    nvme_bps: u64,
+) -> std::result::Result<barellm_core::model::budget::MemoryPlan, String> {
+    use barellm_core::model::budget::{
+        estimate_trunk_bytes, expert_f32_bytes, kv_bytes_per_token, plan, read_linux_meminfo,
+        MachineSample, PlanInput, Workload,
+    };
+    let cuda = barellm_cuda::Cuda::init().map_err(|e| format!("CUDA init failed: {e}"))?;
+    let (free, total) = cuda
+        .mem_info()
+        .map_err(|e| format!("VRAM query failed: {e}"))?;
+    let (total_ram, avail_ram) = read_linux_meminfo()
+        .ok_or("could not read /proc/meminfo (MemTotal / MemAvailable)")?;
+    let machine = MachineSample {
+        total_vram_bytes: total as u64,
+        free_vram_bytes: free as u64,
+        total_ram_bytes: total_ram,
+        available_ram_bytes: avail_ram,
+        nvme_bytes_per_sec: nvme_bps,
+    };
+    let cfg = &model.config;
+    let ngram_bytes = model
+        .lazy
+        .get(b"per_layer_token_embd.weight")
+        .and_then(|t| t.n_bytes)
+        .unwrap_or(0);
+    let workload = Workload {
+        trunk_bytes: estimate_trunk_bytes(cfg, &model.ple.ple_layers, model.ple.conv_kernel),
+        ngram_bytes,
+        expert_bytes: expert_f32_bytes(cfg.n_ff_expert, cfg.n_embd),
+        expert_count: (cfg.trunk_layers as u64).saturating_mul(cfg.n_experts as u64),
+        experts_per_token: (cfg.trunk_layers as u64).saturating_mul(cfg.top_k as u64),
+        bytes_per_context_token: kv_bytes_per_token(cfg),
+        context_limit: cfg.context_length as u64,
+    };
+    let reserve = (reserve_vram_gib * (1024.0 * 1024.0 * 1024.0))
+        .round()
+        .max(0.0) as u64;
+    plan(&PlanInput {
+        machine: &machine,
+        workload: &workload,
+        reserve_vram_bytes: reserve,
+        ram_expert_slots_override: ram_override.map(|n| n as u64),
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// Run the shared decode loop on the CPU reference backend. Extracted so the

@@ -30,14 +30,16 @@ pub mod expert_source;
 pub mod kernels;
 pub mod moe;
 pub mod moe_forward;
+pub mod residency;
 pub mod sys;
 
 pub use decode::{BlockExperts, DecodeError, DecodeGpu, ExpertProvider, decode_token_gpu};
 pub use device::{Cuda, CudaError, DeviceBuf, Stream};
-pub use expert_provider::{MoEReady, StreamingExpertProvider, VramExpertProvider};
+pub use expert_provider::{MoEReady, TieredExpertProvider};
 pub use expert_source::GgufExpertSource;
 pub use kernels::{Kernel, ARCH_BLACKWELL_5080};
 pub use moe_forward::{Expert, ExpertDev, MoeKernels, moe_forward_gpu, moe_forward_gpu_dev};
+pub use residency::{VramPleRows, VramTrunk};
 
 /// Query the GPU without running any model. Used by the smoke test and as a
 /// first "is CUDA usable on this box" probe. Returns `(device_count,

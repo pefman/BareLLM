@@ -216,6 +216,89 @@ impl PleRowSource for GgufPleRows<'_> {
     }
 }
 
+/// Resident BF16 copy of `per_layer_token_embd.weight`.
+///
+/// Used when the memory budget places the n-gram table in host RAM. Gather
+/// promotes with the same `bf16 << 16` path as [`GgufPleRows`], so the f32
+/// rows match the streaming source bit for bit. The table stays BF16; it is
+/// not expanded to f32.
+pub struct MemoryPleRows {
+    row_width: usize,
+    row_bytes: usize,
+    row_count: usize,
+    bf16: Vec<u8>,
+}
+
+impl MemoryPleRows {
+    /// `bf16.len()` must be `row_count * row_width * 2`.
+    pub fn from_bf16(row_width: usize, row_count: usize, bf16: Vec<u8>) -> Result<Self> {
+        let row_bytes = row_width.checked_mul(2).ok_or_else(|| LoadError::BadTensor {
+            name: "per_layer_token_embd.weight".into(),
+            detail: "row width overflow".into(),
+        })?;
+        let need = row_count
+            .checked_mul(row_bytes)
+            .ok_or_else(|| LoadError::BadTensor {
+                name: "per_layer_token_embd.weight".into(),
+                detail: "table size overflow".into(),
+            })?;
+        if bf16.len() != need {
+            return Err(LoadError::BadTensor {
+                name: "per_layer_token_embd.weight".into(),
+                detail: format!("bf16 len {} != {need}", bf16.len()),
+            });
+        }
+        Ok(Self {
+            row_width,
+            row_bytes,
+            row_count,
+            bf16,
+        })
+    }
+
+    /// Read the whole PLE tensor into a BF16 buffer. The caller has already
+    /// decided the bytes fit.
+    pub fn load(lazy: &LazyGguf, embed_dim: usize) -> Result<Self> {
+        let t = lazy.get(PLE_TENSOR_NAME).ok_or_else(|| {
+            LoadError::MissingTensor("per_layer_token_embd.weight".into())
+        })?;
+        if t.dims.first().copied() != Some(embed_dim as u64) {
+            return Err(LoadError::BadTensor {
+                name: "per_layer_token_embd.weight".into(),
+                detail: format!("row width {embed_dim} != tensor row dim"),
+            });
+        }
+        let row_count = t.dims.get(1).copied().unwrap_or(0) as usize;
+        let raw = lazy.read_tensor(PLE_TENSOR_NAME).map_err(|e| {
+            LoadError::Incomplete(format!("read per_layer_token_embd.weight: {e}"))
+        })?;
+        Self::from_bf16(embed_dim, row_count, raw)
+    }
+}
+
+impl PleRowSource for MemoryPleRows {
+    fn row_width(&self) -> usize {
+        self.row_width
+    }
+    fn row_count(&self) -> usize {
+        self.row_count
+    }
+    fn gather(&self, rows: &[usize], out: &mut [f32]) {
+        assert_eq!(
+            out.len(),
+            rows.len() * self.row_width,
+            "gather out length != rows × row_width"
+        );
+        for (i, &r) in rows.iter().enumerate() {
+            assert!(r < self.row_count, "PLE row {r} >= row_count");
+            let start = r * self.row_bytes;
+            let end = start + self.row_bytes;
+            let base = i * self.row_width;
+            bf16_row_to_f32(&self.bf16[start..end], &mut out[base..base + self.row_width]);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tensor plumbing
 // ---------------------------------------------------------------------------
@@ -994,6 +1077,27 @@ mod tests {
         // row 4 == row_count → out of range → panic.
         let mut out = [0.0f32; 128];
         rows.gather(&[4], &mut out);
+    }
+
+    /// Resident BF16 gather matches the streaming gather bit for bit.
+    #[test]
+    fn memory_ple_matches_streaming_gather() {
+        let path = write_synthetic_ple_shard("ple-resident", 4);
+        let paths = [path.clone()];
+        let lazy = open_shards(&paths).expect("open synthetic shard");
+        std::fs::remove_file(&path).ok();
+
+        let disk = GgufPleRows::new(&lazy, 128);
+        let mem = MemoryPleRows::load(&lazy, 128).expect("resident ple");
+        assert_eq!(mem.row_count(), disk.row_count());
+        let mut a = [0.0f32; 256];
+        let mut b = [0.0f32; 256];
+        disk.gather(&[3, 1], &mut a);
+        mem.gather(&[3, 1], &mut b);
+        for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "elem {i}");
+        }
+        assert!(MemoryPleRows::from_bf16(2, 2, vec![0, 1, 2]).is_err());
     }
 
     // ---- Real-shard component smoke (skips when shards absent) ----
