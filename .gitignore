@@ -8,3 +8,4 @@ __pycache__/
 .vscode/
 qwen4-small/
 models/nvfp4-official/*.safetensors
+qwen4-complete.barellm

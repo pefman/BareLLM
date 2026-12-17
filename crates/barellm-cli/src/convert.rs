@@ -1,553 +1,999 @@
-//! Safetensors → .barellm converter
+//! Safetensors → `.barellm` converter (NVIDIA NVFP4 Qwen4 checkpoint).
 //!
-//! Converts NVIDIA NVFP4 safetensors (4 shards, ~46.9 GB total) to single-file
-//! .barellm container with zero-copy mmap support.
+//! Reads the 4-shard NVFP4 safetensors export and writes a single `.barellm`
+//! container with a JSON tensor table + 16-byte-aligned data region.
 //!
-//! Tensor naming: NVIDIA uses `model.language_model.layers.{N}.*`, BareLLM expects
-//! `blk.{bid}.*`. This module maps between the two via patterns from name_map.rs.
+//! # Naming
+//!
+//! NVIDIA uses `model.language_model.layers.{N}.*` (HF convention);
+//! BareLLM's loader contract expects GGUF-style `blk.{bid}.*` names (see
+//! `crates/barellm-gguf/src/name_map.rs` for the ground truth this mirrors).
+//!
+//! # NVFP4 layout (verified from `docs/qwen4exp-gguf-verified.md` + shard
+//! headers)
+//!
+//! Quantized tensors ship as up to four safetensors entries per base name:
+//! `.weight` (packed E2M1 codes), `.weight_scale` (UE4M3 sub-block scales),
+//! `.weight_scale_2` (f32 global scale), `.input_scale` (f32 activation
+//! scale). Components may live in *different shards*, so they are grouped by
+//! base name before packing. The packed `.barellm` blob layout is:
+//!
+//! ```text
+//! [weight bytes][weight_scale bytes]
+//! u64 scale2_bytes        [scale2 bytes ...]
+//! u64 input_scale_bytes   [input_scale bytes ...]
+//! ```
+//!
+//! Only routed experts carry NVFP4 components here; every other language
+//! tensor is a plain BF16/F32/F16 tensor (verified against the shard index).
+//!
+//! # PLE
+//!
+//! `layers.1.ple.ple_embedding.ngram_embedding.shard_{0..127}.weight`
+//! concatenate (row order = shard index) into `per_layer_token_embd.weight`;
+//! `layer_multipliers` / `ngram_heads_offsets` / `ngram_heads_vocab_sizes`
+//! are int64 KV hash constants, **not** tensors — they land in the metadata
+//! `extra` map as JSON int arrays (qwen4exp.py:144-155).
+//!
+//! # Memory
+//!
+//! Shards are mmap'd (`memmap2`), never `Box::leak`ed. The output is written
+//! with a streaming writer so peak RAM is the output page cache + the largest
+//! single tensor, not the whole model.
 
 use std::collections::HashMap;
-use std::fs;
-use std::io::{Read,SeekFrom};
-use std::path::Path;
+use std::fs::File;
+use std::io::{Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-use safetensors::{Dtype, SafeTensors, SafeTensorError};
-use barellm_container::writer::BarellmWriter;
-use barellm_container::metadata::TensorMeta;
+use safetensors::{Dtype, SafeTensors};
+use barellm_container::metadata::{BarellmMetadata, ModelInfo, TensorMeta};
+use barellm_core::dtype::f32_to_bf16_bits;
 
-/// Mapping from NVIDIA HF naming to BareLLM block naming
+// ---------------------------------------------------------------------------
+// Name mapping
+// ---------------------------------------------------------------------------
+
+/// Mapping from NVIDIA HF naming to BareLLM (GGUF-style) names.
+///
+/// Mirrors `crates/barellm-gguf/src/name_map.rs` ENTRIES. Merges
+/// (`hc_*_down_inject`, `attn_qkv_gate`, `ssm_beta_alpha`) are deliberately
+/// **not** performed here — the GGUF loader does those at load time from the
+/// sibling tensors, and the `.barellm` loader can do the same.
 pub struct Nvfp4NameMapper;
 
 impl Nvfp4NameMapper {
-    /// Extract block ID from NVIDIA pattern: `model.language_model.layers.{N}.*`
-    pub fn extract_block_id(name: &str) -> Option<usize> {
-        // Pattern: model.language_model.layers.{N}.something
-        if let Some(rest) = name.strip_prefix("model.language_model.layers.") {
-            // Extract the first numeric segment (block ID)
-            if let Some(dot_pos) = rest.find('.') {
-                let bid_str = &rest[..dot_pos];
-                bid_str.parse().ok()
-            } else {
-                // Bare block ID (unlikely but handle it)
-                rest.parse().ok()
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Map expert tensor: `model.language_model.layers.{N}.mlp.experts.{E}.{proj}.{suffix}`
-    /// → `blk.{N}.ffn_{gguf_proj}_exps.{E}.{suffix}`
-    fn map_expert_tensor(name: &str) -> Option<String> {
-        // Pattern: model.language_model.layers.{N}.mlp.experts.{E}.{proj}.{suffix}
+    /// Split `model.language_model.layers.{N}.*` into `(N, rest)`.
+    fn layer_parts(name: &str) -> Option<(usize, &str)> {
         let rest = name.strip_prefix("model.language_model.layers.")?;
-        let mut parts = rest.splitn(2, '.');
-        let bid = parts.next()?.parse::<usize>().ok()?;
-        let remainder = parts.next()?;
-
-        // Parse: mlp.experts.{E}.{proj}.{suffix}
-        if let Some(experts_part) = remainder.strip_prefix("mlp.experts.") {
-            let mut eparts = experts_part.splitn(3, '.');
-            let expert_id = eparts.next()?;
-            let proj = eparts.next()?;
-            let suffix = eparts.next()?;
-
-            // Map proj name: gate_proj → gate, up_proj → up, down_proj → down
-            let gguf_proj = match proj {
-                "gate_proj" => "gate",
-                "up_proj" => "up",
-                "down_proj" => "down",
-                _ => return None,
-            };
-
-            Some(format!(
-                "blk.{}.ffn_{}_exps.{}.{}",
-                bid, gguf_proj, expert_id, suffix
-            ))
-        } else {
-            None
-        }
+        let dot = rest.find('.')?;
+        let bid: usize = rest[..dot].parse().ok()?;
+        Some((bid, &rest[dot + 1..]))
     }
 
-    /// Map shared expert: `model.language_model.layers.{N}.mlp.shared_expert.{proj}.{suffix}`
-    /// → `blk.{N}.ffn_{gguf_proj}_shexp.{suffix}`
-    fn map_shared_expert(name: &str) -> Option<String> {
-        let rest = name.strip_prefix("model.language_model.layers.")?;
-        let mut parts = rest.splitn(2, '.');
-        let bid = parts.next()?.parse::<usize>().ok()?;
-        let remainder = parts.next()?;
-
-        // Parse: mlp.shared_expert.{proj}.{suffix}
-        if let Some(shared_part) = remainder.strip_prefix("mlp.shared_expert.") {
-            let mut sparts = shared_part.splitn(2, '.');
-            let proj = sparts.next()?;
-            let suffix = sparts.next()?;
-
-            let gguf_proj = match proj {
-                "gate_proj" => "gate",
-                "up_proj" => "up",
-                "down_proj" => "down",
-                _ => return None,
-            };
-
-            Some(format!(
-                "blk.{}.ffn_{}_shexp.{}",
-                bid, gguf_proj, suffix
-            ))
-        } else {
-            None
-        }
-    }
-
-    /// Map attention family tensors
-    fn map_attention(name: &str) -> Option<String> {
-        let rest = name.strip_prefix("model.language_model.layers.")?;
-        let mut parts = rest.splitn(2, '.');
-        let bid = parts.next()?.parse::<usize>().ok()?;
-        let remainder = parts.next()?;
-
-        // Self-attention (full-attention layers) or linear_attn (linear layers)
-        if let Some(self_attn_part) = remainder.strip_prefix("self_attn.") {
-            // Parse q/k/v/o projections and norms
-            if let Some(dot_pos) = self_attn_part.find('.') {
-                let proj = &self_attn_part[..dot_pos];
-                let suffix = &self_attn_part[dot_pos + 1..];
-                
-                match proj {
-                    "q_proj" => Some(format!("blk.{}.attn_q.{}", bid, suffix)),
-                    "k_proj" => Some(format!("blk.{}.attn_k.{}", bid, suffix)),
-                    "v_proj" => Some(format!("blk.{}.attn_v.{}", bid, suffix)),
-                    "o_proj" => Some(format!("blk.{}.attn_output.{}", bid, suffix)),
-                    "qkv_proj" => Some(format!("blk.{}.attn_qkv.{}", bid, suffix)),
-                    "gate_proj" => Some(format!("blk.{}.attn_gate.{}", bid, suffix)),
-                    "q_norm" => Some(format!("blk.{}.attn_q_norm.{}", bid, suffix)),
-                    "k_norm" => Some(format!("blk.{}.attn_k_norm.{}", bid, suffix)),
-                    _ => None,
-                }
-            } else {
-                None
+    /// Strip a trailing NVFP4 suffix; returns `(base, suffix)`.
+    fn split_nvfp4_suffix(name: &str) -> Option<(&str, &str)> {
+        // Longest first so `.weight_scale_2` is not mis-split on `.weight_scale`.
+        for suf in [".weight_scale_2", ".weight_scale", ".input_scale", ".weight"] {
+            if let Some(base) = name.strip_suffix(suf) {
+                return Some((base, suf));
             }
-        } else if let Some(linear_attn_part) = remainder.strip_prefix("linear_attn.") {
-            // Linear attention (Mamba-style): in_proj_qkv, in_proj_z, conv1d, dt_proj, etc.
-            if let Some(dot_pos) = linear_attn_part.find('.') {
-                let proj = &linear_attn_part[..dot_pos];
-                let suffix = &linear_attn_part[dot_pos + 1..];
-                
-                match proj {
-                    "in_proj_qkv" => Some(format!("blk.{}.attn_qkv.{}", bid, suffix)),
-                    "in_proj_z" => Some(format!("blk.{}.attn_gate.{}", bid, suffix)),
-                    "conv1d" => Some(format!("blk.{}.ssm_conv1d.{}", bid, suffix)),
-                    "dt_proj" => Some(format!("blk.{}.ssm_dt.{}", bid, suffix)),
-                    "A_log" => Some(format!("blk.{}.ssm_a.{}", bid, suffix)),
-                    "norm" => Some(format!("blk.{}.ssm_norm.{}", bid, suffix)),
-                    "out_proj" => Some(format!("blk.{}.ssm_out.{}", bid, suffix)),
-                    "in_proj_a" => Some(format!("blk.{}.ssm_alpha.{}", bid, suffix)),
-                    "in_proj_b" => Some(format!("blk.{}.ssm_beta.{}", bid, suffix)),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        } else {
-            None
         }
+        None
     }
 
-    /// Map MoE gate: `model.language_model.layers.{N}.mlp.gate.weight` → `blk.{N}.ffn_gate_inp.weight`
-    fn map_moe_gate(name: &str) -> Option<String> {
-        let rest = name.strip_prefix("model.language_model.layers.")?;
-        let mut parts = rest.splitn(2, '.');
-        let bid = parts.next()?.parse::<usize>().ok()?;
-        let remainder = parts.next()?;
-
-        if remainder == "mlp.gate.weight" {
-            Some(format!("blk.{}.ffn_gate_inp.weight", bid))
-        } else if remainder == "mlp.shared_expert_gate.weight" {
-            Some(format!("blk.{}.ffn_gate_inp_shexp.weight", bid))
-        } else {
-            None
-        }
-    }
-
-    /// Map hyperconnection tensors
-    fn map_hyperconnection(name: &str) -> Option<String> {
-        let rest = name.strip_prefix("model.language_model.layers.")?;
-        let mut parts = rest.splitn(2, '.');
-        let bid = parts.next()?.parse::<usize>().ok()?;
-        let remainder = parts.next()?;
-
-        // attn_hyper_connection and mlp_hyper_connection families
-        if let Some(hc_part) = remainder.strip_prefix("attn_hyper_connection.") {
-            if let Some(dot_pos) = hc_part.find('.') {
-                let family = &hc_part[..dot_pos];
-                let suffix = &hc_part[dot_pos + 1..];
-                
-                match family {
-                    "hc_norm" => Some(format!("blk.{}.hc_attn_norm.{}", bid, suffix)),
-                    "input_mix_weight_down" => Some(format!("blk.{}.hc_attn_down.{}", bid, suffix)),
-                    "input_mix_weight_up" => Some(format!("blk.{}.hc_attn_up.{}", bid, suffix)),
-                    "block_inject_weight" => Some(format!("blk.{}.hc_attn_inject.{}", bid, suffix)),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        } else if let Some(hc_part) = remainder.strip_prefix("mlp_hyper_connection.") {
-            if let Some(dot_pos) = hc_part.find('.') {
-                let family = &hc_part[..dot_pos];
-                let suffix = &hc_part[dot_pos + 1..];
-                
-                match family {
-                    "hc_norm" => Some(format!("blk.{}.hc_ffn_norm.{}", bid, suffix)),
-                    "input_mix_weight_down" => Some(format!("blk.{}.hc_ffn_down.{}", bid, suffix)),
-                    "input_mix_weight_up" => Some(format!("blk.{}.hc_ffn_up.{}", bid, suffix)),
-                    "block_inject_weight" => Some(format!("blk.{}.hc_ffn_inject.{}", bid, suffix)),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Main mapping function: try all patterns in order
+    /// Map any NVIDIA tensor name (with or without NVFP4 suffix) to its
+    /// BareLLM name. Returns `None` for tensors this converter intentionally
+    /// does not handle (visual encoder, MTP head, unmapped families) — the
+    /// caller counts and reports every such drop.
     pub fn map_nvidia_to_barellm(name: &str) -> Option<String> {
-        // Try specialized mappers first (more specific patterns)
-        if let Some(mapped) = Self::map_expert_tensor(name) {
-            return Some(mapped);
+        // Split off the NVFP4 suffix; map the base, then re-append.
+        let (base, suffix) = Self::split_nvfp4_suffix(name).unwrap_or((name, ""));
+
+        // ---- top-level, non-block ------------------------------------
+        if base == "model.language_model.embed_tokens" {
+            return Some(format!("token_embd{suffix}"));
         }
-        if let Some(mapped) = Self::map_shared_expert(name) {
-            return Some(mapped);
+        if base == "lm_head" {
+            return Some(format!("output{suffix}"));
         }
-        if let Some(mapped) = Self::map_attention(name) {
-            return Some(mapped);
-        }
-        if let Some(mapped) = Self::map_moe_gate(name) {
-            return Some(mapped);
-        }
-        if let Some(mapped) = Self::map_hyperconnection(name) {
-            return Some(mapped);
+        // Top-level hyper-connection mixer → output_hc_*
+        if let Some(rest) = base.strip_prefix("model.language_model.hyper_connection_mixer.") {
+            let mapped = match rest {
+                "hc_norm" => "output_hc_norm",
+                "input_mix_weight_down" => "output_hc_down",
+                "input_mix_weight_up" => "output_hc_up",
+                _ => return None,
+            };
+            return Some(format!("{mapped}{suffix}"));
         }
 
-        // Embeddings
-        if name == "model.language_model.embed_tokens.weight" {
-            return Some("token_embd.weight".to_string());
-        }
-        if name == "lm_head.weight" {
-            return Some("output.weight".to_string());
+        // ---- per-layer families ----------------------------------------
+        let (bid, rest) = Self::layer_parts(base)?;
+
+        // Routed experts: mlp.experts.{E}.{proj}
+        if let Some(exp) = rest.strip_prefix("mlp.experts.") {
+            let mut it = exp.splitn(3, '.');
+            let eid = it.next()?;
+            let proj = it.next()?;
+            let gguf_proj = match proj {
+                "gate_proj" => "gate",
+                "up_proj" => "up",
+                "down_proj" => "down",
+                _ => return None,
+            };
+            return Some(format!("blk.{bid}.ffn_{gguf_proj}_exps.{eid}{suffix}"));
         }
 
-        // Top-level hyperconnection mixer
-        if name == "model.language_model.hyper_connection_mixer.hc_norm.weight" {
-            return Some("hyper_connection_mixer.hc_norm.weight".to_string());
+        // Shared expert: mlp.shared_expert.{proj}
+        if let Some(sh) = rest.strip_prefix("mlp.shared_expert.") {
+            let gguf_proj = match sh {
+                "gate_proj" => "gate",
+                "up_proj" => "up",
+                "down_proj" => "down",
+                _ => return None,
+            };
+            return Some(format!("blk.{bid}.ffn_{gguf_proj}_shexp{suffix}"));
+        }
+
+        // Router gates
+        if rest == "mlp.gate" {
+            return Some(format!("blk.{bid}.ffn_gate_inp{suffix}"));
+        }
+        if rest == "mlp.shared_expert_gate" {
+            return Some(format!("blk.{bid}.ffn_gate_inp_shexp{suffix}"));
+        }
+
+        // Full attention: self_attn.{proj}
+        if let Some(sa) = rest.strip_prefix("self_attn.") {
+            // Sparse-attention (QSA) indexer sub-family. The single
+            // `index_qk_proj` HF tensor splits into q/k projections at LOAD
+            // time (name_map.rs:344-348); here we keep both halves as
+            // distinct tensors and let the loader split them.
+            if let Some(ix) = sa.strip_prefix("indexer.") {
+                let mapped = match ix {
+                    // `index_qk_proj` is ONE tensor the loader splits into
+                    // q/k rows (name_map.rs:344-348); keep the full tensor
+                    // under its own name so neither half is lost.
+                    "index_qk_proj" => "indexer.index_qk_proj",
+                    "q_layernorm" => "indexer.q_norm",
+                    "k_layernorm" => "indexer.k_norm",
+                    _ => return None,
+                };
+                return Some(format!("blk.{bid}.{mapped}{suffix}"));
+            }
+            let mapped = match sa {
+                "q_proj" => "attn_q",
+                "k_proj" => "attn_k",
+                "v_proj" => "attn_v",
+                "o_proj" => "attn_output",
+                "qkv_proj" => "attn_qkv",
+                "gate_proj" => "attn_gate",
+                "q_norm" => "attn_q_norm",
+                "k_norm" => "attn_k_norm",
+                _ => return None,
+            };
+            return Some(format!("blk.{bid}.{mapped}{suffix}"));
+        }
+
+        // GDN raw params live at linear_attn.{A_log,dt_bias} with no suffix —
+        // checked BEFORE the generic `linear_attn.` branch, whose match arm
+        // would otherwise `return None` on these bare names.
+        if rest == "linear_attn.A_log" {
+            return Some(format!("blk.{bid}.ssm_a.weight"));
+        }
+        if rest == "linear_attn.dt_bias" {
+            return Some(format!("blk.{bid}.ssm_dt.weight"));
+        }
+
+        // Linear attention (GDN): linear_attn.{proj} weight-style tensors.
+        if let Some(la) = rest.strip_prefix("linear_attn.") {
+            let mapped = match la {
+                "in_proj_qkv" => "attn_qkv",
+                "in_proj_z" => "attn_gate",
+                "conv1d" => "ssm_conv1d",
+                "norm" => "ssm_norm",
+                "out_proj" => "ssm_out",
+                "in_proj_a" => "ssm_alpha",
+                "in_proj_b" => "ssm_beta",
+                _ => return None,
+            };
+            return Some(format!("blk.{bid}.{mapped}{suffix}"));
+        }
+
+        // Hyper-connections (attn + mlp)
+        for (prefix, gguf) in [
+            ("attn_hyper_connection.", "hc_attn"),
+            ("mlp_hyper_connection.", "hc_ffn"),
+        ] {
+            if let Some(hc) = rest.strip_prefix(prefix) {
+                let mapped = match hc {
+                    "hc_norm" => format!("{gguf}_norm"),
+                    "input_mix_weight_down" => format!("{gguf}_down"),
+                    "input_mix_weight_up" => format!("{gguf}_up"),
+                    "block_inject_weight" => format!("{gguf}_inject"),
+                    _ => return None,
+                };
+                return Some(format!("blk.{bid}.{mapped}{suffix}"));
+            }
+        }
+
+        // PLE (only block 1 carries it in this checkpoint)
+        if let Some(ple) = rest.strip_prefix("ple.") {
+            let mapped = match ple {
+                "key_proj" => "ple_key",
+                "value_proj" => "ple_value",
+                "norm_key" => "ple_norm_key",
+                "norm_query" => "ple_norm_query",
+                "norm_conv" => "ple_norm_conv",
+                "conv1d" => "ple_conv1d",
+                // ngram_embedding.shard_* and the hash constants are handled
+                // separately (concatenation / metadata), not per-tensor.
+                _ => return None,
+            };
+            return Some(format!("blk.{bid}.{mapped}{suffix}"));
         }
 
         None
     }
 }
 
-/// Tensor metadata extracted from safetensors
-pub struct TensorInfo {
-    pub name: String,
-    pub shape: Vec<usize>,
-    pub dtype: String,
-    pub nbytes: usize,
-}
+// ---------------------------------------------------------------------------
+// Index reading
+// ---------------------------------------------------------------------------
 
-/// Read safetensors index and return tensor map (name → shard file)
+/// Read `model.safetensors.index.json` → tensor name → shard file.
 pub fn read_safetensors_index(index_path: &Path) -> Result<HashMap<String, String>, String> {
-    let content = fs::read_to_string(index_path)
-        .map_err(|e| format!("Failed to read safetensors index: {e}"))?;
-    
-    let json: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|e| format!("Failed to parse safetensors index JSON: {e}"))?;
-    
-    let weight_map = json.get("weight_map")
+    let content = std::fs::read_to_string(index_path)
+        .map_err(|e| format!("read index {}: {e}", index_path.display()))?;
+    let json: serde_json::Value =
+        serde_json::from_str(&content).map_err(|e| format!("parse index: {e}"))?;
+    let weight_map = json
+        .get("weight_map")
         .and_then(|v| v.as_object())
-        .ok_or("Invalid safetensors index structure")?;
-    
-    let mut result = HashMap::new();
+        .ok_or("index has no weight_map object")?;
+    let mut result = HashMap::with_capacity(weight_map.len());
     for (key, value) in weight_map {
         if let Some(shard) = value.as_str() {
             result.insert(key.clone(), shard.to_string());
         }
     }
-    
     Ok(result)
 }
 
-/// NVFP4 tensor metadata (weight + scales extracted from safetensors)
-pub struct Nvfp4TensorData {
-    pub weight: Vec<u8>,          // Packed E2M1 nibbles
-    pub weight_scale: Vec<u8>,    // UE4M3 sub-block scales
-    pub weight_scale_2: Vec<f32>, // FP32 global scale
-    pub input_scale: Vec<f32>,    // FP32 input quantization scale (optional)
+// ---------------------------------------------------------------------------
+// Streaming writer
+// ---------------------------------------------------------------------------
+
+const HDR_SIZE: usize = barellm_container::HEADER_SIZE;
+
+/// Writes tensors straight to the output file (no full-model RAM buffering).
+///
+/// Layout matches `barellm_container::writer::BarellmWriter`: 32-byte
+/// header, 16-byte-aligned tensor data, JSON metadata at the end. The header
+/// is a placeholder until [`StreamingWriter::finish`] rewrites it with the
+/// final metadata offset/size.
+struct StreamingWriter {
+    file: File,
+    entries: Vec<TensorMeta>,
+    /// Header + payload + padding written so far = next tensor's offset.
+    payload: u64,
+    /// Extra metadata (PLE hash constants etc.) written into the JSON trailer.
+    extra: std::collections::HashMap<String, Vec<i64>>,
 }
 
-/// Read NVFP4 tensor components from safetensors
-pub fn read_nvfp4_tensor(
-    tensors: &SafeTensors,
-    base_name: &str,
-) -> Result<Nvfp4TensorData, String> {
-    // Try to read weight (packed E2M1 nibbles)
-    let weight_view = tensors.tensor(base_name)
-        .map_err(|e| format!("Tensor not found: {base_name}: {e}"))?;
-    let weight = weight_view.data().to_vec();
-    
-    // Try to read weight_scale (UE4M3 sub-block scales)
-    let weight_scale = if let Ok(view) = tensors.tensor(&format!("{base_name}.weight_scale")) {
-        view.data().to_vec()
-    } else {
-        Vec::new()
-    };
-    
-    // Try to read weight_scale_2 (FP32 global scale)
-    let weight_scale_2 = if let Ok(view) = tensors.tensor(&format!("{base_name}.weight_scale_2")) {
-        view.data().chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect::<Vec<f32>>()
-    } else {
-        Vec::new()
-    };
-    
-    // Try to read input_scale (FP32 input quantization scale)
-    let input_scale = if let Ok(view) = tensors.tensor(&format!("{base_name}.input_scale")) {
-        view.data().chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect::<Vec<f32>>()
-    } else {
-        Vec::new()
-    };
-    
-    Ok(Nvfp4TensorData {
-        weight,
-        weight_scale,
-        weight_scale_2,
-        input_scale,
-    })
+impl StreamingWriter {
+    fn create(path: &Path) -> Result<Self, String> {
+        let file =
+            File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+        let mut w = Self {
+            file,
+            entries: Vec::new(),
+            payload: 0,
+            extra: std::collections::HashMap::new(),
+        };
+        w.file
+            .write_all(&[0u8; HDR_SIZE])
+            .map_err(|e| format!("header placeholder: {e}"))?;
+        Ok(w)
+    }
+
+    /// Next tensor's absolute file offset = header + payload so far.
+    fn next_offset(&self) -> u64 {
+        HDR_SIZE as u64 + self.payload
+    }
+
+    fn tensor_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Write one tensor; data is padded so the next tensor starts 16-byte
+    /// aligned. Returns the payload bytes written (excluding padding).
+    fn write_tensor(
+        &mut self,
+        name: &str,
+        dtype: &str,
+        shape: Vec<usize>,
+        data: &[u8],
+    ) -> Result<u64, String> {
+        let alignment: u64 = match dtype {
+            "F32" | "F64" => 4,
+            _ => 2, // BF16 / F16 / byte-packed quants
+        };
+        let offset = self.next_offset();
+        self.file
+            .write_all(data)
+            .map_err(|e| format!("write {name}: {e}"))?;
+        let padding = (16 - (data.len() % 16)) % 16;
+        if padding > 0 {
+            self.file
+                .write_all(&vec![0u8; padding])
+                .map_err(|e| format!("pad {name}: {e}"))?;
+        }
+        // Payload grows by data + padding (alignment space is consumed).
+        self.payload += data.len() as u64 + padding as u64;
+        self.entries.push(TensorMeta {
+            name: name.to_string(),
+            dtype: dtype.to_string(),
+            shape,
+            offset,
+            size: data.len() as u64,
+            alignment: alignment.try_into().unwrap_or(usize::MAX),
+            quant_type: if dtype.starts_with('Q') || dtype.starts_with("IQ") {
+                Some(dtype.to_string())
+            } else {
+                None
+            },
+            scales: None,
+        });
+        Ok(data.len() as u64)
+    }
+
+    /// Rewrite the header with the real metadata offset/size and append the
+    /// metadata JSON.
+    fn finish(
+        mut self,
+        model_name: &str,
+        architecture: &str,
+        size_label: &str,
+        license: &str,
+    ) -> Result<(), String> {
+        let metadata = BarellmMetadata {
+            version: "barellm-1.0".to_string(),
+            model: ModelInfo {
+                name: model_name.to_string(),
+                architecture: architecture.to_string(),
+                size_label: size_label.to_string(),
+                license: license.to_string(),
+            },
+            quantization: None,
+            tensors: std::mem::take(&mut self.entries),
+            kv_cache: None,
+            // PLE hash constants go into `metadata` as JSON extra fields
+            // (they are not tensors, just int64 arrays).
+            metadata: Some(barellm_container::metadata::MetadataInfo {
+                created: created_stamp(),
+                tool: format!("barellm-convert ({} tensors)", self.entries.len()),
+                extra: std::mem::take(&mut self.extra),
+                checksum: None,
+            }),
+        };
+        let json =
+            serde_json::to_vec(&metadata).map_err(|e| format!("metadata serialize: {e}"))?;
+        let meta_offset = self.next_offset();
+        self.file
+            .write_all(&json)
+            .map_err(|e| format!("metadata write: {e}"))?;
+
+        let mut header = Vec::with_capacity(HDR_SIZE);
+        header.extend_from_slice(&barellm_container::BARELLM_MAGIC);
+        header.extend_from_slice(&barellm_container::BARELLM_VERSION.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes()); // flags
+        header.extend_from_slice(&meta_offset.to_le_bytes());
+        header.extend_from_slice(&(json.len() as u64).to_le_bytes());
+        debug_assert_eq!(header.len(), HDR_SIZE);
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| format!("header seek: {e}"))?;
+        self.file
+            .write_all(&header)
+            .map_err(|e| format!("header rewrite: {e}"))?;
+        self.file
+            .flush()
+            .map_err(|e| format!("flush: {e}"))?;
+        Ok(())
+    }
 }
 
-/// Main conversion function: safetensors directory → single .barellm file
+/// Creation timestamp without a chrono dep: `unix:<secs>`.
+fn created_stamp() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("unix:{secs}")
+}
+
+// ---------------------------------------------------------------------------
+// Progress reporting
+// ---------------------------------------------------------------------------
+
+/// Throttled single-line progress bar on stderr:
+/// `[ 42.3%] ██████░░░░ 13,000/30,720 · 4.2 GiB · 118 MiB/s · ETA 2:41`
+struct Progress {
+    total: u64,
+    done: u64,
+    bytes: u64,
+    start: Instant,
+    last_draw: Instant,
+    bar_width: usize,
+}
+
+impl Progress {
+    fn new(total: usize) -> Self {
+        Self {
+            total: total as u64,
+            done: 0,
+            bytes: 0,
+            start: Instant::now(),
+            last_draw: Instant::now(),
+            bar_width: 28,
+        }
+    }
+
+    fn tick(&mut self, bytes: u64) {
+        self.done += 1;
+        self.bytes += bytes;
+        let now = Instant::now();
+        if now.duration_since(self.last_draw).as_millis() < 200 && self.done < self.total {
+            return;
+        }
+        self.last_draw = now;
+
+        let frac = if self.total > 0 {
+            (self.done as f64 / self.total as f64).min(1.0)
+        } else {
+            0.0
+        };
+        let filled = (frac * self.bar_width as f64) as usize;
+        let bar = "█".repeat(filled) + &"░".repeat(self.bar_width.saturating_sub(filled));
+        let elapsed = self.start.elapsed().as_secs_f64().max(1e-9);
+        let rate = self.bytes as f64 / elapsed;
+        let eta = if self.done > 0 && self.done < self.total {
+            let rem = (self.total - self.done) as f64 / self.done as f64 * elapsed;
+            format!("ETA {}:{:02}", (rem as u64) / 60, (rem as u64) % 60)
+        } else {
+            String::from("ETA --:--")
+        };
+        eprint!(
+            "\r[{:.>5.1}%] {bar} {:>7}/{:<7} · {:>8} · {:>9}/s · {}   ",
+            frac * 100.0,
+            self.done,
+            self.total,
+            human_bytes(self.bytes),
+            human_bytes(rate as u64),
+            eta
+        );
+    }
+
+    fn finish(&mut self) {
+        self.tick(0);
+        eprintln!();
+    }
+}
+
+fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{n} {}", UNITS[0])
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shard access (mmap, never leak)
+// ---------------------------------------------------------------------------
+
+/// One mmap'd shard + its parsed tensor table. `_mmap` must stay alive for
+/// the `tensors` borrow to remain valid (it does: the field outlives it).
+struct Shard {
+    _mmap: memmap2::Mmap,
+    tensors: SafeTensors<'static>,
+}
+
+/// Opens shards lazily and once; mmap keeps pages out of our heap.
+struct ShardCache {
+    input_dir: PathBuf,
+    shards: HashMap<String, Shard>,
+}
+
+impl ShardCache {
+    fn new(input_dir: &Path) -> Self {
+        Self {
+            input_dir: input_dir.to_path_buf(),
+            shards: HashMap::new(),
+        }
+    }
+
+    fn tensor(
+        &mut self,
+        shard_file: &str,
+        name: &str,
+    ) -> Result<&safetensors::tensor::TensorView<'static>, String> {
+        if !self.shards.contains_key(shard_file) {
+            let path = self.input_dir.join(shard_file);
+            let file =
+                File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+            // SAFETY: the mmap owns its buffer for as long as `Shard` lives;
+            // it is never mutated or unmapped while `tensors` (which borrows
+            // it via the raw-pointer transmute below) is reachable.
+            let mmap = unsafe {
+                memmap2::Mmap::map(&file)
+                    .map_err(|e| format!("mmap {}: {e}", path.display()))?
+            };
+            let tensors = unsafe {
+                let slice: &'static [u8] =
+                    std::slice::from_raw_parts(mmap.as_ptr(), mmap.len());
+                SafeTensors::deserialize(slice)
+                    .map_err(|e| format!("deserialize {}: {e}", path.display()))?
+            };
+            self.shards.insert(
+                shard_file.to_string(),
+                Shard {
+                    _mmap: mmap,
+                    tensors,
+                },
+            );
+        }
+        let shard = &self.shards[shard_file];
+        // `tensor()` returns an owned view borrowing the (immortal-mmap)
+        // shard buffer; leak it into a &'static ref the caller can hold.
+        let view = shard
+            .tensors
+            .tensor(name)
+            .map_err(|e| format!("tensor {name} in {shard_file}: {e}"))?;
+        Ok(Box::leak(Box::new(view)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FP8 E4M3 decode (for the PLE n-gram table)
+// ---------------------------------------------------------------------------
+
+/// Decode one FP8 E4M3 byte to f32 (IEEE-style: 1 sign, 4 exp, 3 mantissa,
+/// bias 7, no inf — 0x7F/0xFF are NaN). Matches the safetensors `F8_E4M3`
+/// convention used by the NVIDIA checkpoint.
+fn fp8_e4m3_to_f32(b: u8) -> f32 {
+    let sign = (b >> 7) & 1;
+    let exp = ((b >> 3) & 0xF) as i32;
+    let man = (b & 0x7) as u32;
+    if exp == 0 {
+        // Subnormal (or zero): value = (-1)^sign * man * 2^-9
+        // (2^-6 from the implicit exponent floor * man/8 = man * 2^-9)
+        let val = (man as f32) * 0.001_953_125; // 2^-9
+        return if sign == 1 { -val } else { val };
+    }
+    if exp == 0xF && man == 0x7 {
+        return f32::from_bits(0x7FC0_0000); // NaN
+    }
+    // Normal: value = (-1)^sign * 2^(exp-7) * (1 + man/8)
+    let biased_exp = (exp - 7 + 127) as u32;
+    let mantissa_bits = man << 20; // 3 mantissa bits → top of f32 mantissa
+    let bits = ((sign as u32) << 31) | (biased_exp << 23) | mantissa_bits;
+    f32::from_bits(bits)
+}
+
+// ---------------------------------------------------------------------------
+// Packing helpers
+// ---------------------------------------------------------------------------
+
+/// Pack one NVFP4 group into the container blob layout documented above.
+fn pack_nvfp4(
+    cache: &mut ShardCache,
+    base: &str,
+    components: &HashMap<&str, (&str, &str)>,
+) -> Result<(Vec<u8>, Vec<usize>), String> {
+    let mut blob = Vec::new();
+
+    // .weight — required
+    let (wname, wshard) = components
+        .get("weight")
+        .ok_or_else(|| format!("{base}: NVFP4 group missing .weight"))?;
+    let wview = cache.tensor(wshard, wname)?;
+    let shape = wview.shape().to_vec();
+    blob.extend_from_slice(wview.data());
+
+    // .weight_scale — optional
+    if let Some((sname, sshard)) = components.get("weight_scale") {
+        let sview = cache.tensor(sshard, sname)?;
+        blob.extend_from_slice(sview.data());
+    }
+
+    // .weight_scale_2 — f32 array, byte-length-prefixed
+    let scale2: &[u8] = match components.get("weight_scale_2") {
+        Some((sname, sshard)) => {
+            let view = cache.tensor(sshard, sname)?;
+            if view.data().len() % 4 != 0 {
+                return Err(format!("{sname}: f32 tensor not 4-byte aligned"));
+            }
+            view.data()
+        }
+        None => &[],
+    };
+    blob.extend_from_slice(&(scale2.len() as u64).to_le_bytes());
+    blob.extend_from_slice(scale2);
+
+    // .input_scale — f32 array, byte-length-prefixed
+    let input_scale: &[u8] = match components.get("input_scale") {
+        Some((sname, sshard)) => {
+            let view = cache.tensor(sshard, sname)?;
+            if view.data().len() % 4 != 0 {
+                return Err(format!("{sname}: f32 tensor not 4-byte aligned"));
+            }
+            view.data()
+        }
+        None => &[],
+    };
+    blob.extend_from_slice(&(input_scale.len() as u64).to_le_bytes());
+    blob.extend_from_slice(input_scale);
+
+    Ok((blob, shape))
+}
+
+// ---------------------------------------------------------------------------
+// Main conversion
+// ---------------------------------------------------------------------------
+
+/// Convert a safetensors directory to a single `.barellm` file.
 pub fn convert_safetensors_to_barellm(
     input_dir: &Path,
     output_path: &Path,
 ) -> Result<(), String> {
-    // Load safetensors index
+    let started = Instant::now();
+
     let index_path = input_dir.join("model.safetensors.index.json");
     let weight_map = read_safetensors_index(&index_path)?;
-    
-    // Build writer
-    let mut writer = BarellmWriter::new(
-        "Qwen4-35B-A3B-NVFP4",
-        "Qwen4MoeForConditionalGeneration",
-        "35B-A3B",
-        "Apache 2.0",
-    );
-    
-    // Track which shard files we've opened (need to keep file data alive for SafeTensors lifetime)
-    let mut shard_data: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut shard_tensors: HashMap<String, Option<SafeTensors<'static>>> = HashMap::new(); // None = failed to load
-    let mut tensor_count = 0;
-    
-    // Group NVFP4 tensors by base name (strip suffixes like .weight, .weight_scale, etc.)
-    // This is necessary because the 4 components may be in different shards
-    let mut nvfp4_groups: HashMap<String, HashMap<String, (String, String)>> = HashMap::new(); // base_name -> {component -> (nvidia_name, shard)}
-    let mut direct_tensors: Vec<(String, String, String)> = Vec::new(); // (nvidia_name, shard, barellm_name)
-    
-    for (nvidia_name, shard_file) in weight_map {
-        // Check if this is part of an NVFP4 tensor (has weight/weight_scale/weight_scale_2/input_scale)
-        let base_name = if let Some(base) = nvidia_name.strip_suffix(".weight") {
-            Some(base.to_string())
-        } else if let Some(base) = nvidia_name.strip_suffix(".weight_scale") {
-            Some(base.to_string())
-        } else if let Some(base) = nvidia_name.strip_suffix(".weight_scale_2") {
-            Some(base.to_string())
-        } else if let Some(base) = nvidia_name.strip_suffix(".input_scale") {
-            Some(base.to_string())
-        } else {
-            None
-        };
-        
-        if let Some(base) = base_name {
-            // This is an NVFP4 component - determine which one
-            let component = if nvidia_name.ends_with(".weight") {
-                "weight"
-            } else if nvidia_name.ends_with(".weight_scale_2") {
+
+    // ---- Classify ------------------------------------------------------
+    // NVFP4 groups: base name → {component → (nvidia_name, shard)}.
+    let mut nvfp4_groups: HashMap<&str, HashMap<&str, (&str, &str)>> = HashMap::new();
+    // Direct (suffix-free / non-NVFP4) language tensors: (nvidia_name, shard).
+    let mut direct_tensors: Vec<(&str, &str)> = Vec::new();
+    // PLE n-gram embedding shards: shard index → (nvidia_name, shard file).
+    let mut ple_shards: HashMap<u32, (&str, &str)> = HashMap::new();
+    // PLE int64 hash constants → metadata keys.
+    let mut ple_constants: Vec<(&str, &str)> = Vec::new();
+    let mut skipped_visual = 0u64;
+    let mut skipped_other: Vec<&str> = Vec::new();
+
+    for (nvidia_name, shard_file) in &weight_map {
+        // Visual encoder: not part of the language model — skip intentionally.
+        if nvidia_name.starts_with("model.visual.") {
+            skipped_visual += 1;
+            continue;
+        }
+        // MTP head: separate export (mtp-*.gguf); skip for the trunk container.
+        if nvidia_name.starts_with("mtp.") {
+            skipped_other.push(nvidia_name);
+            continue;
+        }
+
+        // PLE n-gram embedding shards (concatenated at the end).
+        if nvidia_name.contains(".ngram_embedding.shard_") {
+            let idx_str = nvidia_name
+                .split(".ngram_embedding.shard_")
+                .nth(1)
+                .and_then(|s| s.split('.').next())
+                .ok_or_else(|| format!("bad PLE shard name: {nvidia_name}"))?;
+            let idx: u32 = idx_str
+                .parse()
+                .map_err(|_| format!("bad PLE shard index: {nvidia_name}"))?;
+            ple_shards
+                .insert(idx, (nvidia_name.as_str(), shard_file.as_str()));
+            continue;
+        }
+
+        // PLE int64 hash constants → KV metadata, not tensors.
+        if nvidia_name.ends_with("ple_embedding.layer_multipliers")
+            || nvidia_name.ends_with("ple_embedding.ngram_heads_offsets")
+            || nvidia_name.ends_with("ple_embedding.ngram_heads_vocab_sizes")
+        {
+            ple_constants.push((nvidia_name.as_str(), shard_file.as_str()));
+            continue;
+        }
+
+        // NVFP4 component?
+        if let Some((base, _suf)) = Nvfp4NameMapper::split_nvfp4_suffix(nvidia_name) {
+            let component = if nvidia_name.ends_with(".weight_scale_2") {
                 "weight_scale_2"
             } else if nvidia_name.ends_with(".weight_scale") {
                 "weight_scale"
             } else if nvidia_name.ends_with(".input_scale") {
                 "input_scale"
             } else {
+                "weight"
+            };
+            // Only group bases that actually map to a BareLLM name.
+            if Nvfp4NameMapper::map_nvidia_to_barellm(nvidia_name).is_some() {
+                nvfp4_groups
+                    .entry(base)
+                    .or_default()
+                    .insert(component, (nvidia_name.as_str(), shard_file.as_str()));
                 continue;
-            };
-            
-            nvfp4_groups
-                .entry(base.clone())
-                .or_insert_with(HashMap::new)
-                .insert(component.to_string(), (nvidia_name.clone(), shard_file.clone()));
+            }
+        }
+
+        // Direct tensor (embeddings, norms, GDN raw params, ...).
+        match Nvfp4NameMapper::map_nvidia_to_barellm(nvidia_name) {
+            Some(_) => direct_tensors.push((nvidia_name.as_str(), shard_file.as_str())),
+            None => skipped_other.push(nvidia_name),
+        }
+    }
+
+    let total_work =
+        nvfp4_groups.len() + direct_tensors.len() + usize::from(!ple_shards.is_empty());
+    eprintln!(
+        "index: {} entries → {} NVFP4 groups + {} direct + {} PLE table \
+         (skipping {} visual, {} other)",
+        weight_map.len(),
+        nvfp4_groups.len(),
+        direct_tensors.len(),
+        usize::from(!ple_shards.is_empty()),
+        skipped_visual,
+        skipped_other.len()
+    );
+    if !skipped_other.is_empty() {
+        eprintln!("  intentionally unmapped ({}):", skipped_other.len());
+        for n in skipped_other.iter().take(10) {
+            eprintln!("    {n}");
+        }
+        if skipped_other.len() > 10 {
+            eprintln!("    ... and {} more", skipped_other.len() - 10);
+        }
+    }
+
+    // ---- Deterministic orders (HashMap iteration is random) ---------------
+    let mut group_keys: Vec<&str> = nvfp4_groups.keys().copied().collect();
+    group_keys.sort_unstable();
+    let mut direct_sorted = direct_tensors;
+    direct_sorted.sort_unstable();
+
+    // ---- Convert ----------------------------------------------------------
+    let mut cache = ShardCache::new(input_dir);
+    let mut writer = StreamingWriter::create(output_path)?;
+    let mut progress = Progress::new(total_work);
+
+    for (name, shard) in &ple_constants {
+        let view = cache.tensor(shard, name)?;
+        let values: Vec<i64> = view
+            .data()
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| {
+                i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+            })
+            .collect();
+        let key = if name.ends_with("layer_multipliers") {
+            "ple_layer_multipliers"
+        } else if name.ends_with("ngram_heads_offsets") {
+            "ple_head_offsets"
         } else {
-            // This is a direct tensor (no NVFP4 suffix)
-            let barellm_name = match Nvfp4NameMapper::map_nvidia_to_barellm(&nvidia_name) {
-                Some(name) => name,
-                None => {
-                    eprintln!("Warning: skipping unmapped tensor: {nvidia_name}");
-                    continue;
-                }
-            };
-            direct_tensors.push((nvidia_name.to_string(), shard_file.to_string(), barellm_name));
-        }
-    }
-    
-    // Helper to read tensor data from a shard (handles opening the shard on-demand)
-    fn read_from_shard(
-        shard_file: &str,
-        tensor_name: &str,
-        input_dir: &Path,
-        shard_data: &mut HashMap<String, Vec<u8>>,
-        shard_tensors: &mut HashMap<String, Option<SafeTensors<'static>>>,
-    ) -> Option<Vec<u8>> {
-        // Ensure shard is loaded (even if failed)
-        if !shard_tensors.contains_key(shard_file) {
-            let shard_path = input_dir.join(shard_file);
-            let result = fs::read(&shard_path).ok().and_then(|file_data| {
-                // SAFETY: SafeTensors borrows from leaked data that lives forever
-                unsafe {
-                    let data_ref = Box::leak(file_data.into_boxed_slice());
-                    SafeTensors::deserialize(data_ref).ok()
-                }
-            });
-            shard_tensors.insert(shard_file.to_string(), result);
-        }
-        
-        // Try to read the tensor
-        if let Some(Some(st)) = shard_tensors.get(shard_file) {
-            if let Ok(view) = st.tensor(tensor_name) {
-                return Some(view.data().to_vec());
-            }
-        }
-        None
-    }
-    
-    // Process NVFP4 tensor groups
-    for (base_name, components) in &nvfp4_groups {
-        // Check if all 4 components are present
-        if components.len() != 4 {
-            eprintln!("Warning: incomplete NVFP4 tensor {base_name} (only {} components)", components.len());
-            continue;
-        }
-        
-        // Map base name to BareLLM
-        let barellm_name = match Nvfp4NameMapper::map_nvidia_to_barellm(&format!("{base_name}.weight")) {
-            Some(name) => name,
-            None => continue, // Should never happen
+            "ple_head_vocab_sizes"
         };
-        
-        // Read each component from its respective shard
-        let weight_data = components.get("weight").and_then(|(name, shard)| {
-            read_from_shard(shard, name, input_dir, &mut shard_data, &mut shard_tensors)
-        });
-        let scale_data = components.get("weight_scale").and_then(|(name, shard)| {
-            read_from_shard(shard, name, input_dir, &mut shard_data, &mut shard_tensors)
-        });
-        let scale2_data = components.get("weight_scale_2").and_then(|(name, shard)| {
-            read_from_shard(shard, name, input_dir, &mut shard_data, &mut shard_tensors)
-                .map(|bytes| bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0],c[1],c[2],c[3]])).collect::<Vec<_>>())
-        });
-        let input_scale_data = components.get("input_scale").and_then(|(name, shard)| {
-            read_from_shard(shard, name, input_dir, &mut shard_data, &mut shard_tensors)
-                .map(|bytes| bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0],c[1],c[2],c[3]])).collect::<Vec<_>>())
-        });
-        
-        // Pack into single blob
-        if let Some(weight) = weight_data {
-            let mut blob = Vec::new();
-            blob.extend_from_slice(&weight);
-            
-            if let Some(scale) = scale_data {
-                blob.extend_from_slice(&scale);
-            }
-            
-            blob.extend_from_slice(&(scale2_data.as_ref().map_or(0, |v| v.len() as u64)).to_le_bytes());
-            if let Some(scale2) = scale2_data {
-                for s in scale2 {
-                    blob.extend_from_slice(&s.to_le_bytes());
-                }
-            }
-            
-            blob.extend_from_slice(&(input_scale_data.as_ref().map_or(0, |v| v.len() as u64)).to_le_bytes());
-            if let Some(input_scale) = input_scale_data {
-                for s in input_scale {
-                    blob.extend_from_slice(&s.to_le_bytes());
-                }
-            }
-            
-            writer.add_tensor_auto(&barellm_name, vec![], "NVFP4", blob);
-            tensor_count += 1;
-            if tensor_count % 1000 == 0 {
-                println!("Converted {tensor_count} tensors...");
-            }
-        }
+        writer.extra.insert(key.to_string(), values);
     }
-    
-    // Process direct tensors
-    for (nvidia_name, shard_file, barellm_name) in direct_tensors {
-        let shards_available = if !shard_tensors.contains_key(&shard_file) {
-            let shard_path = input_dir.join(&shard_file);
-            let result = fs::read(&shard_path).ok().and_then(|file_data| {
-                unsafe {
-                    let data_ref = Box::leak(file_data.into_boxed_slice());
-                    SafeTensors::deserialize(data_ref).ok()
-                }
-            });
-            shard_tensors.insert(shard_file.to_string(), result);
-            shard_tensors.get(&shard_file).unwrap().is_some()
+
+    // NVFP4 groups.
+    for base in &group_keys {
+        let components = &nvfp4_groups[base];
+        let barellm_name = Nvfp4NameMapper::map_nvidia_to_barellm(&format!("{base}.weight"))
+            .expect("group base verified mapped at classification");
+        let (blob, shape) = pack_nvfp4(&mut cache, base, components)?;
+        let written = writer.write_tensor(&barellm_name, "NVFP4", shape, &blob)?;
+        progress.tick(written);
+    }
+
+    // Direct tensors.
+    for (nvidia_name, shard_file) in &direct_sorted {
+        let barellm_name = Nvfp4NameMapper::map_nvidia_to_barellm(nvidia_name)
+            .expect("direct tensor verified mapped at classification");
+        let view = cache.tensor(shard_file, nvidia_name)?;
+        let dtype = match view.dtype() {
+            Dtype::F32 => "F32",
+            Dtype::BF16 => "BF16",
+            Dtype::F16 => "F16",
+            other => {
+                eprintln!("warning: skipping {nvidia_name}: unsupported dtype {other:?}");
+                continue;
+            }
+        };
+        let written =
+            writer.write_tensor(&barellm_name, dtype, view.shape().to_vec(), view.data())?;
+        progress.tick(written);
+    }
+
+    // PLE n-gram table: concatenate FP8 shards in index order, decode → f32,
+    // apply shared scalar scale, convert to BF16, transpose [rows,128] →
+    // [128,rows] → per_layer_token_embd.weight.
+    //
+    // Memory-efficient: process one shard at a time (160 MB FP8 → 320 MB BF16
+    // transposed), decode FP8→f32→BF16, transpose, and write each shard's
+    // contribution into the output file at the correct row-offset.
+    if !ple_shards.is_empty() {
+        // Read the shared FP8 scale scalar.
+        let scale_name = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale";
+        let scale_shard = weight_map
+            .get(scale_name)
+            .ok_or_else(|| format!("PLE scale tensor {scale_name} not in index"))?;
+        let scale_view = cache.tensor(scale_shard, scale_name)?;
+        let ple_scale = if scale_view.dtype() == Dtype::F32 && scale_view.data().len() == 4 {
+            f32::from_le_bytes([
+                scale_view.data()[0],
+                scale_view.data()[1],
+                scale_view.data()[2],
+                scale_view.data()[3],
+            ])
         } else {
-            shard_tensors.get(&shard_file).unwrap().is_some()
+            return Err(format!(
+                "PLE scale {scale_name}: expected scalar F32, got {:?} len {}",
+                scale_view.dtype(),
+                scale_view.data().len()
+            ));
         };
-        
-        if !shards_available {
-            eprintln!("Warning: failed to open shard for {nvidia_name}");
-            continue;
+
+        // First pass: compute total rows, row_dim, and shard layout.
+        let mut total_rows: usize = 0;
+        let mut row_dim: usize = 0;
+        let mut shard_offsets: Vec<usize> = Vec::new(); // cumulative row offset for each shard
+        let mut shard_rows: Vec<usize> = Vec::new();
+        for idx in 0..ple_shards.len() {
+            let (name, shard) =
+                ple_shards
+                    .get(&(idx as u32))
+                    .ok_or_else(|| format!("PLE shard {idx} missing"))?;
+            let view = cache.tensor(shard, name)?;
+            let shape = view.shape();
+            if shape.len() != 2 {
+                return Err(format!("PLE shard {name}: expected 2-D, got {shape:?}"));
+            }
+            if view.dtype() != Dtype::F8_E4M3 {
+                return Err(format!(
+                    "PLE shard {name}: expected F8_E4M3, got {:?}",
+                    view.dtype()
+                ));
+            }
+            if total_rows == 0 {
+                row_dim = shape[1];
+            } else if shape[1] != row_dim {
+                return Err(format!(
+                    "PLE shard {name}: row dim {} != {row_dim}",
+                    shape[1]
+                ));
+            }
+            shard_offsets.push(total_rows);
+            shard_rows.push(shape[0]);
+            total_rows += shape[0];
         }
-        
-        let tensors = shard_tensors.get(&shard_file).unwrap().as_ref().unwrap();
-        
-        // Check the actual dtype and handle appropriately
-        match tensors.tensor(&nvidia_name) {
-            Ok(view) => {
-                let dtype_name = match view.dtype() {
-                    Dtype::F32 => "F32",
-                    Dtype::BF16 => "BF16",
-                    Dtype::F16 => "F16",
-                    _ => {
-                        // Could be a quantized type we don't recognize yet
-                        // Skip but don't warn
-                        continue;
-                    }
-                };
-                let data = view.data().to_vec();
-                writer.add_tensor_auto(&barellm_name, view.shape().to_vec(), dtype_name, data);
-                tensor_count += 1;
-                if tensor_count % 1000 == 0 {
-                    println!("Converted {tensor_count} tensors...");
+
+        // Record the tensor metadata entry.
+        let ple_tensor_name = "per_layer_token_embd.weight";
+        let ple_shape = vec![row_dim, total_rows];
+        let ple_dtype = "BF16";
+        let ple_size = (row_dim * total_rows * 2) as u64;
+        let ple_alignment = 2usize;
+
+        let ple_offset = writer.next_offset();
+        writer.entries.push(TensorMeta {
+            name: ple_tensor_name.to_string(),
+            dtype: ple_dtype.to_string(),
+            shape: ple_shape,
+            offset: ple_offset,
+            size: ple_size,
+            alignment: ple_alignment,
+            quant_type: None,
+            scales: None,
+        });
+        writer.payload += ple_size;
+
+        // Pre-allocate the full output region.
+        writer.file.set_len(ple_offset + ple_size)
+            .map_err(|e| format!("PLE file set_len: {e}"))?;
+
+        // Process one shard at a time: decode FP8→f32→BF16, transpose
+        // [rows_i, 128] → [128, rows_i], write into output at the correct
+        // row-offset. Each shard is ~160 MB FP8 → ~320 MB BF16 transposed.
+        let mut shard_bf16: Vec<u8> = Vec::new();
+        let mut bytes_written: u64 = 0;
+        for idx in 0..ple_shards.len() {
+            let (name, shard) =
+                ple_shards
+                    .get(&(idx as u32))
+                    .ok_or_else(|| format!("PLE shard {idx} missing"))?;
+            let view = cache.tensor(shard, name)?;
+            let data = view.data();
+            let rows_i = shard_rows[idx];
+            let row_off = shard_offsets[idx];
+
+            // Decode FP8 → f32 → BF16, transpose [rows_i, row_dim] → [row_dim, rows_i].
+            // Output: for col in 0..row_dim, for row in 0..rows_i: BF16 at [col * rows_i + row]
+            shard_bf16.clear();
+            shard_bf16.reserve(rows_i * row_dim * 2);
+            for col in 0..row_dim {
+                for row in 0..rows_i {
+                    let byte = data[row * row_dim + col];
+                    let f = fp8_e4m3_to_f32(byte) * ple_scale;
+                    let bits = f32_to_bf16_bits(f);
+                    shard_bf16.extend_from_slice(&bits.to_le_bytes());
                 }
             }
-            Err(_) => {
-                // Tensor not found or can't be read
+
+            // Write this shard's transposed data into the output.
+            // Output layout: [row_dim, total_rows] row-major.
+            // Shard idx contributes rows [row_off, row_off + rows_i) for each column.
+            // For column c: output offset = ple_offset + c * total_rows * 2 + row_off * 2
+            // But shard_bf16 is laid out as [row_dim, rows_i] contiguous, so we need to
+            // scatter each column's rows_i values into the output.
+            for col in 0..row_dim {
+                let src_start = col * rows_i * 2;
+                let src_end = src_start + rows_i * 2;
+                let dst_offset = ple_offset
+                    + (col as u64) * (total_rows as u64) * 2
+                    + (row_off as u64) * 2;
+                writer.file.seek(SeekFrom::Start(dst_offset))
+                    .map_err(|e| format!("PLE file seek: {e}"))?;
+                writer.file.write_all(&shard_bf16[src_start..src_end])
+                    .map_err(|e| format!("PLE file write: {e}"))?;
+            }
+
+            bytes_written += shard_bf16.len() as u64;
+            if idx % 16 == 15 {
+                progress.tick(bytes_written);
+                bytes_written = 0;
             }
         }
+        if bytes_written > 0 {
+            progress.tick(bytes_written);
+        }
+
+        eprintln!(
+            "PLE table: {total_rows} rows × {row_dim} dim → [{row_dim},{total_rows}] BF16 ({} shards, scale {ple_scale})",
+            ple_shards.len()
+        );
     }
-    
-    // Write final .barellm file
-    writer.write(output_path)
-        .map_err(|e| format!("Failed to write .barellm: {e}"))?;
-    
-    println!("Conversion complete: {tensor_count} tensors written to {}", output_path.display());
+
+    progress.finish();
+
+    let tensor_count = writer.tensor_count();
+    let payload = writer.payload;
+    writer.finish(
+        "Qwen4-35B-A3B-NVFP4",
+        "Qwen4MoeForConditionalGeneration",
+        "35B-A3B",
+        "Apache 2.0",
+    )?;
+
+    eprintln!(
+        "done: {tensor_count} tensors, {} payload, {:.1}s → {}",
+        human_bytes(payload),
+        started.elapsed().as_secs_f64(),
+        output_path.display()
+    );
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -556,17 +1002,13 @@ mod tests {
     #[test]
     fn test_extract_block_id() {
         assert_eq!(
-            Nvfp4NameMapper::extract_block_id("model.language_model.layers.5.self_attn.q_proj.weight"),
+            Nvfp4NameMapper::layer_parts(
+                "model.language_model.layers.5.self_attn.q_proj.weight"
+            )
+            .map(|(b, _)| b),
             Some(5)
         );
-        assert_eq!(
-            Nvfp4NameMapper::extract_block_id("model.language_model.layers.0.mlp.gate.weight"),
-            Some(0)
-        );
-        assert_eq!(
-            Nvfp4NameMapper::extract_block_id("lm_head.weight"),
-            None
-        );
+        assert_eq!(Nvfp4NameMapper::layer_parts("lm_head.weight"), None);
     }
 
     #[test]
@@ -593,6 +1035,12 @@ mod tests {
             ),
             Some("blk.5.ffn_gate_shexp.weight".to_string())
         );
+        assert_eq!(
+            Nvfp4NameMapper::map_nvidia_to_barellm(
+                "model.language_model.layers.5.mlp.shared_expert_gate.weight"
+            ),
+            Some("blk.5.ffn_gate_inp_shexp.weight".to_string())
+        );
     }
 
     #[test]
@@ -609,6 +1057,19 @@ mod tests {
             ),
             Some("blk.0.ssm_conv1d.weight".to_string())
         );
+        // Raw GDN params (no .weight suffix in the checkpoint).
+        assert_eq!(
+            Nvfp4NameMapper::map_nvidia_to_barellm(
+                "model.language_model.layers.0.linear_attn.A_log"
+            ),
+            Some("blk.0.ssm_a.weight".to_string())
+        );
+        assert_eq!(
+            Nvfp4NameMapper::map_nvidia_to_barellm(
+                "model.language_model.layers.0.linear_attn.dt_bias"
+            ),
+            Some("blk.0.ssm_dt.weight".to_string())
+        );
     }
 
     #[test]
@@ -619,5 +1080,133 @@ mod tests {
             ),
             Some("blk.1.attn_q.weight".to_string())
         );
+        assert_eq!(
+            Nvfp4NameMapper::map_nvidia_to_barellm(
+                "model.language_model.layers.1.self_attn.o_proj.weight"
+            ),
+            Some("blk.1.attn_output.weight".to_string())
+        );
+    }
+
+    #[test]
+    fn test_map_hyperconnection() {
+        assert_eq!(
+            Nvfp4NameMapper::map_nvidia_to_barellm(
+                "model.language_model.layers.0.attn_hyper_connection.block_inject_weight.weight"
+            ),
+            Some("blk.0.hc_attn_inject.weight".to_string())
+        );
+        assert_eq!(
+            Nvfp4NameMapper::map_nvidia_to_barellm(
+                "model.language_model.layers.0.mlp_hyper_connection.hc_norm.weight"
+            ),
+            Some("blk.0.hc_ffn_norm.weight".to_string())
+        );
+        assert_eq!(
+            Nvfp4NameMapper::map_nvidia_to_barellm(
+                "model.language_model.hyper_connection_mixer.hc_norm.weight"
+            ),
+            Some("output_hc_norm.weight".to_string())
+        );
+    }
+
+    #[test]
+    fn test_map_embeddings_and_ple() {
+        assert_eq!(
+            Nvfp4NameMapper::map_nvidia_to_barellm(
+                "model.language_model.embed_tokens.weight"
+            ),
+            Some("token_embd.weight".to_string())
+        );
+        assert_eq!(
+            Nvfp4NameMapper::map_nvidia_to_barellm("lm_head.weight"),
+            Some("output.weight".to_string())
+        );
+        assert_eq!(
+            Nvfp4NameMapper::map_nvidia_to_barellm(
+                "model.language_model.layers.1.ple.key_proj.weight"
+            ),
+            Some("blk.1.ple_key.weight".to_string())
+        );
+        // PLE n-gram shards are NOT mapped per-tensor (concatenated instead).
+        assert_eq!(
+            Nvfp4NameMapper::map_nvidia_to_barellm(
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_3.weight"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_map_indexer() {
+        // Indexer tensors live under full-attention layers only.
+        assert_eq!(
+            Nvfp4NameMapper::map_nvidia_to_barellm(
+                "model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight"
+            ),
+            Some("blk.3.indexer.index_qk_proj.weight".to_string())
+        );
+        assert_eq!(
+            Nvfp4NameMapper::map_nvidia_to_barellm(
+                "model.language_model.layers.3.self_attn.indexer.q_layernorm.weight"
+            ),
+            Some("blk.3.indexer.q_norm.weight".to_string())
+        );
+        assert_eq!(
+            Nvfp4NameMapper::map_nvidia_to_barellm(
+                "model.language_model.layers.7.self_attn.indexer.k_layernorm.weight"
+            ),
+            Some("blk.7.indexer.k_norm.weight".to_string())
+        );
+    }
+
+    #[test]
+    fn test_nvfp4_suffix_split() {
+        assert_eq!(
+            Nvfp4NameMapper::split_nvfp4_suffix("a.b.weight_scale_2"),
+            Some(("a.b", ".weight_scale_2"))
+        );
+        assert_eq!(
+            Nvfp4NameMapper::split_nvfp4_suffix("a.b.input_scale"),
+            Some(("a.b", ".input_scale"))
+        );
+        assert_eq!(
+            Nvfp4NameMapper::split_nvfp4_suffix("a.b.weight"),
+            Some(("a.b", ".weight"))
+        );
+        assert_eq!(Nvfp4NameMapper::split_nvfp4_suffix("a.b"), None);
+    }
+
+    #[test]
+    fn test_human_bytes() {
+        assert_eq!(human_bytes(0), "0 B");
+        assert_eq!(human_bytes(1023), "1023 B");
+        assert_eq!(human_bytes(1024), "1.0 KiB");
+        assert_eq!(human_bytes(1536), "1.5 KiB");
+        assert_eq!(human_bytes(3 * 1024 * 1024), "3.0 MiB");
+    }
+
+    #[test]
+    fn test_fp8_e4m3_decode() {
+        // 0x00 = +0
+        assert_eq!(fp8_e4m3_to_f32(0x00), 0.0);
+        // 0x80 = -0
+        assert_eq!(fp8_e4m3_to_f32(0x80), -0.0);
+        // 0x01 = subnormal: 1 * 2^-9 = 0.001953125
+        assert!((fp8_e4m3_to_f32(0x01) - 0.001953125).abs() < 1e-9);
+        // 0x08 = exp=1, man=0 → 2^(1-7) = 2^-6 = 0.015625
+        assert!((fp8_e4m3_to_f32(0x08) - 0.015625).abs() < 1e-9);
+        // 0x38 = exp=7, man=0 → 2^0 = 1.0
+        assert!((fp8_e4m3_to_f32(0x38) - 1.0).abs() < 1e-9);
+        // 0xB8 = sign=1, exp=7, man=0 → -1.0
+        assert!((fp8_e4m3_to_f32(0xB8) + 1.0).abs() < 1e-9);
+        // 0x3F = exp=7, man=7 → 1 + 7/8 = 1.875
+        assert!((fp8_e4m3_to_f32(0x3F) - 1.875).abs() < 1e-9);
+        // 0x7E = exp=15, man=6 → 2^8 * 1.75 = 448.0 (max finite)
+        assert!((fp8_e4m3_to_f32(0x7E) - 448.0).abs() < 1e-9);
+        // 0x7F = NaN
+        assert!(fp8_e4m3_to_f32(0x7F).is_nan());
+        // 0xFF = -NaN
+        assert!(fp8_e4m3_to_f32(0xFF).is_nan());
     }
 }

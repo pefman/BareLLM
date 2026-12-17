@@ -28,6 +28,7 @@ barellm-testkit = { path = "crates/barellm-testkit" }
 barellm-cuda = { path = "crates/barellm-cuda" }
 barellm-container = { path = "crates/barellm-container" }
 safetensors = "0.8"
+memmap2 = "0.9"
 
 # Phase A/B stubs declare deps ahead of wiring (tok/hf → core, cli → tok/hf,
 # testkit's first consumer lands later); silence cargo's unused-dependency

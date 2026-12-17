@@ -18,6 +18,7 @@ dependencies = [
  "barellm-gguf",
  "barellm-hf",
  "barellm-tok",
+ "memmap2",
  "safetensors",
  "serde_json",
 ]

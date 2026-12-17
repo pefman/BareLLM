@@ -89,4 +89,7 @@ pub struct MetadataInfo {
     pub created: String,
     pub tool: String,
     pub checksum: Option<String>,
+    /// Additional key-value metadata (e.g., PLE hash constants).
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub extra: std::collections::HashMap<String, Vec<i64>>,
 }
