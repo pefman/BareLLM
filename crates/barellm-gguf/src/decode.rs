@@ -42,11 +42,18 @@ use barellm_core::Tensor;
 const GGML_F32: u32 = 0;
 /// ggml type id for Q4_K (`GGML_TYPE_Q4_K`, ggml.h:229).
 const GGML_Q4_K: u32 = 12;
+/// ggml type id for IQ2_XXS (`GGML_TYPE_IQ2_XXS`, ggml.h:222).
+const GGML_IQ2_XXS: u32 = 16;
 /// ggml type id for BF16 (`GGML_TYPE_BF16`, ggml.h:246).
 const GGML_BF16: u32 = 30;
 /// ggml type id for NVFP4 (`GGML_TYPE_NVFP4`, ggml.h:259) — the Blackwell-native
 /// 4-bit quant (packed E2M1 codes + UE4M3 sub-block scales).
 const GGML_NVFP4: u32 = 40;
+
+/// IQ2_XXS block: 2 bytes scale d (f16) + 64 bytes packed quant data = 66 bytes
+/// for 256 elements.
+pub const IQ2_XXS_BLOCK_BYTES: usize = 66;
+pub const IQ2_XXS_BLOCK_ELEMS: usize = 256;
 
 /// Decode a raw byte slice according to the GGUF tensor description.
 ///
@@ -96,6 +103,21 @@ fn decode(
         }
         let mut data = vec![0.0f32; n_elems];
         dequantize_row_nvfp4(&mut data, &bytes[..expected_len], n_elems);
+        return Ok(Tensor::from_vec(shape, data));
+    }
+
+    // IQ2_XXS is block-serialized (66 bytes per 256-element block: 2 bytes scale
+    // + 64 bytes packed quant data, partial trailing block allowed). Same
+    // up-front handling as Q4_K, delegating the bit-exact dequant to the core
+    // IQ2_XXS codec.
+    if ggml_type == GGML_IQ2_XXS {
+        let n_blocks = n_elems.div_ceil(IQ2_XXS_BLOCK_ELEMS);
+        let expected_len = n_blocks * IQ2_XXS_BLOCK_BYTES;
+        if bytes.len() < expected_len {
+            return Err(ReaderError::TooShort);
+        }
+        let mut data = vec![0.0f32; n_elems];
+        barellm_core::quant::iq2_xxs::dequantize_row_iq2_xxs(&mut data, &bytes[..expected_len], n_elems);
         return Ok(Tensor::from_vec(shape, data));
     }
 

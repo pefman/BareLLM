@@ -4,5 +4,6 @@
 //! UE4M3 sub-block scales) and Q4_K (144-byte K-quant blocks) are ported;
 //! Q8_0 / Q5_K / Q6_K land with the GGUF reader work in Phase B.
 
+pub mod iq2_xxs;
 pub mod nvfp4;
 pub mod q4_k;
