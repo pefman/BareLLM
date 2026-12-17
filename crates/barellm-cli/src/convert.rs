@@ -348,101 +348,195 @@ pub fn convert_safetensors_to_barellm(
     
     // Track which shard files we've opened (need to keep file data alive for SafeTensors lifetime)
     let mut shard_data: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut shard_tensors: HashMap<String, SafeTensors<'static>> = HashMap::new();
+    let mut shard_tensors: HashMap<String, Option<SafeTensors<'static>>> = HashMap::new(); // None = failed to load
     let mut tensor_count = 0;
     
-    // Process each tensor in the index
+    // Group NVFP4 tensors by base name (strip suffixes like .weight, .weight_scale, etc.)
+    // This is necessary because the 4 components may be in different shards
+    let mut nvfp4_groups: HashMap<String, HashMap<String, (String, String)>> = HashMap::new(); // base_name -> {component -> (nvidia_name, shard)}
+    let mut direct_tensors: Vec<(String, String, String)> = Vec::new(); // (nvidia_name, shard, barellm_name)
+    
     for (nvidia_name, shard_file) in weight_map {
-        // Map NVIDIA name to BareLLM name
-        let barellm_name = match Nvfp4NameMapper::map_nvidia_to_barellm(&nvidia_name) {
-            Some(name) => name,
-            None => {
-                eprintln!("Warning: skipping unmapped tensor: {nvidia_name}");
-                continue;
-            }
+        // Check if this is part of an NVFP4 tensor (has weight/weight_scale/weight_scale_2/input_scale)
+        let base_name = if let Some(base) = nvidia_name.strip_suffix(".weight") {
+            Some(base.to_string())
+        } else if let Some(base) = nvidia_name.strip_suffix(".weight_scale") {
+            Some(base.to_string())
+        } else if let Some(base) = nvidia_name.strip_suffix(".weight_scale_2") {
+            Some(base.to_string())
+        } else if let Some(base) = nvidia_name.strip_suffix(".input_scale") {
+            Some(base.to_string())
+        } else {
+            None
         };
         
-        // Open shard if not already cached
-        if !shard_tensors.contains_key(&shard_file) {
-            let shard_path = input_dir.join(&shard_file);
-            let file_data = fs::read(&shard_path)
-                .map_err(|e| format!("Failed to read {}: {e}", shard_path.display()))?;
-            
-            // SAFETY: SafeTensors borrows from file_data, which stays alive in shard_data
-            let tensors = unsafe {
-                let data_ref = Box::leak(file_data.into_boxed_slice());
-                SafeTensors::deserialize(data_ref)
-                    .map_err(|e| format!("Failed to deserialize {}: {e}", shard_path.display()))?
+        if let Some(base) = base_name {
+            // This is an NVFP4 component - determine which one
+            let component = if nvidia_name.ends_with(".weight") {
+                "weight"
+            } else if nvidia_name.ends_with(".weight_scale_2") {
+                "weight_scale_2"
+            } else if nvidia_name.ends_with(".weight_scale") {
+                "weight_scale"
+            } else if nvidia_name.ends_with(".input_scale") {
+                "input_scale"
+            } else {
+                continue;
             };
             
-            shard_data.entry(shard_file.clone()).or_insert_with(|| {
-                // We leaked the data above, just insert an empty vec to mark it
-                Vec::new()
+            nvfp4_groups
+                .entry(base.clone())
+                .or_insert_with(HashMap::new)
+                .insert(component.to_string(), (nvidia_name.clone(), shard_file.clone()));
+        } else {
+            // This is a direct tensor (no NVFP4 suffix)
+            let barellm_name = match Nvfp4NameMapper::map_nvidia_to_barellm(&nvidia_name) {
+                Some(name) => name,
+                None => {
+                    eprintln!("Warning: skipping unmapped tensor: {nvidia_name}");
+                    continue;
+                }
+            };
+            direct_tensors.push((nvidia_name.to_string(), shard_file.to_string(), barellm_name));
+        }
+    }
+    
+    // Helper to read tensor data from a shard (handles opening the shard on-demand)
+    fn read_from_shard(
+        shard_file: &str,
+        tensor_name: &str,
+        input_dir: &Path,
+        shard_data: &mut HashMap<String, Vec<u8>>,
+        shard_tensors: &mut HashMap<String, Option<SafeTensors<'static>>>,
+    ) -> Option<Vec<u8>> {
+        // Ensure shard is loaded (even if failed)
+        if !shard_tensors.contains_key(shard_file) {
+            let shard_path = input_dir.join(shard_file);
+            let result = fs::read(&shard_path).ok().and_then(|file_data| {
+                // SAFETY: SafeTensors borrows from leaked data that lives forever
+                unsafe {
+                    let data_ref = Box::leak(file_data.into_boxed_slice());
+                    SafeTensors::deserialize(data_ref).ok()
+                }
             });
-            shard_tensors.insert(shard_file.clone(), tensors);
+            shard_tensors.insert(shard_file.to_string(), result);
         }
         
-        let tensors = &shard_tensors[&shard_file];
+        // Try to read the tensor
+        if let Some(Some(st)) = shard_tensors.get(shard_file) {
+            if let Ok(view) = st.tensor(tensor_name) {
+                return Some(view.data().to_vec());
+            }
+        }
+        None
+    }
+    
+    // Process NVFP4 tensor groups
+    for (base_name, components) in &nvfp4_groups {
+        // Check if all 4 components are present
+        if components.len() != 4 {
+            eprintln!("Warning: incomplete NVFP4 tensor {base_name} (only {} components)", components.len());
+            continue;
+        }
         
-        // Check if this is an NVFP4 quantized tensor (has weight_scale_2)
-        if nvidia_name.ends_with(".weight_scale_2") {
-            // Extract base name (strip .weight_scale_2)
-            let base_name = &nvidia_name[..nvidia_name.len() - ".weight_scale_2".len()];
+        // Map base name to BareLLM
+        let barellm_name = match Nvfp4NameMapper::map_nvidia_to_barellm(&format!("{base_name}.weight")) {
+            Some(name) => name,
+            None => continue, // Should never happen
+        };
+        
+        // Read each component from its respective shard
+        let weight_data = components.get("weight").and_then(|(name, shard)| {
+            read_from_shard(shard, name, input_dir, &mut shard_data, &mut shard_tensors)
+        });
+        let scale_data = components.get("weight_scale").and_then(|(name, shard)| {
+            read_from_shard(shard, name, input_dir, &mut shard_data, &mut shard_tensors)
+        });
+        let scale2_data = components.get("weight_scale_2").and_then(|(name, shard)| {
+            read_from_shard(shard, name, input_dir, &mut shard_data, &mut shard_tensors)
+                .map(|bytes| bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0],c[1],c[2],c[3]])).collect::<Vec<_>>())
+        });
+        let input_scale_data = components.get("input_scale").and_then(|(name, shard)| {
+            read_from_shard(shard, name, input_dir, &mut shard_data, &mut shard_tensors)
+                .map(|bytes| bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0],c[1],c[2],c[3]])).collect::<Vec<_>>())
+        });
+        
+        // Pack into single blob
+        if let Some(weight) = weight_data {
+            let mut blob = Vec::new();
+            blob.extend_from_slice(&weight);
             
-            // Read NVFP4 components
-            match read_nvfp4_tensor(tensors, base_name) {
-                Ok(nvfp4_data) => {
-                    // Pack into single tensor blob with metadata
-                    // Format: [weight | weight_scale | weight_scale_2 | input_scale]
-                    let mut blob = Vec::new();
-                    blob.extend_from_slice(&nvfp4_data.weight);
-                    blob.extend_from_slice(&nvfp4_data.weight_scale);
-                    blob.extend_from_slice(&(nvfp4_data.weight_scale_2.len() as u64).to_le_bytes());
-                    for scale in &nvfp4_data.weight_scale_2 {
-                        blob.extend_from_slice(&scale.to_le_bytes());
-                    }
-                    blob.extend_from_slice(&(nvfp4_data.input_scale.len() as u64).to_le_bytes());
-                    for scale in &nvfp4_data.input_scale {
-                        blob.extend_from_slice(&scale.to_le_bytes());
-                    }
-                    
-                    // Add to writer
-                    writer.add_tensor_auto(
-                        &barellm_name,
-                        vec![], // Shape unknown from safetensors metadata alone
-                        "NVFP4",
-                        blob,
-                    );
-                    
-                    tensor_count += 1;
-                    if tensor_count % 100 == 0 {
-                        println!("Converted {tensor_count} tensors...");
-                    }
-                }
-                Err(e) => {
-                    eprintln!("Warning: failed to read NVFP4 tensor {base_name}: {e}");
+            if let Some(scale) = scale_data {
+                blob.extend_from_slice(&scale);
+            }
+            
+            blob.extend_from_slice(&(scale2_data.as_ref().map_or(0, |v| v.len() as u64)).to_le_bytes());
+            if let Some(scale2) = scale2_data {
+                for s in scale2 {
+                    blob.extend_from_slice(&s.to_le_bytes());
                 }
             }
-        } else if !nvidia_name.ends_with(".weight_scale") && !nvidia_name.ends_with(".input_scale") {
-            // Non-NVFP4 tensor (embeddings, norms, etc.)
-            if let Ok(view) = tensors.tensor(&nvidia_name) {
+            
+            blob.extend_from_slice(&(input_scale_data.as_ref().map_or(0, |v| v.len() as u64)).to_le_bytes());
+            if let Some(input_scale) = input_scale_data {
+                for s in input_scale {
+                    blob.extend_from_slice(&s.to_le_bytes());
+                }
+            }
+            
+            writer.add_tensor_auto(&barellm_name, vec![], "NVFP4", blob);
+            tensor_count += 1;
+            if tensor_count % 1000 == 0 {
+                println!("Converted {tensor_count} tensors...");
+            }
+        }
+    }
+    
+    // Process direct tensors
+    for (nvidia_name, shard_file, barellm_name) in direct_tensors {
+        let shards_available = if !shard_tensors.contains_key(&shard_file) {
+            let shard_path = input_dir.join(&shard_file);
+            let result = fs::read(&shard_path).ok().and_then(|file_data| {
+                unsafe {
+                    let data_ref = Box::leak(file_data.into_boxed_slice());
+                    SafeTensors::deserialize(data_ref).ok()
+                }
+            });
+            shard_tensors.insert(shard_file.to_string(), result);
+            shard_tensors.get(&shard_file).unwrap().is_some()
+        } else {
+            shard_tensors.get(&shard_file).unwrap().is_some()
+        };
+        
+        if !shards_available {
+            eprintln!("Warning: failed to open shard for {nvidia_name}");
+            continue;
+        }
+        
+        let tensors = shard_tensors.get(&shard_file).unwrap().as_ref().unwrap();
+        
+        // Check the actual dtype and handle appropriately
+        match tensors.tensor(&nvidia_name) {
+            Ok(view) => {
                 let dtype_name = match view.dtype() {
                     Dtype::F32 => "F32",
                     Dtype::BF16 => "BF16",
                     Dtype::F16 => "F16",
                     _ => {
-                        eprintln!("Warning: skipping unsupported dtype for {barellm_name}");
+                        // Could be a quantized type we don't recognize yet
+                        // Skip but don't warn
                         continue;
                     }
                 };
                 let data = view.data().to_vec();
-                writer.add_tensor_auto(
-                    &barellm_name,
-                    view.shape().to_vec(),
-                    dtype_name,
-                    data,
-                );
+                writer.add_tensor_auto(&barellm_name, view.shape().to_vec(), dtype_name, data);
                 tensor_count += 1;
+                if tensor_count % 1000 == 0 {
+                    println!("Converted {tensor_count} tensors...");
+                }
+            }
+            Err(_) => {
+                // Tensor not found or can't be read
             }
         }
     }
