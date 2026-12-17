@@ -8,6 +8,7 @@ members = [
     "crates/barellm-cli",
     "crates/barellm-testkit",
     "crates/barellm-cuda",
+    "crates/barellm-container",
 ]
 
 [workspace.package]
