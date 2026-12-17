@@ -662,7 +662,7 @@ fn gen_cmd(args: &[String]) -> i32 {
     let mut use_gpu = false;
     let mut expert_cache: usize = 64;
     let mut vram_experts = false;
-    let mut reserve_vram_gib: f64 = 1.0;
+    let mut reserve_vram_gib: f64 = 2.0;
     let mut use_chat_template = false;
     let mut prompt_parts: Vec<&str> = Vec::new();
 
