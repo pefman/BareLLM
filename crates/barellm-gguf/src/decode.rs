@@ -46,6 +46,12 @@ const GGML_Q4_K: u32 = 12;
 const GGML_IQ2_XXS: u32 = 16;
 /// ggml type id for IQ4_NL (`GGML_TYPE_IQ4_NL`, ggml.h:239).
 const GGML_IQ4_NL: u32 = 20;
+/// ggml type id for Q5_K (`GGML_TYPE_Q5_K`, ggml.h:232).
+const GGML_Q5_K: u32 = 13;
+/// ggml type id for Q6_K (`GGML_TYPE_Q6_K`, ggml.h:233).
+const GGML_Q6_K: u32 = 14;
+/// ggml type id for Q8_0 (`GGML_TYPE_Q8_0`, ggml.h:227).
+const GGML_Q8_0: u32 = 8;
 /// ggml type id for BF16 (`GGML_TYPE_BF16`, ggml.h:246).
 const GGML_BF16: u32 = 30;
 /// ggml type id for NVFP4 (`GGML_TYPE_NVFP4`, ggml.h:259) — the Blackwell-native
@@ -61,6 +67,18 @@ pub const IQ2_XXS_BLOCK_ELEMS: usize = 256;
 /// for 32 elements.
 pub const IQ4_NL_BLOCK_BYTES: usize = 18;
 pub const IQ4_NL_BLOCK_ELEMS: usize = 32;
+
+/// Q8_0 block: 2 bytes scale d (f16) + 32 bytes int8 quants = 34 bytes for 32 elements.
+pub const Q8_0_BLOCK_BYTES: usize = 34;
+pub const Q8_0_BLOCK_ELEMS: usize = 32;
+
+/// Q5_K block: 176 bytes for 256 elements.
+pub const Q5_K_BLOCK_BYTES: usize = 176;
+pub const Q5_K_BLOCK_ELEMS: usize = 256;
+
+/// Q6_K block: 210 bytes for 256 elements.
+pub const Q6_K_BLOCK_BYTES: usize = 210;
+pub const Q6_K_BLOCK_ELEMS: usize = 256;
 
 /// Decode a raw byte slice according to the GGUF tensor description.
 ///
@@ -138,6 +156,42 @@ fn decode(
         }
         let mut data = vec![0.0f32; n_elems];
         barellm_core::quant::iq4_nl::dequantize_row_iq4_nl(&mut data, &bytes[..expected_len], n_elems);
+        return Ok(Tensor::from_vec(shape, data));
+    }
+
+    // Q8_0 is block-serialized (34 bytes per 32-element block: 2 bytes scale + 32 bytes int8 quants).
+    if ggml_type == GGML_Q8_0 {
+        let n_blocks = n_elems.div_ceil(Q8_0_BLOCK_ELEMS);
+        let expected_len = n_blocks * Q8_0_BLOCK_BYTES;
+        if bytes.len() < expected_len {
+            return Err(ReaderError::TooShort);
+        }
+        let mut data = vec![0.0f32; n_elems];
+        barellm_core::quant::q8_0::dequantize_row_q8_0(&mut data, &bytes[..expected_len], n_elems);
+        return Ok(Tensor::from_vec(shape, data));
+    }
+
+    // Q5_K is block-serialized (176 bytes per 256-element block).
+    if ggml_type == GGML_Q5_K {
+        let n_blocks = n_elems.div_ceil(Q5_K_BLOCK_ELEMS);
+        let expected_len = n_blocks * Q5_K_BLOCK_BYTES;
+        if bytes.len() < expected_len {
+            return Err(ReaderError::TooShort);
+        }
+        let mut data = vec![0.0f32; n_elems];
+        barellm_core::quant::q8_0::dequantize_row_q5_k(&mut data, &bytes[..expected_len], n_elems);
+        return Ok(Tensor::from_vec(shape, data));
+    }
+
+    // Q6_K is block-serialized (210 bytes per 256-element block).
+    if ggml_type == GGML_Q6_K {
+        let n_blocks = n_elems.div_ceil(Q6_K_BLOCK_ELEMS);
+        let expected_len = n_blocks * Q6_K_BLOCK_BYTES;
+        if bytes.len() < expected_len {
+            return Err(ReaderError::TooShort);
+        }
+        let mut data = vec![0.0f32; n_elems];
+        barellm_core::quant::q8_0::dequantize_row_q6_k(&mut data, &bytes[..expected_len], n_elems);
         return Ok(Tensor::from_vec(shape, data));
     }
 

@@ -8,3 +8,4 @@ pub mod iq2_xxs;
 pub mod iq4_nl;
 pub mod nvfp4;
 pub mod q4_k;
+pub mod q8_0;
