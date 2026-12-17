@@ -68,26 +68,34 @@ impl std::error::Error for DecodeError {}
 
 pub type Result<T> = std::result::Result<T, DecodeError>;
 
-/// One trunk block's MoE expert weights, as borrowed slices (mirrors how the
-/// CPU graph chunks `gate_exps`/`up_exps`/`down_exps`). The decode driver
-/// obtains these from an [`ExpertProvider`] per block; in the VRAM-streaming
-/// design they come from an expert cache, here they are plain slices so the
-/// parity path stays independent of residency.
+/// One trunk block's MoE routed expert weights, as borrowed slices (mirrors
+/// how the CPU graph chunks `gate_exps`/`up_exps`/`down_exps`). The decode
+/// driver obtains these from an [`ExpertProvider`] per block; in the
+/// VRAM/host-RAM-streaming design they come from an expert cache, here they
+/// are plain slices so the parity path stays independent of residency.
+///
+/// The *shared* expert is NOT here: its weights (`sh_gate`/`sh_up`/`sh_down`/
+/// `ffn_gate_inp_shexp`) are per-block (loaded by `load_block`, not streamed),
+/// so the decode loop applies the shared-expert add straight from `blk`.
 pub struct BlockExperts<'a> {
     /// Routed experts indexed by expert id; `None` = not resident/fetched.
     /// Each `Some` holds `(gate, up, down)` row-major slices.
     pub routed: Vec<Option<(&'a [f32], &'a [f32], &'a [f32])>>,
-    /// Optional shared expert `(gate, up, down, score)`, or `None`.
-    pub shared: Option<(&'a [f32], &'a [f32], &'a [f32], &'a [f32])>,
 }
 
-/// Supplies a block's expert weights for the decode forward. The production
-/// implementation pages experts from a VRAM-backed cache (cold-miss from disk);
-/// the parity test supplies synthetic slices. The returned bundle borrows the
-/// provider (the weights live as long as the cache), so `&self` suffices.
+/// Supplies a block's expert weights for the decode forward. The router's
+/// top-k `ids` are passed in so the provider can fetch exactly those experts
+/// (VRAM/host-RAM cache, cold-miss from disk) instead of materializing all
+/// 256. `&mut self` lets the provider lazily fetch + cache cold misses; the
+/// returned bundle borrows the provider and is consumed within the trunk-loop
+/// iteration (before the next `experts` call), so the borrow checker is happy.
+/// The production implementation pages experts from a
+/// [`GgufExpertSource`](crate::expert_source::GgufExpertSource) cold-miss path;
+/// the parity test supplies pre-built slices.
 pub trait ExpertProvider {
-    /// Return the expert bundle for trunk block `bid`.
-    fn experts(&self, bid: usize) -> Result<BlockExperts<'_>>;
+    /// Return the expert bundle for trunk block `bid`, ensuring the routed
+    /// experts `ids` are available (fetching cold misses).
+    fn experts(&mut self, bid: usize, ids: &[usize]) -> Result<BlockExperts<'_>>;
 }
 
 /// Resident GPU kernel set for the decode mirror. Build once, reuse per token.
@@ -150,7 +158,7 @@ pub fn decode_token_gpu<EP>(
     ple_rows: &dyn PleRowSource,
     state: &mut DecodeState,
     token: u32,
-    experts: &EP,
+    experts: &mut EP,
 ) -> Result<Vec<f32>>
 where
     EP: ExpertProvider,
@@ -309,8 +317,9 @@ where
         // tie handling; the heavy expert mat-vec runs on GPU.
         let (ids, weights) = router_topk(&logits_router, cfg.top_k, None, 1.0);
 
-        // Gather this block's experts + run the routed forward on GPU.
-        let bundle = experts.experts(bid)?;
+        // Gather this block's routed experts (fetching the router's top-k cold
+        // misses) + run the routed forward on GPU.
+        let bundle = experts.experts(bid, &ids)?;
         let expert_refs: Vec<Option<Expert<'_>>> = bundle
             .routed
             .iter()
@@ -324,17 +333,37 @@ where
             .collect();
         let mut ffn_out = moe_forward_gpu(&gpu.moe, &ffn_mix.mixed, &expert_refs, &ids, &weights)?;
 
-        // Shared expert add (matches the CPU moe_forward tail):
-        // out += sigmoid(score·x) · shared_ffn(x). One scalar gate + one expert
-        // FFN per token; kept on the CPU reference for parity (negligible).
-        if let Some((sg, su, sd, score)) = bundle.shared {
+        // Shared expert add (matches the CPU moe_forward tail): its weights are
+        // per-block (loaded by load_block, not streamed), so pull them straight
+        // from `blk`. out += sigmoid(score·x) · shared_ffn(x). One scalar gate +
+        // one expert FFN per token; kept on the CPU reference for parity
+        // (negligible). Guarded by non-empty, exactly as the CPU graph does.
+        if !blk.sh_gate.is_empty()
+            && !blk.sh_up.is_empty()
+            && !blk.sh_down.is_empty()
+            && !blk.ffn_gate_inp_shexp.is_empty()
+        {
             let n_embd = dim;
-            let n_ff = sg.len() / n_embd;
+            let n_ff = blk.sh_gate.len() / n_embd;
             let mut dot = [0.0f32; 1];
-            barellm_core::ops::matmul::matvec_f32(score, 1, n_embd, &ffn_mix.mixed, &mut dot);
+            barellm_core::ops::matmul::matvec_f32(
+                &blk.ffn_gate_inp_shexp,
+                1,
+                n_embd,
+                &ffn_mix.mixed,
+                &mut dot,
+            );
             let s = barellm_core::ops::act::sigmoid(dot[0]);
             let mut e2 = vec![0.0f32; n_embd];
-            barellm_core::ops::moe::expert_ffn(&mut e2, &ffn_mix.mixed, sg, su, sd, n_embd, n_ff);
+            barellm_core::ops::moe::expert_ffn(
+                &mut e2,
+                &ffn_mix.mixed,
+                &blk.sh_gate,
+                &blk.sh_up,
+                &blk.sh_down,
+                n_embd,
+                n_ff,
+            );
             for i in 0..n_embd {
                 ffn_out[i] += s * e2[i];
             }
@@ -886,7 +915,7 @@ mod tests {
         blocks: Vec<BlockWeights>,
     }
     impl ExpertProvider for SliceExperts {
-        fn experts(&self, bid: usize) -> Result<BlockExperts<'_>> {
+        fn experts(&mut self, bid: usize, _ids: &[usize]) -> Result<BlockExperts<'_>> {
             let blk = &self.blocks[bid];
             let ne = 2048; // n_embd
             let nff = 16; // n_ff_expert
@@ -898,17 +927,7 @@ mod tests {
                     Some((g, u, d))
                 })
                 .collect();
-            let shared = if blk.sh_gate.is_empty() {
-                None
-            } else {
-                Some((
-                    &blk.sh_gate[..],
-                    &blk.sh_up[..],
-                    &blk.sh_down[..],
-                    &blk.ffn_gate_inp_shexp[..],
-                ))
-            };
-            Ok(BlockExperts { routed, shared })
+            Ok(BlockExperts { routed })
         }
     }
 
@@ -962,7 +981,7 @@ mod tests {
         // --- GPU mirror ---
         let mut gpu_state = DecodeState::new(&cfg, &ple);
         let gpu_blocks = blocks.clone();
-        let provider = SliceExperts {
+        let mut provider = SliceExperts {
             blocks: gpu_blocks.clone(),
         };
         let gpu_logits = decode_token_gpu(
@@ -974,7 +993,7 @@ mod tests {
             &ple_rows,
             &mut gpu_state,
             token,
-            &provider,
+            &mut provider,
         )
         .expect("gpu decode");
 

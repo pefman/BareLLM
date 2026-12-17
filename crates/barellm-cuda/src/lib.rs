@@ -25,6 +25,7 @@
 pub mod composites;
 pub mod decode;
 pub mod device;
+pub mod expert_provider;
 pub mod expert_source;
 pub mod kernels;
 pub mod moe;
@@ -33,6 +34,7 @@ pub mod sys;
 
 pub use decode::{BlockExperts, DecodeError, DecodeGpu, ExpertProvider, decode_token_gpu};
 pub use device::{Cuda, CudaError, DeviceBuf, Stream};
+pub use expert_provider::StreamingExpertProvider;
 pub use expert_source::GgufExpertSource;
 pub use kernels::{Kernel, ARCH_BLACKWELL_5080};
 pub use moe_forward::{Expert, MoeKernels, moe_forward_gpu};

@@ -18,6 +18,17 @@ barellm-gguf.workspace = true
 # helpers); keep them declared so the dependency graph is ready.
 barellm-tok.workspace = true
 barellm-hf.workspace = true
+# GPU decode mirror (`--gpu`). Optional so the default build stays truly
+# offline / toolkit-free: barellm-cuda's build.rs needs the CUDA toolkit to
+# emit `-lcudart`/`-lcuda` link flags, which a CPU-only host will not have.
+# Enable with `--features gpu` (this dev box has CUDA 13.5 under /opt/cuda).
+barellm-cuda = { path = "../barellm-cuda", optional = true }
+
+[features]
+default = []
+# Pull in the GPU decode path (barellm-cuda). Off by default so a plain
+# `cargo build`/`cargo test --workspace` needs no CUDA toolkit.
+gpu = ["dep:barellm-cuda"]
 
 [lints]
 workspace = true

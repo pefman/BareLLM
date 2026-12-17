@@ -54,6 +54,7 @@ use barellm_core::model::loader::{
     mirror_hc_gamma, BlockWeights, KvProvider, LoadError, ModelConfig, PleConfig, PleRowSource,
     Result, TopWeights,
 };
+use barellm_core::quant::q4_k::{Q4_K_BLOCK_BYTES, QK_K, dequantize_row_q4_k};
 
 use super::decode::decode_tensor;
 use super::kvfile::KvFile;
@@ -267,14 +268,18 @@ fn block_gamma(
 /// GDN and PLE — `expected_block_tensor_names` lists 27 tensors for it).
 ///
 /// Runs `blk.validate(cfg, bid)` (+ `validate_ple` for PLE blocks) before
-/// returning; errors are named `blk.{bid}.<field>`.
+/// returning; errors are named `blk.{bid}.<field>`. This is the **eager**
+/// loader: it reads the routed-expert tensors into the block (the CPU decode
+/// path has no expert cache, so the full block must be resident). Use
+/// [`load_block_streaming`] for the GPU path that pages experts on demand.
 pub fn load_block(
     lazy: &LazyGguf,
     cfg: &ModelConfig,
     ple: &PleConfig,
     bid: usize,
 ) -> Result<BlockWeights> {
-    load_block_inner(lazy, cfg, ple, bid, false)
+    // include_experts = true: the eager CPU path needs gate/up/down resident.
+    load_block_inner(lazy, cfg, ple, bid, true)
 }
 
 /// Shared block loader. When `include_experts` is `true` the big routed-expert
@@ -380,7 +385,16 @@ fn load_block_inner(
         blk.nextn_hnorm = Some(block_gamma(lazy, cfg, bid, "nextn.hnorm.weight", true)?);
     }
 
-    blk.validate(cfg, bid)?;
+    // Validate according to whether experts were loaded: the full
+    // `validate` requires gate/up/down resident, so it only applies when
+    // `include_experts` is true. The streaming path omits them and must use
+    // `validate_streaming` (which skips the routed-expert length checks but
+    // still checks attention/router/shared-expert/layer-family structure).
+    if include_experts {
+        blk.validate(cfg, bid)?;
+    } else {
+        blk.validate_streaming(cfg, bid)?;
+    }
     Ok(blk)
 }
 
@@ -395,9 +409,11 @@ fn load_block_inner(
 /// expert on demand via [`load_expert`] + the VRAM [`ExpertCache`], so only the
 /// TOP_K active experts are ever in host RAM at once.
 ///
-/// `blk.validate(cfg, bid)` is *not* called here: the expert tensors are
-/// intentionally empty, and the expert-presence check happens against the
-/// on-demand fetch path instead.
+/// `blk.validate_streaming(cfg, bid)` is run (inside [`load_block_inner`],
+/// since `include_experts` is false): it skips the routed-expert length checks
+/// (those tensors are intentionally empty) but still validates attention,
+/// router, shared-expert, and layer-family structure. The expert-presence
+/// check happens against the on-demand fetch path instead.
 pub fn load_block_streaming(
     lazy: &LazyGguf,
     cfg: &ModelConfig,
@@ -405,11 +421,9 @@ pub fn load_block_streaming(
     bid: usize,
 ) -> Result<BlockWeights> {
     // include_experts = false: routed-expert tensors stay empty; the driver
-    // pulls them on demand via `load_expert` + the VRAM cache.
-    let blk = load_block_inner(lazy, cfg, ple, bid, false)?;
-    // Expert tensors are intentionally empty; validate non-expert structure.
-    blk.validate_streaming(cfg, bid)?;
-    Ok(blk)
+    // pulls them on demand via `load_expert` + the VRAM cache. `load_block_inner`
+    // runs `validate_streaming` for us when experts are omitted.
+    load_block_inner(lazy, cfg, ple, bid, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -586,42 +600,77 @@ fn read_expert_matrix(
         .get(name.as_bytes())
         .ok_or_else(|| LoadError::MissingTensor(name.to_string()))?;
 
-    // Only the two unquantized types are supported (decode.rs convention).
-    let elem_size = match t.ggml_type {
-        0 => 4usize, // f32
-        30 => 2usize, // BF16
+    // Bytes occupied by ONE expert's slice, and how to promote it to f32.
+    //
+    // ggml type ids are the canonical `enum ggml_type` (ggml.h:217–247):
+    // f32 = 0, Q4_K = 12, BF16 = 30. Q4_K is block-serialized (144 bytes per
+    // 256-element block); a per-expert slice only starts on a clean block
+    // boundary when `per_expert_elems` is a multiple of QK_K (256). For Qwen4
+    // that holds exactly: gate/up = n_ff*n_embd = 512*2048 = 1_048_576 and
+    // down = n_embd*n_ff = 2048*512 = 1_048_576, both = 4096 whole blocks, so
+    // expert `e`'s bytes begin at `file_offset + e * 4096 * 144`.
+    let (per_expert_bytes, kind) = match t.ggml_type {
+        0 => (per_expert_elems * 4, ExpertKind::F32),
+        30 => (per_expert_elems * 2, ExpertKind::Bf16),
+        12 => {
+            // Q4_K: require per-expert blocks to be whole so the eid offset is
+            // exact; a ragged slice would misalign every later expert.
+            if per_expert_elems % QK_K != 0 {
+                return Err(LoadError::BadTensor {
+                    name: name.to_string(),
+                    detail: format!(
+                        "Q4_K expert slice of {per_expert_elems} elems is not a multiple \
+                         of QK_K ({QK_K}); cannot offset by whole blocks"
+                    ),
+                });
+            }
+            let blocks = per_expert_elems / QK_K;
+            (blocks * Q4_K_BLOCK_BYTES, ExpertKind::Q4_K)
+        }
         other => {
             return Err(LoadError::BadTensor {
                 name: name.to_string(),
-                detail: format!("unsupported ggml type {other} (expected f32/BF16)"),
+                detail: format!("unsupported ggml type {other} (expected f32/Q4_K/BF16)"),
             })
         }
     };
 
-    let per_expert_bytes = per_expert_elems * elem_size;
     let file_offset = t.file_offset + (eid as u64) * (per_expert_bytes as u64);
 
     let mut buf = vec![0u8; per_expert_bytes];
     lazy.read_bytes(t.shard, file_offset, &mut buf)
         .map_err(|e| LoadError::Incomplete(format!("read {name} expert {eid}: {e}")))?;
 
-    // Promote to f32 (BF16 = bits << 16; f32 = LE u32).
+    // Promote to f32 (BF16 = bits << 16; f32 = LE u32; Q4_K = block dequant).
     let mut out = vec![0.0f32; per_expert_elems];
-    match t.ggml_type {
-        0 => {
+    match kind {
+        ExpertKind::F32 => {
             for (i, chunk) in buf.chunks_exact(4).enumerate() {
                 out[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             }
         }
-        30 => {
+        ExpertKind::Bf16 => {
             for (i, chunk) in buf.chunks_exact(2).enumerate() {
                 let bits = u16::from_le_bytes([chunk[0], chunk[1]]) as u32;
                 out[i] = f32::from_bits(bits << 16);
             }
         }
-        _ => unreachable!("ggml_type validated above"),
+        ExpertKind::Q4_K => {
+            dequantize_row_q4_k(&mut out, &buf, per_expert_elems);
+        }
     }
     Ok(out)
+}
+
+/// How to promote one expert's raw bytes to f32 (selected by ggml type).
+/// The quant-variant letter (`Q4_K`) is kept verbatim to mirror the ggml type
+/// name, so the camel-case lint is suppressed (same convention as
+/// `barellm-core::dtype::DType`).
+#[allow(non_camel_case_types)]
+enum ExpertKind {
+    F32,
+    Bf16,
+    Q4_K,
 }
 
 #[cfg(test)]

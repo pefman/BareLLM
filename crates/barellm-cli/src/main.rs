@@ -10,6 +10,8 @@
 //! builds on this entrypoint in a later phase.
 
 mod json;
+mod quantize;
+mod quantize_trunk;
 mod server;
 
 use std::env;
@@ -39,6 +41,13 @@ Commands:
                                        Greedy/temperature decode (CPU reference)
   serve <shard1.gguf> [--host H] [--port P] [--model ID]
                                        OpenAI-compatible /v1 HTTP server
+  quantize <in.gguf> --type q4_k --output <out.gguf> [--skip n1,n2]
+                                       Re-emit a single GGUF with tensors
+                                       re-quantized (Q4_K); owns the artifact
+  quantize-trunk <shard1.gguf> --output <out.gguf> [--skip n1,n2]
+                                       Quantize the 3-shard trunk to a single
+                                       Q4_K GGUF (weight matrices only; embeddings/
+                                       norms/router/bias pass through as BF16/F32)
 
 Options:
   -h, --help       Print this help
@@ -251,15 +260,21 @@ fn tok_cmd(args: &[String]) -> i32 {
 /// `gen --help` usage.
 const GEN_USAGE: &str = "\
 usage: barellm gen <shard1.gguf> <prompt> [--max-tokens N] [--seed N] [--temp T]
+                   [--gpu] [--expert-cache N]
 
   <shard1.gguf>   path to the first GGUF shard (siblings -00002/-00003 are
                   discovered automatically in the same directory)
   <prompt>        prompt text to condition on (greedy if --temp 0, the default)
 
 Options:
-  --max-tokens N  generate at most N tokens (default 32)
-  --seed N        RNG seed for temperature sampling (default 0)
-  --temp T        sampling temperature; 0 = greedy argmax (default 0)
+  --max-tokens N    generate at most N tokens (default 32)
+  --seed N          RNG seed for temperature sampling (default 0)
+  --temp T          sampling temperature; 0 = greedy argmax (default 0)
+  --gpu             decode on the GPU (barellm-cuda mirror; needs --features gpu
+                    and an NVIDIA driver). Experts stream from disk into a
+                    host-RAM LRU cache; the CPU path stays the parity golden.
+  --expert-cache N  max MoE experts held resident in the --gpu LRU cache
+                    (default 64). Cold misses re-fetch from the GGUF shards.
 ";
 
 /// Expand a shard-1 path to the full ordered shard set by scanning the
@@ -374,10 +389,153 @@ pub(crate) fn sample_next(logits: &[f32], temp: f32, seed: &mut u64) -> u32 {
     (weights.len() - 1) as u32
 }
 
+/// A backend that can advance the decode state one token and produce the
+/// next-token logits. Two implementations exist: [`CpuDecoder`] (the golden
+/// reference, always available) and, under the `gpu` feature, [`GpuDecoder`]
+/// (the [`barellm_cuda::decode`] mirror). Both share the same streaming
+/// `load_block` contract and the same [`DecodeState`], so the prefill + sample
+/// loop in [`run_decode`] is identical across backends — only the per-token
+/// forward differs. This keeps the CPU and GPU paths numerically comparable
+/// (plan §9: GPU must match the CPU reference) and avoids duplicating the
+/// decode loop between `gen` and `serve`.
+trait Decoder {
+    /// Advance `state` by feeding `token`, returning the successor logits
+    /// `[vocab_size]`. Maps backend errors to a printable string.
+    fn decode(&mut self, state: &mut barellm_core::model::graph::DecodeState, token: u32)
+        -> std::result::Result<Vec<f32>, String>;
+}
+
+/// CPU reference decoder: a thin wrapper over
+/// [`barellm_core::model::graph::decode_token`], the parity golden.
+struct CpuDecoder<'a> {
+    config: &'a barellm_core::model::loader::ModelConfig,
+    ple: &'a barellm_core::model::loader::PleConfig,
+    top: &'a barellm_core::model::loader::TopWeights,
+    load_block: &'a mut dyn FnMut(usize) -> std::result::Result<
+        barellm_core::model::loader::BlockWeights,
+        barellm_core::model::graph::GraphError,
+    >,
+    ple_rows: &'a dyn barellm_core::model::loader::PleRowSource,
+}
+
+impl<'a> Decoder for CpuDecoder<'a> {
+    fn decode(
+        &mut self,
+        state: &mut barellm_core::model::graph::DecodeState,
+        token: u32,
+    ) -> std::result::Result<Vec<f32>, String> {
+        barellm_core::model::graph::decode_token(
+            self.config,
+            self.ple,
+            self.top,
+            &mut *self.load_block,
+            self.ple_rows,
+            state,
+            token,
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// GPU decode mirror: drives [`barellm_cuda::decode_token_gpu`] with a
+/// [`StreamingExpertProvider`] that pages MoE experts from the GGUF shards
+/// into a bounded host-RAM LRU cache. Only compiled under the `gpu` feature
+/// (the crate is an optional dependency, so without it this type does not
+/// exist and `--gpu` is rejected at parse time).
+#[cfg(feature = "gpu")]
+struct GpuDecoder<'a> {
+    gpu: barellm_cuda::DecodeGpu,
+    config: &'a barellm_core::model::loader::ModelConfig,
+    ple: &'a barellm_core::model::loader::PleConfig,
+    top: &'a barellm_core::model::loader::TopWeights,
+    /// Block loader typed to the GPU mirror's error (`DecodeError`); the shared
+    /// `GraphError`-returning loader is adapted into this at construction.
+    load_block: &'a mut dyn FnMut(usize) -> std::result::Result<
+        barellm_core::model::loader::BlockWeights,
+        barellm_cuda::DecodeError,
+    >,
+    ple_rows: &'a dyn barellm_core::model::loader::PleRowSource,
+    experts: barellm_cuda::StreamingExpertProvider<'a>,
+}
+
+#[cfg(feature = "gpu")]
+impl<'a> Decoder for GpuDecoder<'a> {
+    fn decode(
+        &mut self,
+        state: &mut barellm_core::model::graph::DecodeState,
+        token: u32,
+    ) -> std::result::Result<Vec<f32>, String> {
+        // The GPU mirror takes its own error type; fold it into a String so the
+        // shared loop treats both backends identically.
+        barellm_cuda::decode_token_gpu(
+            &self.gpu,
+            self.config,
+            self.ple,
+            self.top,
+            &mut *self.load_block,
+            self.ple_rows,
+            state,
+            token,
+            &mut self.experts,
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// Run the prefill + greedy/temperature sample loop against any [`Decoder`],
+/// streaming each produced token's text to stdout via an optional writer
+/// closure. Shared by `gen` (prints as it goes) and — for parity — any future
+/// GPU-backed caller. Returns `Err(msg)` on the first decode failure.
+///
+/// The loop shape mirrors the original CPU `gen_cmd` exactly: feed every prompt
+/// token except the last to advance state, decode the last token to seed the
+/// logits, then sample → emit → advance, `max_tokens` times.
+fn run_decode<D: Decoder>(
+    decoder: &mut D,
+    prompt_ids: &[i32],
+    vocab: &Vocab,
+    state: &mut barellm_core::model::graph::DecodeState,
+    max_tokens: usize,
+    temp: f32,
+    seed: u64,
+    mut emit: impl FnMut(&str),
+) -> std::result::Result<(), String> {
+    use std::io::Write;
+    // Prefill: every prompt token except the last advances the state; the last
+    // token's logits seed generation.
+    for &id in prompt_ids.iter().take(prompt_ids.len().saturating_sub(1)) {
+        if id < 0 {
+            continue;
+        }
+        decoder.decode(state, id as u32).map_err(|e| {
+            format!("prompt decode failed: {e}")
+        })?;
+    }
+
+    // Decode the final prompt token to obtain the next-token logits.
+    let last_id = prompt_ids[prompt_ids.len() - 1].max(0) as u32;
+    let mut last_logits = decoder
+        .decode(state, last_id)
+        .map_err(|e| format!("seed decode failed: {e}"))?;
+
+    let mut rng = if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed };
+    for _ in 0..max_tokens {
+        let next = sample_next(&last_logits, temp, &mut rng);
+        // Decode this token to text and stream it out.
+        emit(&vocab.decode(&[next as i32]));
+        // Advance the state with the sampled token to get the next logits.
+        last_logits = decoder.decode(state, next).map_err(|e| format!("decode failed: {e}"))?;
+    }
+    let _ = std::io::stdout().flush();
+    Ok(())
+}
+
 /// `gen <shard1.gguf> <prompt> [--max-tokens N] [--seed N] [--temp T]` —
-/// the CPU reference generation loop. Loads the shard set, tokenizes the
-/// prompt, seeds the decode state, and loops `decode_token` → sample →
-/// append, decoding each produced token back to text as it is generated.
+/// the generation loop. Loads the shard set, tokenizes the prompt, seeds the
+/// decode state, and loops `decode_token` → sample → append, decoding each
+/// produced token back to text as it is generated. With `--gpu` the forward
+/// pass runs on the GPU mirror (experts streamed from disk); otherwise the CPU
+/// reference is used.
 fn gen_cmd(args: &[String]) -> i32 {
     // Parse args: <shard1> <prompt...> [flags]. Flags may be interleaved; the
     // prompt is the maximal run of non-flag args after shard1.
@@ -390,6 +548,8 @@ fn gen_cmd(args: &[String]) -> i32 {
     let mut max_tokens: usize = 32;
     let mut seed: u64 = 0;
     let mut temp: f32 = 0.0;
+    let mut use_gpu = false;
+    let mut expert_cache: usize = 64;
     let mut prompt_parts: Vec<&str> = Vec::new();
 
     let mut i = 0;
@@ -425,6 +585,28 @@ fn gen_cmd(args: &[String]) -> i32 {
                 }
                 i += 2;
             }
+            // GPU decode mirror. Requires the `gpu` cargo feature; without it
+            // the barellm-cuda crate is not even compiled, so say so clearly.
+            "--gpu" => {
+                if cfg!(feature = "gpu") {
+                    use_gpu = true;
+                } else {
+                    eprintln!("barellm gen: --gpu needs the 'gpu' build feature");
+                    eprintln!("  rebuild with: cargo build --release --features gpu");
+                    return 1;
+                }
+                i += 1;
+            }
+            "--expert-cache" => {
+                match rest.get(i + 1).and_then(|s| s.parse().ok()) {
+                    Some(n) => expert_cache = n,
+                    None => {
+                        eprintln!("barellm gen: --expert-cache needs a number");
+                        return 1;
+                    }
+                }
+                i += 2;
+            }
             "-h" | "--help" => {
                 print!("{GEN_USAGE}");
                 return 0;
@@ -447,6 +629,12 @@ fn gen_cmd(args: &[String]) -> i32 {
         return 1;
     }
     let prompt = prompt_parts.join(" ");
+
+    // `--gpu`/`--expert-cache` are only consumed by the GPU decode branch. In a
+    // build without the `gpu` feature those vars are dead (the flag errors out
+    // at parse time), so silence the unused warnings without changing behavior.
+    #[cfg(not(feature = "gpu"))]
+    let _ = (use_gpu, expert_cache);
 
     // Discover the shard set and load the model.
     let shards = discover_shards(shard1);
@@ -474,15 +662,15 @@ fn gen_cmd(args: &[String]) -> i32 {
     }
 
     // Streaming decode: do NOT preload the trunk. The full model is ~120 GB
-    // (BF16) and does not fit in host RAM, so `decode_token` calls a driver
+    // (BF16) and does not fit in host RAM, so the decoder calls a driver
     // closure that loads one block from disk, uses it, and drops it before the
     // next — keeping only ~one block (~3 GB) + the eager top weights resident.
     let mut state = barellm_core::model::graph::DecodeState::new(&model.config, &model.ple);
     let ple_rows = model.ple_rows();
 
-    // The on-demand block loader handed to decode_token. It borrows the loaded
+    // The on-demand block loader handed to the decoder. It borrows the loaded
     // model immutably (load_block takes &self); each trunk iteration drops the
-    // returned BlockWeights, so memory stays bounded. decode_token's error type
+    // returned BlockWeights, so memory stays bounded. The decoder's error type
     // is core's GraphError, so a disk load failure is mapped into it.
     let mut load_block = |bid: usize| -> Result<
         barellm_core::model::loader::BlockWeights,
@@ -495,76 +683,158 @@ fn gen_cmd(args: &[String]) -> i32 {
         })
     };
 
-    // Prefill: feed every prompt token except the last through the graph to
-    // advance the state; the last token's logits seed generation (decoding it
-    // yields the successor distribution).
-    for &id in prompt_ids.iter().take(prompt_ids.len().saturating_sub(1)) {
-        if id < 0 {
-            continue;
-        }
-        if let Err(e) = barellm_core::model::graph::decode_token(
-            &model.config,
-            &model.ple,
-            &model.top,
-            &mut load_block,
-            &ple_rows,
-            &mut state,
-            id as u32,
-        ) {
-            eprintln!("barellm gen: prompt decode failed: {e}");
-            return 1;
-        }
-    }
-
-    // Decode the final prompt token to obtain the next-token logits.
-    let last_id = prompt_ids[prompt_ids.len() - 1].max(0) as u32;
-    let mut last_logits = match barellm_core::model::graph::decode_token(
-        &model.config,
-        &model.ple,
-        &model.top,
-        &mut load_block,
-        &ple_rows,
-        &mut state,
-        last_id,
-    ) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("barellm gen: seed decode failed: {e}");
-            return 1;
-        }
-    };
-
     // Print the prompt echo, then stream generated tokens.
     use std::io::Write;
     print!("{prompt}");
     std::io::stdout().flush().ok();
 
-    let mut rng = if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed };
-    for _ in 0..max_tokens {
-        let next = sample_next(&last_logits, temp, &mut rng);
-        // Decode this token to text and stream it out.
-        let text = vocab.decode(&[next as i32]);
-        print!("{text}");
-        std::io::stdout().flush().ok();
-        // Advance the state with the sampled token to get the next logits.
-        match barellm_core::model::graph::decode_token(
-            &model.config,
-            &model.ple,
-            &model.top,
-            &mut load_block,
-            &ple_rows,
-            &mut state,
-            next,
+    // Build the backend decoder and run the shared prefill + sample loop. The
+    // GPU path streams MoE experts from the shards into a bounded host-RAM LRU
+    // cache; the CPU path is the parity golden. Both share `run_decode`.
+    #[cfg(feature = "gpu")]
+    let decode_result = if use_gpu {
+        // Bring up the CUDA context + compile/load the kernel set once. The
+        // arch string targets Blackwell (RTX 5080 dev / 5090 target, both
+        // compute_120); block_dim 256 matches the parity-tested kernel config.
+        if let Err(e) = barellm_cuda::Cuda::init() {
+            eprintln!("barellm gen: CUDA init failed: {e}");
+            return 1;
+        }
+        let gpu = match barellm_cuda::DecodeGpu::new(
+            barellm_cuda::ARCH_BLACKWELL_5080,
+            256,
         ) {
-            Ok(l) => last_logits = l,
+            Ok(g) => g,
             Err(e) => {
-                eprintln!("\nbarellm gen: decode failed: {e}");
+                eprintln!("barellm gen: GPU kernel load failed: {e}");
                 return 1;
             }
+        };
+        let experts =
+            barellm_cuda::StreamingExpertProvider::new(&model.lazy, &model.config, expert_cache);
+        // Adapt the shared GraphError-returning block loader into the GPU
+        // mirror's DecodeError type (DecodeError: From<GraphError>). The wrapper
+        // borrows `load_block` mutably; it lives only for this branch.
+        let mut gpu_load_block = |bid: usize| -> std::result::Result<
+            barellm_core::model::loader::BlockWeights,
+            barellm_cuda::DecodeError,
+        > {
+            // EXPERT-STREAMING path: use the streaming loader (routed-expert
+            // tensors omitted; StreamingExpertProvider pages just the TOP_K
+            // active experts into the bounded host-RAM LRU). The eager
+            // `model.load_block` would pull all 256 experts (~3 GB/block) into
+            // host RAM for every one of the 41 trunk blocks per token, which
+            // defeats streaming and stalls on disk IO.
+            model
+                .load_block_streaming(bid)
+                .map_err(|e| {
+                    barellm_cuda::DecodeError::from(
+                        barellm_core::model::graph::GraphError::Other(format!(
+                            "block {bid} streaming load failed: {e}"
+                        )),
+                    )
+                })
+        };
+        let mut decoder = GpuDecoder {
+            gpu,
+            config: &model.config,
+            ple: &model.ple,
+            top: &model.top,
+            load_block: &mut gpu_load_block,
+            ple_rows: &ple_rows,
+            experts,
+        };
+        run_decode(
+            &mut decoder,
+            &prompt_ids,
+            &vocab,
+            &mut state,
+            max_tokens,
+            temp,
+            seed,
+            |text| {
+                print!("{text}");
+                std::io::stdout().flush().ok();
+            },
+        )
+    } else {
+        run_cpu_decode(
+            &model,
+            &mut load_block,
+            &ple_rows,
+            &prompt_ids,
+            &vocab,
+            &mut state,
+            max_tokens,
+            temp,
+            seed,
+        )
+    };
+
+    #[cfg(not(feature = "gpu"))]
+    let decode_result = run_cpu_decode(
+        &model,
+        &mut load_block,
+        &ple_rows,
+        &prompt_ids,
+        &vocab,
+        &mut state,
+        max_tokens,
+        temp,
+        seed,
+    );
+
+    match decode_result {
+        Ok(()) => {
+            println!();
+            0
+        }
+        Err(e) => {
+            eprintln!("\nbarellm gen: {e}");
+            1
         }
     }
-    println!();
-    0
+}
+
+/// Run the shared decode loop on the CPU reference backend. Extracted so the
+/// `--gpu` branch (only compiled under the `gpu` feature) and the default
+/// build share one code path; the `gpu` build calls this for `--gpu`-off runs.
+#[allow(clippy::too_many_arguments)]
+fn run_cpu_decode(
+    model: &barellm_gguf::loader::LoadedModel,
+    load_block: &mut dyn FnMut(usize) -> std::result::Result<
+        barellm_core::model::loader::BlockWeights,
+        barellm_core::model::graph::GraphError,
+    >,
+    ple_rows: &dyn barellm_core::model::loader::PleRowSource,
+    prompt_ids: &[i32],
+    vocab: &Vocab,
+    state: &mut barellm_core::model::graph::DecodeState,
+    max_tokens: usize,
+    temp: f32,
+    seed: u64,
+) -> std::result::Result<(), String> {
+    let mut decoder = CpuDecoder {
+        config: &model.config,
+        ple: &model.ple,
+        top: &model.top,
+        load_block,
+        ple_rows,
+    };
+    run_decode(
+        &mut decoder,
+        prompt_ids,
+        vocab,
+        state,
+        max_tokens,
+        temp,
+        seed,
+        |text| {
+            use std::io::Write;
+            print!("{text}");
+            std::io::stdout().flush().ok();
+        },
+    )
 }
 
 /// `serve --help` usage.
@@ -858,6 +1128,8 @@ pub fn run(args: &[String]) -> i32 {
         Some("tok") => tok_cmd(&args[1..]),
         Some("gen") => gen_cmd(&args[1..]),
         Some("serve") => serve_cmd(&args[1..]),
+        Some("quantize") => quantize::quantize_cmd(&args[1..]),
+        Some("quantize-trunk") => quantize_trunk::quantize_trunk_cmd(&args[1..]),
         Some(arg) if arg.starts_with('-') => {
             eprintln!("barellm: unknown option '{arg}' (try --help)");
             eprint!("{HELP}");

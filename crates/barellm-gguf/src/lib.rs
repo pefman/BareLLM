@@ -16,6 +16,7 @@ pub mod loader;
 pub mod name_map;
 pub mod reader;
 pub mod shards;
+pub mod writer;
 
 /// Little-endian magic word `"GGUF"` as a `u32`.
 pub const GGUF_MAGIC: u32 = 0x4655_4747;
