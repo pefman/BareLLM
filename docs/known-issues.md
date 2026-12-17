@@ -1,5 +1,38 @@
 # Known Issues
 
+## GPU Decode Produces Garbled Output (2026-12-17)
+
+**Status**: Both BF16 and NVFP4 models produce incoherent/repetitive output on GPU decode.
+
+**Symptoms**:
+- BF16 "The capital of France is" → "答1" (nonsensical)
+- BF16 "Hello, my name is" → "MP cong standards standards standards surveyed回答ork" (repetitive garbage)
+- NVFP4 "Hello world" → " sensetung bare" (garbled)
+- Greedy decoding (temp=0) produces same garbled output
+
+**What works**:
+- Model loads successfully (3 shards, ~113 GB BF16)
+- GPU kernels initialize and run
+- VRAM fills correctly (~8.5 GB peak with `--vram-experts`)
+- Decode completes without errors/crashes
+- Tokens are generated (just not coherent text)
+
+**Likely causes**:
+1. **Decode graph bug** — state update, position tracking, or expert routing may be wrong
+2. **Incomplete GPU mirror** — GPU decode may be missing correctness validation vs CPU golden
+3. **Tokenizer mismatch** — encoding/decoding might not round-trip correctly
+4. **Sampling logic** — despite temp=0 greedy test, sampling might be broken
+
+**Next steps**:
+1. Check if CPU decode (slow but functional) produces better output — would isolate GPU-specific vs model-wide
+2. Verify tokenizer round-trip (`barellm tok encode/decode`)
+3. Add debug logging to compare GPU decode state vs expected
+4. Review the GPU decode mirror implementation against llama.cpp reference
+
+**Impact**: GPU decode infrastructure works (kernels, VRAM residency, expert streaming) but output quality is unusable.
+
+---
+
 ## CPU Reference Decode Path is Extremely Slow (2026-12-17)
 
 **Status**: CPU decode (`barellm gen` without `--gpu`) is functional but **extremely slow** (~2.5 minutes per token on dev hardware).
