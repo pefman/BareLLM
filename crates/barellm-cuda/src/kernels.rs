@@ -587,6 +587,67 @@ pub fn gpu_matvec_f32(
     Ok(y)
 }
 
+/// Matvec with a **device-resident** weight matrix `A` (already on the GPU) and
+/// a host activation vector `x`. This is the VRAM-residency variant of
+/// [`gpu_matvec_f32`]: the big weight tensor (`A`, e.g. a routed expert's
+/// gate/up/down) stays in VRAM across tokens (held by the caller, e.g. the
+/// [`ExpertCache`](crate::moe::ExpertCache)), so we skip the per-call
+/// `cudaMalloc` + H2D upload of `A` that the host-slice version does. Only the
+/// small activation `x` (length `k`) is staged to the device each call, and the
+/// result `y` is downloaded.
+///
+/// Uses the SAME [`MATVEC_KERNEL_SRC`] `matvec_f32` kernel (bit-exact, ascending-k
+/// serial accumulation), so parity with the CPU golden is unchanged — only the
+/// weight's residence differs. `a_ptr` must point at `m * k` contiguous f32 on
+/// the device.
+pub fn gpu_matvec_f32_dev(
+    kernel: &Kernel,
+    a_ptr: CUdeviceptr,
+    m: usize,
+    k: usize,
+    x: &[f32],
+    block_dim: u32,
+) -> Result<Vec<f32>, CudaError> {
+    assert_eq!(x.len(), k, "gpu_matvec_dev: x length");
+    if m == 0 {
+        return Ok(vec![]);
+    }
+
+    // Stage only the activation (k floats) + the output (m floats); the weight
+    // `a_ptr` is already resident and is passed straight to the kernel.
+    let dx = DeviceBuf::new(k)?;
+    let dy = DeviceBuf::new(m)?;
+    dx.upload(x)?;
+
+    let mut aa: CUdeviceptr = a_ptr;
+    let mut ax: CUdeviceptr = dx.as_ptr();
+    let mut ay: CUdeviceptr = dy.as_ptr();
+    let mut am: i32 = m as i32;
+    let mut ak: i32 = k as i32;
+    let arg_ptrs: [*mut std::ffi::c_void; 5] = [
+        &mut aa as *mut CUdeviceptr as *mut _,
+        &mut ax as *mut CUdeviceptr as *mut _,
+        &mut ay as *mut CUdeviceptr as *mut _,
+        &mut am as *mut i32 as *mut _,
+        &mut ak as *mut i32 as *mut _,
+    ];
+    let grid_x = ((m as u32) + block_dim - 1) / block_dim;
+    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError {
+            code: last,
+            message: "cudaGetLastError after launch".into(),
+            context: "gpu_matvec_f32_dev",
+        });
+    }
+    crate::device::device_sync()?;
+
+    let mut y = vec![0.0f32; m];
+    dy.download(&mut y)?;
+    Ok(y)
+}
+
 /// Row-major matmul kernel source (parity with `matmul_f32`):
 /// `C = A·B` with `A: (m×k)`, `B: (k×n)`, `C: (m×n)`, row-major flat buffers.
 ///
@@ -1935,6 +1996,52 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
 
         // Tier 1: bit-exact parity.
         assert_bit_exact(&gpu_out, &cpu_out, "matvec");
+    }
+
+    /// Parity: the device-resident-weight matvec (`gpu_matvec_f32_dev`) must be
+    /// bit-identical to BOTH the host-slice `gpu_matvec_f32` and the CPU golden.
+    /// This proves the VRAM-residency variant (weight stays on the GPU, only the
+    /// activation is staged) produces the same bytes — the residency change must
+    /// not perturb the arithmetic.
+    #[test]
+    fn gpu_matvec_dev_resident_weight_matches_cpu_golden() {
+        let some_kernel = match matvec_kernel_or_skip() {
+            Some(k) => k,
+            None => return,
+        };
+
+        // Same deterministic LCG as the host-slice test.
+        let m = 512usize;
+        let k = 2048usize;
+        let mut a = Vec::with_capacity(m * k);
+        let mut x = Vec::with_capacity(k);
+        let mut state: u64 = 0xdead_beef_cafe_1234;
+        for _ in 0..(m * k) {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let v = ((state >> 33) as f32) / ((u32::MAX) as f32) * 2.0 - 1.0;
+            a.push(v);
+        }
+        for _ in 0..k {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let v = ((state >> 33) as f32) / ((u32::MAX) as f32) * 2.0 - 1.0;
+            x.push(v);
+        }
+
+        // CPU golden.
+        let mut cpu_out = vec![0.0f32; m];
+        matvec_f32(&a, m, k, &x, &mut cpu_out);
+
+        // Upload the weight to a resident device buffer, then matvec with the
+        // device pointer (the VRAM-residency path).
+        let da = DeviceBuf::new(m * k).expect("resident weight alloc");
+        da.upload(&a).expect("resident weight upload");
+        let dev_out =
+            gpu_matvec_f32_dev(&some_kernel, da.as_ptr(), m, k, &x, 256).expect("gpu matvec dev");
+
+        // Tier 1: bit-exact parity with the CPU golden AND the host-slice GPU.
+        assert_bit_exact(&dev_out, &cpu_out, "matvec_dev");
+        let host_out = gpu_matvec_f32(&some_kernel, &a, m, k, &x, 256).expect("gpu matvec host");
+        assert_bit_exact(&dev_out, &host_out, "matvec_dev_vs_host");
     }
 
     /// Build the matmul kernel, or skip if no GPU is available.

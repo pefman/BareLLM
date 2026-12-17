@@ -24,7 +24,7 @@ use crate::kernels::{
     gpu_matvec_f32, gpu_rmsnorm_1pw, gpu_rmsnorm_plain, gpu_sigmoid, gpu_silu, gpu_softplus,
     gpu_ssm_conv_decode_step,
 };
-use crate::moe_forward::{Expert, MoeKernels, moe_forward_gpu};
+use crate::moe_forward::{Expert, MoeKernels, moe_forward_gpu, moe_forward_gpu_dev};
 use barellm_core::model::graph::{DecodeState, GdnLayerState, GraphError, QsaLayerState};
 use barellm_core::model::loader::{BlockWeights, ModelConfig, PleConfig, PleRowSource, TopWeights};
 use barellm_core::ops::{
@@ -96,6 +96,19 @@ pub trait ExpertProvider {
     /// Return the expert bundle for trunk block `bid`, ensuring the routed
     /// experts `ids` are available (fetching cold misses).
     fn experts(&mut self, bid: usize, ids: &[usize]) -> Result<BlockExperts<'_>>;
+
+    /// MoE input for one token, either host slices or **VRAM-resident device
+    /// pointers** (n_ff/n_embd carried). Default defers to [`experts`] (host
+    /// slices); the VRAM-resident provider overrides it to hand back device
+    /// pointers kept on the GPU across tokens (only the activation shuttles).
+    /// `decode_token_gpu` branches on the variant.
+    fn moe_ready(
+        &mut self,
+        bid: usize,
+        ids: &[usize],
+    ) -> Result<crate::expert_provider::MoEReady<'_>> {
+        Ok(crate::expert_provider::MoEReady::Host(self.experts(bid, ids)?))
+    }
 }
 
 /// Resident GPU kernel set for the decode mirror. Build once, reuse per token.
@@ -318,20 +331,29 @@ where
         let (ids, weights) = router_topk(&logits_router, cfg.top_k, None, 1.0);
 
         // Gather this block's routed experts (fetching the router's top-k cold
-        // misses) + run the routed forward on GPU.
-        let bundle = experts.experts(bid, &ids)?;
-        let expert_refs: Vec<Option<Expert<'_>>> = bundle
-            .routed
-            .iter()
-            .map(|o| {
-                o.map(|(g, u, d)| Expert {
-                    gate: g,
-                    up: u,
-                    down: d,
-                })
-            })
-            .collect();
-        let mut ffn_out = moe_forward_gpu(&gpu.moe, &ffn_mix.mixed, &expert_refs, &ids, &weights)?;
+        // misses or reading VRAM-resident ones) + run the routed forward on GPU.
+        // `moe_ready` yields either host slices (default; uploaded per call) or
+        // device pointers (VRAM-resident; read in place across tokens). Both
+        // path run the same parity kernels, so the arithmetic is identical.
+        let mut ffn_out = match experts.moe_ready(bid, &ids)? {
+            crate::expert_provider::MoEReady::Host(bundle) => {
+                let expert_refs: Vec<Option<Expert<'_>>> = bundle
+                    .routed
+                    .iter()
+                    .map(|o| {
+                        o.map(|(g, u, d)| Expert {
+                            gate: g,
+                            up: u,
+                            down: d,
+                        })
+                    })
+                    .collect();
+                moe_forward_gpu(&gpu.moe, &ffn_mix.mixed, &expert_refs, &ids, &weights)?
+            }
+            crate::expert_provider::MoEReady::Dev(dev_experts) => {
+                moe_forward_gpu_dev(&gpu.moe, &ffn_mix.mixed, &dev_experts, &ids, &weights)?
+            }
+        };
 
         // Shared expert add (matches the CPU moe_forward tail): its weights are
         // per-block (loaded by load_block, not streamed), so pull them straight

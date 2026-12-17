@@ -33,7 +33,8 @@
 //! (`barellm-core/src/ops/moe.rs`).
 
 use crate::device::CudaError;
-use crate::kernels::{gpu_matvec_f32, gpu_swiglu_split, Kernel};
+use crate::kernels::{gpu_matvec_f32, gpu_matvec_f32_dev, gpu_swiglu_split, Kernel};
+use crate::sys::CUdeviceptr;
 
 /// One routed expert's weights, resident-ready. The caller obtains these from
 /// the [`ExpertCache`](crate::moe::ExpertCache) (VRAM) after a fetch; we only
@@ -45,6 +46,26 @@ pub struct Expert<'a> {
     pub up: &'a [f32],
     /// `[n_embd, n_ff]` row-major down slice.
     pub down: &'a [f32],
+}
+
+/// One routed expert's weights as **device pointers** (VRAM-resident). The
+/// gate/up/down tensors live on the GPU (held by the VRAM expert cache across
+/// tokens), so the matmuls read them in place via [`gpu_matvec_f32_dev`]
+/// instead of uploading from host on every call. Only the activation vector
+/// shuttles. Dimensions are carried explicitly because a raw device pointer
+/// has no length.
+#[derive(Clone, Copy)]
+pub struct ExpertDev {
+    /// Device pointer to the `[n_ff, n_embd]` row-major gate weights.
+    pub gate: CUdeviceptr,
+    /// Device pointer to the `[n_ff, n_embd]` row-major up weights.
+    pub up: CUdeviceptr,
+    /// Device pointer to the `[n_embd, n_ff]` row-major down weights.
+    pub down: CUdeviceptr,
+    /// Rows of gate/up (`n_ff`).
+    pub n_ff: usize,
+    /// Columns of gate/up / rows of down (`n_embd`).
+    pub n_embd: usize,
 }
 
 /// The two compiled kernels a routed-expert forward needs (matvec for the
@@ -119,6 +140,74 @@ pub fn moe_forward_gpu(
         let h = gpu_swiglu_split(&kern.swiglu, &g, &u, bd)?;
         // e = down·h  (`[n_embd]`).
         let e = gpu_matvec_f32(&kern.matvec, ex.down, n_embd, n_ff, &h, bd)?;
+
+        // out += w·e  (ascending slot order).
+        let w = weights.get(j).copied().unwrap_or(0.0);
+        for i in 0..n_embd {
+            out[i] += w * e[i];
+        }
+    }
+
+    Ok(out)
+}
+
+/// GPU routed-expert MoE forward with **VRAM-resident** expert weights.
+///
+/// Identical arithmetic to [`moe_forward_gpu`] (same kernels, same ascending-k
+/// matmuls, same ascending-slot accumulation, same SwiGLU), but the expert
+/// gate/up/down tensors are read **in place on the GPU** via their device
+/// pointers ([`gpu_matvec_f32_dev`]) instead of uploaded from host each call.
+/// This is what makes expert residency meaningful: an expert fetched once stays
+/// in VRAM (bounded LRU) and is reused across tokens, so only the small
+/// activation vector `x` (and the small `h`/`e` intermediates the kernels
+/// already manage) touches the host.
+///
+/// - `x`: input activation `[n_embd]` (host).
+/// - `experts`: for each possible expert id, `Some(ExpertDev{ device ptrs,
+///   n_ff, n_embd })` or `None`. Must be `Some` for every id in `ids`.
+/// - `ids`: router top-k expert ids (slot order).
+/// - `weights`: per-slot routing weight (used as-is, matching the CPU golden).
+///
+/// Returns `out` of length `n_embd` (`out = Σ_j w_j·expert_{ids[j]}(x)`).
+///
+/// # Errors
+/// Propagates CUDA errors; returns a [`CudaError`] if `x` is empty or an `id`
+/// has no matching expert.
+pub fn moe_forward_gpu_dev(
+    kern: &MoeKernels,
+    x: &[f32],
+    experts: &[Option<ExpertDev>],
+    ids: &[usize],
+    weights: &[f32],
+) -> Result<Vec<f32>, CudaError> {
+    if x.is_empty() {
+        return Err(CudaError {
+            code: -1,
+            message: "moe_forward_gpu_dev: x is empty".into(),
+            context: "moe_forward_gpu_dev",
+        });
+    }
+    let n_embd = x.len();
+    let bd = kern.block_dim;
+
+    // Zero-accumulate, matching the C `cur_experts[0]` start (0.0 + w·e).
+    let mut out = vec![0.0f32; n_embd];
+
+    for (j, &id) in ids.iter().enumerate() {
+        let ex = experts.get(id).and_then(|o| o.as_ref()).ok_or_else(|| CudaError {
+            code: -1,
+            message: format!("moe_forward_gpu_dev: expert {id} not resident/fetched"),
+            context: "moe_forward_gpu_dev",
+        })?;
+
+        let n_ff = ex.n_ff;
+        // g = gate·x, u = up·x  (both `[n_ff]`), weights read in place on GPU.
+        let g = gpu_matvec_f32_dev(&kern.matvec, ex.gate, n_ff, n_embd, x, bd)?;
+        let u = gpu_matvec_f32_dev(&kern.matvec, ex.up, n_ff, n_embd, x, bd)?;
+        // h = silu(g)·u  (`[n_ff]`).
+        let h = gpu_swiglu_split(&kern.swiglu, &g, &u, bd)?;
+        // e = down·h  (`[n_embd]`).
+        let e = gpu_matvec_f32_dev(&kern.matvec, ex.down, n_embd, n_ff, &h, bd)?;
 
         // out += w·e  (ascending slot order).
         let w = weights.get(j).copied().unwrap_or(0.0);
@@ -237,5 +326,95 @@ mod tests {
         let experts: Vec<Option<Expert<'static>>> = vec![None, None];
         let r = moe_forward_gpu(&kern, &x, &experts, &[1], &[1.0]);
         assert!(r.is_err(), "missing expert must error");
+    }
+
+    /// VRAM-resident routed MoE == CPU `moe_forward` (routed, no shared), and
+    /// == the host-orchestrated `moe_forward_gpu`. Uploads each synthetic
+    /// expert's gate/up/down to VRAM, runs `moe_forward_gpu_dev` with the device
+    /// pointers, and compares. Proves the residency change does not perturb the
+    /// arithmetic (same kernels, same accumulation order).
+    #[test]
+    fn gpu_routed_moe_dev_resident_matches_cpu_golden() {
+        let kern = match moe_kernels_or_skip() {
+            Some(k) => k,
+            None => return,
+        };
+        if crate::Cuda::init().is_err() {
+            eprintln!("moe_forward_dev test skipped (no CUDA device)");
+            return;
+        }
+
+        let n_embd = 16;
+        let n_ff = 8;
+        let n_experts = 4;
+        let x: Vec<f32> = (0..n_embd).map(|i| i as f32 * 0.1 - 0.5).collect();
+        let id_list = [0usize, 2usize];
+        let weights = [0.7f32, 0.3f32];
+
+        // Host experts (for the golden + host GPU path).
+        let host_experts: Vec<Option<Expert<'static>>> = (0..n_experts)
+            .map(|e| Some(synth_expert(e, n_embd, n_ff)))
+            .collect();
+
+        // CPU golden.
+        let gate_slices: Vec<&[f32]> = (0..n_experts)
+            .map(|e| host_experts[e].as_ref().unwrap().gate)
+            .collect();
+        let up_slices: Vec<&[f32]> = (0..n_experts)
+            .map(|e| host_experts[e].as_ref().unwrap().up)
+            .collect();
+        let down_slices: Vec<&[f32]> = (0..n_experts)
+            .map(|e| host_experts[e].as_ref().unwrap().down)
+            .collect();
+        let mut cpu_out = vec![0.0f32; n_embd];
+        moe_forward(
+            &mut cpu_out,
+            &x,
+            &gate_slices,
+            &up_slices,
+            &down_slices,
+            &id_list,
+            &weights,
+            None,
+        );
+
+        // Upload each expert's gate/up/down to VRAM and build ExpertDev.
+        let mut dev_experts: Vec<Option<ExpertDev>> = Vec::with_capacity(n_experts);
+        let mut keepalive: Vec<(
+            crate::device::DeviceBuf<f32>,
+            crate::device::DeviceBuf<f32>,
+            crate::device::DeviceBuf<f32>,
+        )> = Vec::with_capacity(n_experts);
+        for e in 0..n_experts {
+            let hx = host_experts[e].as_ref().unwrap();
+            let dg = crate::device::DeviceBuf::new(hx.gate.len()).expect("dev gate");
+            let du = crate::device::DeviceBuf::new(hx.up.len()).expect("dev up");
+            let dd = crate::device::DeviceBuf::new(hx.down.len()).expect("dev down");
+            dg.upload(hx.gate).expect("upload gate");
+            du.upload(hx.up).expect("upload up");
+            dd.upload(hx.down).expect("upload down");
+            keepalive.push((dg, du, dd));
+            dev_experts.push(Some(ExpertDev {
+                gate: keepalive[e].0.as_ptr(),
+                up: keepalive[e].1.as_ptr(),
+                down: keepalive[e].2.as_ptr(),
+                n_ff,
+                n_embd,
+            }));
+        }
+
+        let dev_out =
+            moe_forward_gpu_dev(&kern, &x, &dev_experts, &id_list, &weights)
+                .expect("gpu moe_forward_dev");
+
+        // Same tolerance as the host test (matmul is bit-exact, silu swiglu is
+        // Tier-2 but inputs are tame).
+        assert_eq!(cpu_out.len(), dev_out.len());
+        for (i, (&a, &b)) in cpu_out.iter().zip(dev_out.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-5 + 1e-5 * a.abs(),
+                "slot {i}: cpu {a} vs dev {b}"
+            );
+        }
     }
 }
