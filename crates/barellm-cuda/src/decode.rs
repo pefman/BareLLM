@@ -336,6 +336,13 @@ where
         // tie handling; the heavy expert mat-vec runs on GPU.
         let (ids, weights) = router_topk(&logits_router, cfg.top_k, None, 1.0);
 
+        if debug {
+            eprintln!("[DEBUG] block {}: selected experts = {:?}", bid, ids);
+            eprintln!("[DEBUG] block {}: expert weights = {:?}", bid, weights);
+            let weight_sum: f32 = weights.iter().sum();
+            eprintln!("[DEBUG] block {}: weight sum = {:.4} (expect ~1.0)", bid, weight_sum);
+        }
+
         // Gather this block's routed experts (fetching the router's top-k cold
         // misses or reading VRAM-resident ones) + run the routed forward on GPU.
         // `moe_ready` yields either host slices (default; uploaded per call) or
