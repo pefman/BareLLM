@@ -3,6 +3,8 @@
 # Model files (tens of GiB — never commit; lives at repo root while downloading)
 *.gguf
 *.gguf.part
+*.safetensors
 __pycache__/
 .vscode/
 qwen4-small/
+models/nvfp4-official/*.safetensors

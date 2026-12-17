@@ -18,11 +18,14 @@ barellm-gguf.workspace = true
 # helpers); keep them declared so the dependency graph is ready.
 barellm-tok.workspace = true
 barellm-hf.workspace = true
+# NVIDIA NVFP4 safetensors → .barellm converter (Phase 4)
+safetensors.workspace = true
 # GPU decode mirror (`--gpu`). Optional so the default build stays truly
 # offline / toolkit-free: barellm-cuda's build.rs needs the CUDA toolkit to
 # emit `-lcudart`/`-lcuda` link flags, which a CPU-only host will not have.
 # Enable with `--features gpu` (this dev box has CUDA 13.5 under /opt/cuda).
 barellm-cuda = { path = "../barellm-cuda", optional = true }
+serde_json = "1.0.157"
 
 [features]
 default = []

@@ -9,6 +9,7 @@
 //! BPE vocab via `barellm-tok`. The generation loop (Qwen4Exp forward pass)
 //! builds on this entrypoint in a later phase.
 
+mod convert;
 mod json;
 mod quantize;
 mod quantize_trunk;
