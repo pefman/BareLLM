@@ -5,3 +5,4 @@
 *.gguf.part
 __pycache__/
 .vscode/
+qwen4-small/
