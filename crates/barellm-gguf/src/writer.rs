@@ -43,6 +43,10 @@ const VERSION: u32 = 3;
 /// ggml type id for Q4_K (`ggml.h` `GGML_TYPE_Q4_K = 12`), used as the
 /// default quant target type when a tensor is re-typed.
 pub const GGML_TYPE_Q4_K: u32 = 12;
+/// ggml type id for NVFP4 (`ggml.h` `GGML_TYPE_NVFP4 = 40`) — the
+/// Blackwell-native 4-bit quant (packed E2M1 + UE4M3 sub-block scales),
+/// BareLLM's primary quant target.
+pub const GGML_TYPE_NVFP4: u32 = 40;
 /// ggml type id for F32 (`GGML_TYPE_F32 = 0`).
 pub const GGML_TYPE_F32: u32 = 0;
 /// ggml type id for BF16 (`GGML_TYPE_BF16 = 30`).
@@ -50,6 +54,12 @@ pub const GGML_TYPE_BF16: u32 = 30;
 /// Q4_K elements per quant block (ggml `QK_K`); mirrors
 /// `barellm_core::quant::q4_k::QK_K`.
 pub const QK_K: usize = 256;
+/// NVFP4 elements per quant block; mirrors
+/// `barellm_core::quant::nvfp4::NVFP4_BLOCK_ELEMS`.
+pub const NVFP4_BLOCK_ELEMS: usize = 64;
+/// Bytes per NVFP4 block (4 UE4M3 scales + 32 packed E2M1 nibbles); mirrors
+/// `barellm_core::quant::nvfp4::NVFP4_BLOCK_BYTES`.
+pub const NVFP4_BLOCK_BYTES: usize = 36;
 /// Q4_K bytes per block (144 B / 256 elems); mirrors
 /// `barellm_core::quant::q4_k::Q4_K_BLOCK_BYTES`.
 pub const Q4_K_BLOCK_BYTES: usize = 144;
@@ -59,6 +69,44 @@ pub const Q4_K_BLOCK_BYTES: usize = 144;
 #[inline]
 fn ggml_pad(x: usize, n: usize) -> usize {
     ((x + n - 1) / n) * n
+}
+
+/// Validate a block-serialized quant tensor's shape + payload invariants so a
+/// written tensor round-trips through THIS crate's reader. Q4_K and NVFP4 are
+/// the two block-serialized types we emit; F32/BF16 are element-wise and skipped
+/// (the caller only invokes this for quant types).
+///
+/// Invariants mirrored from the reader's sizing (`n_elems * type_size //
+/// block_size`):
+///   (a) the LAST dim is a whole multiple of the type's block size, and
+///   (b) the payload byte length is a whole number of blocks.
+///
+/// `block`/`block_bytes` are the type's geometry (Q4_K: 256/144, NVFP4: 64/36);
+/// `expected` is the static payload-length message for the BadPayload variant.
+fn validate_quant_invariants(
+    name: &[u8],
+    dims: &[u64],
+    data_len: usize,
+    block: usize,
+    block_bytes: usize,
+    expected: &'static str,
+) -> Result<(), WriteError> {
+    let last = dims.last().copied().unwrap_or(0) as usize;
+    if last % block != 0 {
+        return Err(WriteError::RowNotBlockMultiple {
+            name: String::from_utf8_lossy(name).into_owned(),
+            last_dim: last,
+            block,
+        });
+    }
+    if data_len % block_bytes != 0 {
+        return Err(WriteError::BadPayload {
+            name: String::from_utf8_lossy(name).into_owned(),
+            got: data_len,
+            expected,
+        });
+    }
+    Ok(())
 }
 
 /// One tensor to serialize: its name, logical shape (outermost-first, as the
@@ -205,32 +253,27 @@ pub fn build_gguf(
     // (writer line 275), so every tensor's data starts on an aligned boundary.
     let mut offset_tensor: u64 = 0;
     for t in tensors {
-        // Validate representability so a written Q4_K tensor round-trips
-        // through THIS crate's reader. The reader (reader.rs:670) requires the
-        // LAST dim to be a multiple of the quant block size (QK_K = 256) — the
-        // ggml/llama.cpp convention that the innermost dim is the block dim —
-        // and derives the byte length from it. We mirror both invariants here:
-        //   (a) last dim % 256 == 0, and
-        //   (b) payload byte length is a whole number of 144-byte blocks.
-        // F32/BF16 are element-wise (no block constraint).
-        if t.ggml_type == GGML_TYPE_Q4_K {
-            let last = t.dims.last().copied().unwrap_or(0) as usize;
-            if last % QK_K != 0 {
-                let name = String::from_utf8_lossy(&t.name).into_owned();
-                return Err(WriteError::RowNotBlockMultiple {
-                    name,
-                    last_dim: last,
-                    block: QK_K,
-                });
-            }
-            if t.data.len() % Q4_K_BLOCK_BYTES != 0 {
-                let name = String::from_utf8_lossy(&t.name).into_owned();
-                return Err(WriteError::BadPayload {
-                    name,
-                    got: t.data.len(),
-                    expected: "a multiple of 144 (Q4_K block bytes)",
-                });
-            }
+        // Validate representability so a written block-serialized tensor
+        // (Q4_K / NVFP4) round-trips through THIS crate's reader. F32/BF16 are
+        // element-wise (no block constraint) and skipped.
+        match t.ggml_type {
+            GGML_TYPE_Q4_K => validate_quant_invariants(
+                &t.name,
+                &t.dims,
+                t.data.len(),
+                QK_K,
+                Q4_K_BLOCK_BYTES,
+                "a multiple of 144 (Q4_K block bytes)",
+            )?,
+            GGML_TYPE_NVFP4 => validate_quant_invariants(
+                &t.name,
+                &t.dims,
+                t.data.len(),
+                NVFP4_BLOCK_ELEMS,
+                NVFP4_BLOCK_BYTES,
+                "a multiple of 36 (NVFP4 block bytes)",
+            )?,
+            _ => {}
         }
 
         put_str(&mut header, &t.name);
@@ -330,24 +373,24 @@ fn build_streaming_header(
     // --- tensor-info table (offsets from each meta's padded data_len) ---
     let mut offset_tensor: u64 = 0;
     for m in metas {
-        if m.ggml_type == GGML_TYPE_Q4_K {
-            let last = m.dims.last().copied().unwrap_or(0) as usize;
-            if last % QK_K != 0 {
-                let name = String::from_utf8_lossy(&m.name).into_owned();
-                return Err(WriteError::RowNotBlockMultiple {
-                    name,
-                    last_dim: last,
-                    block: QK_K,
-                });
-            }
-            if m.data_len % Q4_K_BLOCK_BYTES != 0 {
-                let name = String::from_utf8_lossy(&m.name).into_owned();
-                return Err(WriteError::BadPayload {
-                    name,
-                    got: m.data_len,
-                    expected: "a multiple of 144 (Q4_K block bytes)",
-                });
-            }
+        match m.ggml_type {
+            GGML_TYPE_Q4_K => validate_quant_invariants(
+                &m.name,
+                &m.dims,
+                m.data_len,
+                QK_K,
+                Q4_K_BLOCK_BYTES,
+                "a multiple of 144 (Q4_K block bytes)",
+            )?,
+            GGML_TYPE_NVFP4 => validate_quant_invariants(
+                &m.name,
+                &m.dims,
+                m.data_len,
+                NVFP4_BLOCK_ELEMS,
+                NVFP4_BLOCK_BYTES,
+                "a multiple of 36 (NVFP4 block bytes)",
+            )?,
+            _ => {}
         }
         put_str(&mut header, &m.name);
         header.extend_from_slice(&(m.dims.len() as u32).to_le_bytes());
@@ -578,6 +621,67 @@ mod tests {
             }
             other => panic!("expected BadPayload, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn nvfp4_tensor_shape_validation() {
+        // An NVFP4 tensor whose LAST dim is not a multiple of the 64-elem block
+        // is rejected. [8, 100] has last dim 100; 100 % 64 != 0.
+        let t = TensorOut {
+            name: b"bad.weight".to_vec(),
+            dims: vec![8, 100],
+            ggml_type: GGML_TYPE_NVFP4,
+            data: vec![0u8; 36],
+        };
+        let err = build_gguf(&[], &[t], 32).unwrap_err();
+        match err {
+            WriteError::RowNotBlockMultiple { name, last_dim, block } => {
+                assert_eq!(name, "bad.weight");
+                assert_eq!(last_dim, 100);
+                assert_eq!(block, NVFP4_BLOCK_ELEMS);
+            }
+            other => panic!("expected RowNotBlockMultiple, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nvfp4_payload_not_block_multiple_rejected() {
+        // Last dim IS a block multiple (64 = 1 block = 36 bytes) but payload is
+        // not a whole number of 36-byte blocks → BadPayload.
+        let t = TensorOut {
+            name: b"short.weight".to_vec(),
+            dims: vec![64],
+            ggml_type: GGML_TYPE_NVFP4,
+            data: vec![0u8; 20], // not 36
+        };
+        let err = build_gguf(&[], &[t], 32).unwrap_err();
+        match err {
+            WriteError::BadPayload { name, got, .. } => {
+                assert_eq!(name, "short.weight");
+                assert_eq!(got, 20);
+            }
+            other => panic!("expected BadPayload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nvfp4_tensor_roundtrips_through_reader() {
+        use crate::reader::Reader;
+        // NVFP4 [2, 64]: reader derives block count (last_dim/64)*prod(rest)
+        // = (64/64)*2 = 2 blocks = 72 bytes.
+        let nv = vec![3u8; 2 * NVFP4_BLOCK_BYTES];
+        let t = TensorOut {
+            name: b"nv.weight".to_vec(),
+            dims: vec![2, 64],
+            ggml_type: GGML_TYPE_NVFP4,
+            data: nv,
+        };
+        let bytes = build_gguf(&[], &[t], 32).unwrap();
+        let r = Reader::new(&bytes).unwrap();
+        assert_eq!(r.tensors.len(), 1);
+        assert_eq!(r.tensors[0].ggml_type, GGML_TYPE_NVFP4);
+        // The reader sizes NVFP4 as n_elems * 36 / 64 = 128 * 36 / 64 = 72 bytes.
+        assert_eq!(r.tensors[0].data.len(), 72);
     }
 
     #[test]

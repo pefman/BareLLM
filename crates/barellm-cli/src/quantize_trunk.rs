@@ -38,9 +38,10 @@
 use std::io::Write;
 use std::path::Path;
 
+use barellm_core::quant::nvfp4::quantize_row_nvfp4;
 use barellm_gguf::decode::decode_tensor_explicit;
 use barellm_gguf::shards::open_shards;
-use barellm_gguf::writer::{KvEntry, GGML_TYPE_Q4_K};
+use barellm_gguf::writer::KvEntry;
 
 use crate::quantize::{QuantType, QuantizeResult, TensorReport};
 
@@ -48,6 +49,41 @@ use crate::quantize::{QuantType, QuantizeResult, TensorReport};
 const QK_K: usize = 256;
 /// Bytes per Q4_K block (verified: 144 B / 256 elems).
 const Q4_K_BLOCK_BYTES: usize = 144;
+/// NVFP4 elements per quant block; mirrors
+/// `barellm_core::quant::nvfp4::NVFP4_BLOCK_ELEMS`.
+const NVFP4_BLOCK_ELEMS: usize = 64;
+/// Bytes per NVFP4 block; mirrors
+/// `barellm_core::quant::nvfp4::NVFP4_BLOCK_BYTES`.
+const NVFP4_BLOCK_BYTES: usize = 36;
+
+/// Block geometry (elements per block, bytes per block) for a quant target.
+/// Returns `None` for element-wise targets (F32/BF16) which are never block-
+/// encoded by the trunk pipeline.
+fn block_geometry(target: QuantType) -> Option<(usize, usize)> {
+    match target {
+        QuantType::Q4_K => Some((QK_K, Q4_K_BLOCK_BYTES)),
+        QuantType::NVFP4 => Some((NVFP4_BLOCK_ELEMS, NVFP4_BLOCK_BYTES)),
+        QuantType::F32 | QuantType::BF16 => None,
+    }
+}
+
+/// Encode one contiguous f32 run (a whole number of blocks) into the target
+/// type's on-disk block bytes. `run` must be a multiple of the target's block
+/// element count. Returns the packed bytes.
+fn encode_run(target: QuantType, run: &[f32]) -> Vec<u8> {
+    let (block_elems, block_bytes) =
+        block_geometry(target).expect("encode_run called for a non-block target");
+    debug_assert_eq!(run.len() % block_elems, 0, "run not block-aligned");
+    let n_blocks = run.len() / block_elems;
+    let mut out = vec![0u8; n_blocks * block_bytes];
+    let written = match target {
+        QuantType::Q4_K => barellm_core::quant::q4_k::quantize_row_q4_k_ref(&mut out, run),
+        QuantType::NVFP4 => quantize_row_nvfp4(&mut out, run),
+        _ => unreachable!("block_geometry is None for non-block targets"),
+    };
+    debug_assert_eq!(written, n_blocks);
+    out
+}
 
 /// Expand a shard-1 path to the full ordered shard set, mirroring the CLI's
 /// `gen` discovery: scan the directory for the `-NNNNN-of-MMMMM` infix. A bare
@@ -117,25 +153,29 @@ fn shard_index_of(name: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-/// Classify a tensor: quantize its weight matrix to Q4_K, or pass it through.
+/// Classify a tensor: quantize its weight matrix to the target block type, or
+/// pass it through.
 ///
 /// Returns `Some(per_expert_elems)` for fused expert tensors (quantize each
 /// contiguous `[n_embd, n_ff]` expert slice independently), `Some(0)` for an
-/// ordinary matrix eligible for flat Q4_K, or `None` to pass through unchanged.
+/// ordinary matrix eligible for flat quantization, or `None` to pass through
+/// unchanged.
+///
+/// `block_elems` is the target's elements-per-block (Q4_K = 256, NVFP4 = 64).
 ///
 /// Block-alignment rule (matches the reader/writer AND the single-file
 /// `quantize` command, all of which enforce the same invariant): this crate
-/// serializes Q4_K blocks along the LAST (innermost) ggml dim, and the reader
-/// derives a tensor's byte length as `(last_dim / 256) * prod(rest) * 144`
-/// (`shards::tensor_n_bytes`). A tensor is therefore Q4_K-eligible only when
-/// `last_dim % QK_K == 0` AND its total element count is a multiple of QK_K —
-/// otherwise the reader could not compute its size or round-trip it. Tensors
-/// like the inject matrices (last dim 260) or small norm vectors are ineligible
-/// and pass through.
+/// serializes block-quant payloads along the flattened element stream, and the
+/// reader derives a tensor's byte length as `(last_dim / block_elems) *
+/// prod(rest) * block_bytes` (`shards::tensor_n_bytes`). A tensor is therefore
+/// eligible only when `last_dim % block_elems == 0` AND its total element count
+/// is a multiple of `block_elems` — otherwise the reader could not compute its
+/// size or round-trip it. Tensors like the inject matrices (last dim 260) or
+/// small norm vectors are ineligible and pass through.
 ///
 /// This mirrors the standard llama-quantize policy: repack big weight matrices,
 /// leave embeddings / norms / router gates / biases in their source precision.
-fn classify(name: &str, dims: &[u64], n_elems: usize) -> Option<usize> {
+fn classify(name: &str, dims: &[u64], n_elems: usize, block_elems: usize) -> Option<usize> {
     // --- Pass through: embeddings, n-gram/PLE table, norms, router gates, ---
     // --- biases, output head. Quantizing these costs quality for little ---
     // --- savings, and the standard pipeline does not touch them. ---
@@ -170,24 +210,28 @@ fn classify(name: &str, dims: &[u64], n_elems: usize) -> Option<usize> {
     {
         const N_EXPERTS: usize = 256;
         let per_expert = n_elems / N_EXPERTS;
-        // Guard: the loader offsets expert `e` by whole Q4 blocks, so the
-        // per-expert slice must be a whole multiple of QK_K. It is for Qwen4
-        // (1_048_576 = 4096 * 256); anything else would misalign later experts.
-        debug_assert!(per_expert % QK_K == 0, "expert slice not block-aligned");
+        // Guard: the loader offsets expert `e` by whole quant blocks, so the
+        // per-expert slice must be a whole multiple of the target's block size.
+        // It is for Qwen4 (1_048_576 elements is a multiple of both 256 and 64);
+        // anything else would misalign later experts.
+        debug_assert!(
+            per_expert % block_elems == 0,
+            "expert slice not block-aligned"
+        );
         return Some(per_expert);
     }
 
-    // --- Shared-expert + attention matrices: flat Q4 if block-aligned. ---
+    // --- Shared-expert + attention matrices: flat quant if block-aligned. ---
     // ffn_{gate,up,down}_shexp ([2048,512]/[512,2048]) and attn_* ([*,2048]).
-    // This crate serializes Q4_K blocks along the LAST (innermost) dim (see the
-    // reader's `tensor_n_bytes` and the single-file `quantize` command, which
-    // both enforce `last_dim % QK_K == 0`). Quantize flat only when the last
-    // dim is a whole multiple of QK_K AND the element count is too, so the
-    // reader can size the tensor and round-trip it. Tensors whose last dim is
-    // not a multiple of 256 (e.g. inject matrices [8192, 260]) are ineligible
-    // and pass through.
+    // This crate serializes block-quant payloads along the flattened element
+    // stream (see the reader's `tensor_n_bytes` and the single-file `quantize`
+    // command, which both enforce `last_dim % block_elems == 0`). Quantize flat
+    // only when the last dim is a whole multiple of the block size AND the
+    // element count is too, so the reader can size the tensor and round-trip
+    // it. Tensors whose last dim is not a multiple of the block size (e.g.
+    // inject matrices [8192, 260]) are ineligible and pass through.
     let last_dim = dims.last().copied().unwrap_or(0) as usize;
-    if last_dim % QK_K == 0 && n_elems % QK_K == 0 {
+    if last_dim % block_elems == 0 && n_elems % block_elems == 0 {
         return Some(0);
     }
     None
@@ -235,13 +279,14 @@ pub fn quantize_trunk(
     target: QuantType,
     skip: &[String],
 ) -> Result<QuantizeResult, String> {
-    if target != QuantType::Q4_K {
+    if block_geometry(target).is_none() {
         return Err(format!(
-            "quantize-trunk only supports --type q4_k (got {:?}); the trunk \
-             pipeline repacks weight matrices to Q4_K",
+            "quantize-trunk only supports block-quant targets --type q4_k or \
+             nvfp4 (got {:?}); the trunk pipeline repacks weight matrices",
             target
         ));
     }
+    let (block_elems, block_bytes) = block_geometry(target).unwrap();
 
     let paths = discover_shard_paths(shard1);
     if paths.is_empty() {
@@ -286,7 +331,7 @@ pub fn quantize_trunk(
         let decision = if skipped {
             Decision::Passthrough
         } else {
-            match classify(&name, &t.dims, n_elems) {
+            match classify(&name, &t.dims, n_elems, block_elems) {
                 None => Decision::Passthrough,
                 Some(pe) => match pe {
                     0 => Decision::Flat,
@@ -296,14 +341,15 @@ pub fn quantize_trunk(
         };
 
         // Serialized byte length + output type for the table metadata.
+        let out_ggml = target.ggml_type();
         let (out_type, data_len, quantized, reason) = match &decision {
             Decision::Expert { .. } => {
-                let n_blocks = n_elems / QK_K;
-                (GGML_TYPE_Q4_K, n_blocks * Q4_K_BLOCK_BYTES, true, "expert matrix (per-expert Q4_K)")
+                let n_blocks = n_elems / block_elems;
+                (out_ggml, n_blocks * block_bytes, true, "expert matrix (per-expert quant)")
             }
             Decision::Flat => {
-                let n_blocks = n_elems / QK_K;
-                (GGML_TYPE_Q4_K, n_blocks * Q4_K_BLOCK_BYTES, true, "matrix (flat Q4_K)")
+                let n_blocks = n_elems / block_elems;
+                (out_ggml, n_blocks * block_bytes, true, "matrix (flat quant)")
             }
             Decision::Passthrough => {
                 let len = t.n_bytes.unwrap_or(0) as usize;
@@ -400,8 +446,9 @@ pub fn quantize_trunk(
             })),
             // Quantized tensors (experts / flat matrices): they MUST be decoded
             // to f32 to quantize, and each is <= ~1 GB BF16 source, so reading
-            // the whole source payload is safe. Yield the Q4_K bytes as one
-            // chunk (the writer concatenates + pads exactly as for whole-payload).
+            // the whole source payload is safe. Yield the target-type block
+            // bytes as one chunk (the writer concatenates + pads exactly as for
+            // whole-payload).
             Decision::Expert { .. } | Decision::Flat => {
                 let mut raw = vec![0u8; slen];
                 lazy.read_bytes(*shard, *file_offset, &mut raw).map_err(|e| {
@@ -417,29 +464,20 @@ pub fn quantize_trunk(
                     })?;
                 let qbytes = match decisions[i] {
                     Decision::Expert { per_expert } => {
+                        // Quantize each contiguous per-expert slice
+                        // independently; the loader offsets expert `e` by
+                        // whole-block boundaries, so slices must stay aligned.
                         let n_elems = dims.iter().product::<u64>() as usize;
                         let n_experts = n_elems / per_expert;
-                        let mut q = Vec::with_capacity((n_elems / QK_K) * Q4_K_BLOCK_BYTES);
+                        let mut q = Vec::with_capacity((n_elems / block_elems) * block_bytes);
                         for e in 0..n_experts {
                             let start = e * per_expert;
                             let slice = &decoded.data[start..start + per_expert];
-                            let n_blocks = per_expert / QK_K;
-                            let mut blk = vec![0u8; n_blocks * Q4_K_BLOCK_BYTES];
-                            let written =
-                                barellm_core::quant::q4_k::quantize_row_q4_k_ref(&mut blk, slice);
-                            debug_assert_eq!(written, n_blocks);
-                            q.extend_from_slice(&blk);
+                            q.extend_from_slice(&encode_run(target, slice));
                         }
                         q
                     }
-                    _ => {
-                        let n_blocks = decoded.data.len() / QK_K;
-                        let mut q = vec![0u8; n_blocks * Q4_K_BLOCK_BYTES];
-                        let written =
-                            barellm_core::quant::q4_k::quantize_row_q4_k_ref(&mut q, &decoded.data);
-                        debug_assert_eq!(written, n_blocks);
-                        q
-                    }
+                    _ => encode_run(target, &decoded.data),
                 };
                 Ok(Box::new(std::iter::once(qbytes)))
             }
@@ -468,6 +506,8 @@ pub fn quantize_trunk_cmd(args: &[String]) -> i32 {
     let mut shard1: Option<String> = None;
     let mut output: Option<String> = None;
     let mut skip: Vec<String> = Vec::new();
+    // Default target is Q4_K; `--type` may override to another block type.
+    let mut target = QuantType::Q4_K;
 
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -487,16 +527,19 @@ pub fn quantize_trunk_cmd(args: &[String]) -> i32 {
                 }
             },
             "--type" | "-t" => {
-                // trunk is Q4_K-only; accept but reject non-q4_k below.
+                // trunk supports block-quant targets (q4_k, nvfp4); reject
+                // element-wise / unknown types.
                 match it.next() {
-                    Some(v) => {
-                        if QuantType::parse(v) != Some(QuantType::Q4_K) {
+                    Some(v) => match QuantType::parse(v) {
+                        Some(t) if block_geometry(t).is_some() => target = t,
+                        _ => {
                             eprintln!(
-                                "barellm quantize-trunk: only --type q4_k is supported (got '{v}')"
+                                "barellm quantize-trunk: only --type q4_k or nvfp4 is \
+                                 supported (got '{v}')"
                             );
                             return 1;
                         }
-                    }
+                    },
                     None => {
                         eprintln!("barellm quantize-trunk: --type requires a value");
                         return 1;
@@ -533,7 +576,7 @@ pub fn quantize_trunk_cmd(args: &[String]) -> i32 {
         }
     };
 
-    match quantize_trunk(&shard1, Path::new(&output), QuantType::Q4_K, &skip) {
+    match quantize_trunk(&shard1, Path::new(&output), target, &skip) {
         Ok(res) => {
             println!(
                 "quantize-trunk: {} quantized, {} passthrough → {} ({:.2} GB)",
@@ -666,6 +709,83 @@ mod tests {
         }
 
         // Clean up the temp artifact.
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// Round-trip the per-expert NVFP4 path end to end (mirrors
+    /// [`expert_q4_k_roundtrips_against_bf16_mtp`]): BF16 MTP head →
+    /// quantize_trunk (NVFP4) → NVFP4 file → open_shards → load_expert
+    /// (dequant) → compare against the BF16 expert. NVFP4 is BareLLM's
+    /// Blackwell-native 4-bit target, so this is the path the inference loader
+    /// will actually take for a quantized trunk; proving it reopens + dequantizes
+    /// correctly here is the same correctness guarantee as the Q4_K test.
+    #[test]
+    fn expert_nvfp4_roundtrips_against_bf16_mtp() {
+        let Some(bf16) = bf16_mtp_path() else {
+            eprintln!("skip expert_nvfp4_roundtrips: BF16 MTP head not present");
+            return;
+        };
+
+        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("barellm-nvfp4-roundtrip-{}.gguf", std::process::id()));
+        let res = quantize_trunk(
+            bf16.to_str().expect("bf16 path is utf-8"),
+            out.as_path(),
+            QuantType::NVFP4,
+            &[],
+        )
+        .expect("quantize_trunk NVFP4 on MTP head");
+        assert!(res.n_quantized > 0, "expected some quantized tensors");
+        assert!(out.exists(), "output file was not written");
+
+        let lazy_bf16 = open_shards(&[bf16.as_path()]).expect("open BF16 MTP");
+        let lazy_nv = open_shards(&[out.as_path()]).expect("open NVFP4 MTP");
+        let prov = GgufProvider::new(lazy_bf16.kv());
+        let cfg = ModelConfig::from_kv(&prov).expect("ModelConfig from BF16 KV");
+
+        for eid in [0usize, 7, cfg.n_experts - 1] {
+            let src = load_expert(&lazy_bf16, &cfg, 40, eid).expect("load BF16 expert");
+            let q = load_expert(&lazy_nv, &cfg, 40, eid).expect("load NVFP4 expert");
+
+            assert_eq!(src.gate.len(), q.gate.len(), "gate shape eid {eid}");
+            assert_eq!(src.up.len(), q.up.len(), "up shape eid {eid}");
+            assert_eq!(src.down.len(), q.down.len(), "down shape eid {eid}");
+
+            for (name, a, b) in [
+                ("gate", &src.gate, &q.gate),
+                ("up", &src.up, &q.up),
+                ("down", &src.down, &q.down),
+            ] {
+                let rms = (a.iter().map(|x| x * x).sum::<f32>() / a.len() as f32).sqrt();
+                assert!(rms > 0.0, "{name} eid {eid}: empty/zero source slice");
+                let mut max_abs_err = 0.0f32;
+                let mut sum_abs_err = 0.0f64;
+                for (i, (&s, &d)) in a.iter().zip(b.iter()).enumerate() {
+                    assert!(d.is_finite(), "{name} eid {eid} idx {i}: non-finite dequant");
+                    let abs_err = (d - s).abs();
+                    max_abs_err = max_abs_err.max(abs_err);
+                    sum_abs_err += abs_err as f64;
+                }
+                let mean_abs_err = sum_abs_err / a.len() as f64;
+                eprintln!(
+                    "  {name} eid {eid}: RMS {rms:.6}  max|err| {max_abs_err:.6} \
+                     ({:.2}x RMS)  mean|err| {mean_abs_err:.6} ({:.2}x RMS)",
+                    max_abs_err / rms,
+                    mean_abs_err as f32 / rms
+                );
+                // NVFP4 (E2M1 + per-16 UE4M3 sub-block scales) is a 4-bit format
+                // like Q4_K; a correct layout keeps the MEAN error a small
+                // fraction of RMS. A mis-oriented / garbage layout would push the
+                // mean error to the order of RMS. 0.25× RMS leaves headroom while
+                // still catching layout bugs.
+                assert!(
+                    (mean_abs_err as f32) < 0.25 * rms,
+                    "{name} eid {eid}: mean abs err {mean_abs_err:.6} >= 0.25·RMS {rms:.6} \
+                     — indicates a mis-oriented / garbage NVFP4 layout"
+                );
+            }
+        }
+
         let _ = std::fs::remove_file(&out);
     }
 }

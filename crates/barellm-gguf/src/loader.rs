@@ -54,6 +54,9 @@ use barellm_core::model::loader::{
     mirror_hc_gamma, BlockWeights, KvProvider, LoadError, ModelConfig, PleConfig, PleRowSource,
     Result, TopWeights,
 };
+use barellm_core::quant::nvfp4::{
+    NVFP4_BLOCK_BYTES, NVFP4_BLOCK_ELEMS, dequantize_row_nvfp4,
+};
 use barellm_core::quant::q4_k::{Q4_K_BLOCK_BYTES, QK_K, dequantize_row_q4_k};
 
 use super::decode::decode_tensor;
@@ -627,10 +630,29 @@ fn read_expert_matrix(
             let blocks = per_expert_elems / QK_K;
             (blocks * Q4_K_BLOCK_BYTES, ExpertKind::Q4_K)
         }
+        40 => {
+            // NVFP4: same whole-block requirement as Q4_K, but with the 64-elem
+            // / 36-byte NVFP4 geometry. For Qwen4 the per-expert slice
+            // (1_048_576 elems) is 16384 whole NVFP4 blocks, so expert `e`'s
+            // bytes begin at `file_offset + e * 16384 * 36`.
+            if per_expert_elems % NVFP4_BLOCK_ELEMS != 0 {
+                return Err(LoadError::BadTensor {
+                    name: name.to_string(),
+                    detail: format!(
+                        "NVFP4 expert slice of {per_expert_elems} elems is not a multiple \
+                         of the NVFP4 block ({NVFP4_BLOCK_ELEMS}); cannot offset by whole blocks"
+                    ),
+                });
+            }
+            let blocks = per_expert_elems / NVFP4_BLOCK_ELEMS;
+            (blocks * NVFP4_BLOCK_BYTES, ExpertKind::Nvfp4)
+        }
         other => {
             return Err(LoadError::BadTensor {
                 name: name.to_string(),
-                detail: format!("unsupported ggml type {other} (expected f32/Q4_K/BF16)"),
+                detail: format!(
+                    "unsupported ggml type {other} (expected f32/Q4_K/NVFP4/BF16)"
+                ),
             })
         }
     };
@@ -658,6 +680,9 @@ fn read_expert_matrix(
         ExpertKind::Q4_K => {
             dequantize_row_q4_k(&mut out, &buf, per_expert_elems);
         }
+        ExpertKind::Nvfp4 => {
+            dequantize_row_nvfp4(&mut out, &buf, per_expert_elems);
+        }
     }
     Ok(out)
 }
@@ -671,6 +696,7 @@ enum ExpertKind {
     F32,
     Bf16,
     Q4_K,
+    Nvfp4,
 }
 
 #[cfg(test)]

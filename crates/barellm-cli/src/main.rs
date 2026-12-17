@@ -41,13 +41,14 @@ Commands:
                                        Greedy/temperature decode (CPU reference)
   serve <shard1.gguf> [--host H] [--port P] [--model ID]
                                        OpenAI-compatible /v1 HTTP server
-  quantize <in.gguf> --type q4_k --output <out.gguf> [--skip n1,n2]
+  quantize <in.gguf> --type q4_k|nvfp4 --output <out.gguf> [--skip n1,n2]
                                        Re-emit a single GGUF with tensors
-                                       re-quantized (Q4_K); owns the artifact
-  quantize-trunk <shard1.gguf> --output <out.gguf> [--skip n1,n2]
-                                       Quantize the 3-shard trunk to a single
-                                       Q4_K GGUF (weight matrices only; embeddings/
-                                       norms/router/bias pass through as BF16/F32)
+                                       re-quantized (q4_k or nvfp4); owns the artifact
+  quantize-trunk <shard1.gguf> [--type q4_k|nvfp4] --output <out.gguf> [--skip n1,n2]
+                                       Quantize the 3-shard trunk to a single GGUF
+                                       (weight matrices to q4_k/nvfp4, default q4_k;
+                                       embeddings/norms/router/bias pass through as
+                                       BF16/F32)
 
 Options:
   -h, --help       Print this help

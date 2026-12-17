@@ -29,21 +29,29 @@ use std::path::Path;
 use barellm_gguf::decode::decode_tensor_explicit;
 use barellm_gguf::reader::Reader;
 use barellm_gguf::writer::{
-    build_gguf, write_file, KvEntry, TensorOut, GGML_TYPE_BF16, GGML_TYPE_F32, GGML_TYPE_Q4_K,
+    build_gguf, write_file, KvEntry, TensorOut, GGML_TYPE_BF16, GGML_TYPE_F32, GGML_TYPE_NVFP4,
+    GGML_TYPE_Q4_K,
 };
 
 /// Q4_K elements per quant block (`ggml QK_K`).
 const QK_K: usize = 256;
 /// Bytes per Q4_K block (verified: 144 B / 256 elems).
 const Q4_K_BLOCK_BYTES: usize = 144;
+/// NVFP4 elements per quant block; mirrors
+/// `barellm_core::quant::nvfp4::NVFP4_BLOCK_ELEMS`.
+const NVFP4_BLOCK_ELEMS: usize = 64;
+/// Bytes per NVFP4 block; mirrors
+/// `barellm_core::quant::nvfp4::NVFP4_BLOCK_BYTES`.
+const NVFP4_BLOCK_BYTES: usize = 36;
 
-/// Target quantization types we can emit. Q4_K is the only encoder wired so
-/// far; F32/BF16 are "pass-through as-is" identity targets (re-typing is a
+/// Target quantization types we can emit. Q4_K and NVFP4 are the two encoders
+/// wired; F32/BF16 are "pass-through as-is" identity targets (re-typing is a
 /// no-op) and exist so `--type` can name them without erroring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(non_camel_case_types)]
 pub enum QuantType {
     Q4_K,
+    NVFP4,
     F32,
     BF16,
 }
@@ -53,6 +61,7 @@ impl QuantType {
     pub fn parse(s: &str) -> Option<QuantType> {
         match s.to_ascii_lowercase().as_str() {
             "q4_k" | "q4k" => Some(QuantType::Q4_K),
+            "nvfp4" | "nv_fp4" => Some(QuantType::NVFP4),
             "f32" => Some(QuantType::F32),
             "bf16" | "bfloat16" => Some(QuantType::BF16),
             _ => None,
@@ -63,16 +72,19 @@ impl QuantType {
     pub fn ggml_type(self) -> u32 {
         match self {
             QuantType::Q4_K => GGML_TYPE_Q4_K,
+            QuantType::NVFP4 => GGML_TYPE_NVFP4,
             QuantType::F32 => GGML_TYPE_F32,
             QuantType::BF16 => GGML_TYPE_BF16,
         }
     }
 
     /// The block size (elements per quant block) the target requires on the
-    /// flattened element count. F32/BF16 are element-wise (1); Q4_K is 256.
+    /// flattened element count. F32/BF16 are element-wise (1); Q4_K is 256;
+    /// NVFP4 is 64.
     pub fn block_size(self) -> usize {
         match self {
             QuantType::Q4_K => QK_K,
+            QuantType::NVFP4 => NVFP4_BLOCK_ELEMS,
             _ => 1,
         }
     }
@@ -145,12 +157,31 @@ pub fn quantize(
             && last_dim % block == 0
             && n_elems % block == 0; // implied by last_dim, kept as belt-and-suspenders
 
-        if eligible && target == QuantType::Q4_K {
-            // Encode f32 → Q4_K block bytes.
-            let n_blocks = n_elems / QK_K;
-            let mut qbytes = vec![0u8; n_blocks * Q4_K_BLOCK_BYTES];
-            let written = barellm_core::quant::q4_k::quantize_row_q4_k_ref(&mut qbytes, &decoded.data);
-            debug_assert_eq!(written, n_blocks);
+        if eligible && (target == QuantType::Q4_K || target == QuantType::NVFP4) {
+            // Encode f32 → block bytes for the target type. Both Q4_K and NVFP4
+            // lay blocks along the flattened element stream; the geometry
+            // (elements/block, bytes/block) and the encoder differ per type.
+            let qbytes = match target {
+                QuantType::Q4_K => {
+                    let n_blocks = n_elems / QK_K;
+                    let mut buf = vec![0u8; n_blocks * Q4_K_BLOCK_BYTES];
+                    let written =
+                        barellm_core::quant::q4_k::quantize_row_q4_k_ref(&mut buf, &decoded.data);
+                    debug_assert_eq!(written, n_blocks);
+                    buf
+                }
+                QuantType::NVFP4 => {
+                    let n_blocks = n_elems / NVFP4_BLOCK_ELEMS;
+                    let mut buf = vec![0u8; n_blocks * NVFP4_BLOCK_BYTES];
+                    let written = barellm_core::quant::nvfp4::quantize_row_nvfp4(
+                        &mut buf,
+                        &decoded.data,
+                    );
+                    debug_assert_eq!(written, n_blocks);
+                    buf
+                }
+                _ => unreachable!("guarded by target match above"),
+            };
             tensors.push(TensorOut {
                 name: ti.name.clone(),
                 dims: ti.dims.clone(),
