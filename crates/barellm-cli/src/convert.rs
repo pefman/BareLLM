@@ -556,6 +556,9 @@ impl StreamingWriter {
         self.file
             .flush()
             .map_err(|e| format!("flush: {e}"))?;
+        self.file
+            .sync_all()
+            .map_err(|e| format!("sync: {e}"))?;
         Ok(())
     }
 }
