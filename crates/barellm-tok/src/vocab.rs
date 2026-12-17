@@ -665,7 +665,16 @@ impl Vocab {
 
     /// Full encode. qwen4: `clean_spaces=false` (no normalization), splitter
     /// with `byte_encode=true`, then per-word BPE (llama-vocab.cpp @699-717).
+    /// 
+    /// Special handling: check for exact vocab matches first (like special
+    /// tokens `<|im_start|>`, `<|im_end|>`) before BPE splitting.
     pub fn encode(&self, text: &str) -> Vec<i32> {
+        // First pass: try to match the entire string as a single token.
+        if let Some(&id) = self.token_to_id.get(text) {
+            return vec![id];
+        }
+        
+        // Otherwise, use the standard BPE encoding.
         let mut out = Vec::new();
         for word in split_byte_encoded(text.as_bytes()) {
             out.extend(self.bpe_encode_word(true, word.as_bytes()));
