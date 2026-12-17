@@ -1,5 +1,8 @@
 //! IQ4_NL quantization codec (4.5 bpw).
 //!
+//! NOTE: Legacy GGUF codec — dev/testing only, not part of the NVFP4 → .barellm
+//! production pipeline.
+//!
 //! Ported verbatim from `~/.unsloth/llama.cpp/ggml/src/ggml-quants.c:2871-2887`
 //! and `ggml-common.h:500-505, 1173-1175`.
 //!

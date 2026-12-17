@@ -1,5 +1,8 @@
 //! IQ2_XXS quantization codec (2.0625 bits per weight).
 //!
+//! NOTE: Legacy GGUF codec — dev/testing only, not part of the NVFP4 → .barellm
+//! production pipeline.
+//!
 //! Ported verbatim from `~/.unsloth/llama.cpp/ggml/src/ggml-quants.c:2556-2578`
 //! and `ggml-common.h:399-400, 562-870`.
 //!

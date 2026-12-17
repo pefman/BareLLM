@@ -1,5 +1,8 @@
 //! Q8_0, Q5_K, and Q6_K quantization codecs.
 //!
+//! NOTE: Legacy GGUF codec — dev/testing only, not part of the NVFP4 → .barellm
+//! production pipeline.
+//!
 //! Ported verbatim from `~/.unsloth/llama.cpp/ggml/src/ggml-quants.c`:
 //! - Q8_0: lines 585-600
 //! - Q5_K: lines 1787-1808 (with helper get_scale_min_k4)
