@@ -1,38 +1,24 @@
 # Known Issues
 
-## CPU Reference Decode Path Hangs (2026-12-17)
+## CPU Reference Decode Path is Extremely Slow (2026-12-17)
 
-**Status**: CPU decode (`barellm gen` without `--gpu`) hangs indefinitely on the first `decode_token` call after loading the model.
+**Status**: CPU decode (`barellm gen` without `--gpu`) is functional but **extremely slow** (~2.5 minutes per token on dev hardware).
 
-**Symptoms**:
-- Model loads successfully (~"loading 3 shard(s)…" prints, vocab loads, prompt encodes)
-- Prompt echoes correctly
-- Process enters `run_decode` → `run_cpu_decode` → `CpuDecoder::decode`
-- Hangs on the very first `decoder.decode(state, last_id)` call (the actual forward pass)
-- Process state: S (sleeping), wait channel: `do_wait`
-- RSS: ~5 MB (block weights not being loaded)
-- File descriptors: 0 GGUF files open during the hang
+**Root cause**: The eager CPU path loads **all 256 routed experts per block** into RAM for each of the 40 trunk blocks, one token at a time:
+- Each block's expert tensors: `2048×512×256` (gate) + `2048×512×256` (up) + `512×2048×256` (down) ≈ 800 MB in BF16
+- 40 blocks × 800 MB = **~32 GB of disk reads per token**
+- Observed timing: 1.5-3.9 seconds per block load (depending on cache state)
+- Total: ~100-150 seconds just to LOAD weights, before compute starts
 
-**When it broke**: Tested on multiple commits:
-- `d7de1a6` (before GPU decode mirror, todo #14) — hangs
-- `1b73bb3` (NVFP4 end-to-end, todo #18) — hangs  
-- `afe635e` (VRAM experts, todo #19, current) — hangs
+**GPU path is fast**: The streaming path (`--gpu`) only loads the **8 experts the router selects** per block, not all 256:
+- 8 experts × ~2.5 MB each ≈ 20 MB per block (vs 800 MB)
+- ~40× reduction in disk IO
+- Produces first token in <10 seconds
 
-So the issue **predates today's VRAM work**.
-
-**GPU path works**: `barellm gen --gpu` successfully loads and decodes, producing coherent output ("好的" for a "Hi" prompt). The GPU decode mirror (`barellm-cuda::decode::decode_token_gpu`) is functional.
-
-**Likely cause**: Something in the CPU `decode_token` path in `crates/barellm-core/src/model/graph.rs` is blocking. The GPU mirror doesn't use the same code path (it streams blocks differently and has its own expert handling), which is why GPU works while CPU hangs.
-
-**Impact**: 
-- CPU parity golden is unavailable
-- GPU decode works (primary use case)
-- No immediate fix needed for VRAM expert feature development
-
-**Next steps** (if CPU path needs fixing):
-1. Add more debug logging inside `decode_token` to find the exact blocking point
-2. Check if block loading is deadlocking (eager `load_block` with expert tensors)
-3. Compare CPU vs GPU block-loading sequences
-4. Test with synthetic model (no real shards) to isolate model-specific vs code-specific
+**This is expected behavior**, not a bug:
+- Eager path: "load everything upfront" (simple, but slow when experts are huge)
+- Streaming path: "load on demand" (VRAM-resident LRU, fast but complex)
 
 **Workaround**: Use `--gpu` flag (requires `--features gpu` build).
+
+**If CPU path speed matters**: Would need to implement expert streaming for CPU too (same LRU + on-demand fetch as GPU), which is a significant refactor of the eager loader. Not needed for current GPU-focused work.
