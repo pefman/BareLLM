@@ -192,19 +192,7 @@ impl<'a> VramExpertProvider<'a> {
     fn ensure(&mut self, bid: usize, eid: usize) -> Result<()> {
         let key = (bid, eid);
         if !self.cache.contains_key(&key) {
-            // Log status when loading experts (every 100th expert to avoid spam).
-            static LOAD_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let count = LOAD_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if count % 100 == 0 {
-                eprintln!(
-                    "[GPU] Loading expert {}/{} (cache: {}/{})",
-                    count + 1,
-                    self.max_resident,
-                    self.cache.len() + 1,
-                    self.max_resident
-                );
-            }
-            
+            // Evict LRU experts if cache is full.
             while self.cache.len() >= self.max_resident {
                 self.evict_lru();
             }

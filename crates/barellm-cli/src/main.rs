@@ -996,13 +996,14 @@ fn gen_cmd(args: &[String]) -> i32 {
                 return 1;
             }
             eprintln!(
-                "barellm gen: --vram-experts budget = {} experts \
-                 (free {:.2} GiB - 1 GiB margin = {:.2} GiB, using 60% = {:.2} GiB)",
+                "barellm gen: VRAM experts: {} experts resident \
+                 (free {:.2} GiB, using {:.2} GiB = {:.0}% of available)",
                 max_resident,
                 free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                budget as f64 / (1024.0 * 1024.0 * 1024.0),
                 effective_budget as f64 / (1024.0 * 1024.0 * 1024.0),
+                (effective_budget as f64 / budget as f64) * 100.0,
             );
+            eprintln!("barellm gen: experts load on-demand from disk (LRU cache)");
             // Note: Dynamic expansion requires modifying VramExpertProvider
             // to support runtime budget increases. For now, use conservative
             // startup budget and rely on LRU eviction to cycle experts.
