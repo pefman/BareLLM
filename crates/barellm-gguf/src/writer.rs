@@ -306,18 +306,15 @@ pub struct TensorMeta {
 /// quantize, or verbatim passthrough) one at a time, so peak residency stays
 /// at one tensor. The same Q4_K shape/payload validation as [`build_gguf`]
 /// applies, driven off `meta.dims` / `meta.data_len`.
-pub fn write_gguf_streaming<W: Write, F>(
-    w: &mut W,
+/// Build the complete GGUF header (magic + version + counts + KV records +
+/// tensor-info table + alignment padding) for a streaming write. Shared by
+/// [`write_gguf_streaming`] and [`write_gguf_streaming_chunked`] so both emit a
+/// byte-identical header. Validates Q4_K shape/payload invariants off `metas`.
+fn build_streaming_header(
     kv: &[KvEntry],
     metas: &[TensorMeta],
     alignment: usize,
-    mut data_fn: F,
-) -> Result<(), WriteError>
-where
-    F: FnMut(usize) -> Result<Vec<u8>, WriteError>,
-{
-    assert!(alignment.is_power_of_two() && alignment > 0, "alignment must be a power of two");
-
+) -> Result<Vec<u8>, WriteError> {
     // --- header (24 bytes) ---
     let mut header: Vec<u8> = Vec::new();
     header.extend_from_slice(&MAGIC.to_le_bytes());
@@ -365,7 +362,22 @@ where
     // --- pad header up to alignment → data region begins here ---
     let pad = ggml_pad(header.len(), alignment) - header.len();
     header.extend(std::iter::repeat(0u8).take(pad));
+    Ok(header)
+}
 
+pub fn write_gguf_streaming<W: Write, F>(
+    w: &mut W,
+    kv: &[KvEntry],
+    metas: &[TensorMeta],
+    alignment: usize,
+    mut data_fn: F,
+) -> Result<(), WriteError>
+where
+    F: FnMut(usize) -> Result<Vec<u8>, WriteError>,
+{
+    assert!(alignment.is_power_of_two() && alignment > 0, "alignment must be a power of two");
+
+    let header = build_streaming_header(kv, metas, alignment)?;
     w.write_all(&header)?;
     w.flush()?;
 
@@ -383,6 +395,66 @@ where
         w.write_all(&data)?;
         let pad = ggml_pad(data.len(), alignment) - data.len();
         w.write_all(&std::iter::repeat(0u8).take(pad).collect::<Vec<u8>>())?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
+/// Memory-bounded streaming write where each tensor's payload is produced as an
+/// iterator of byte CHUNKS rather than one whole `Vec<u8>`. This is the variant
+/// for tensors too large to materialize in RAM at once — e.g. the Qwen4 PLE
+/// n-gram table (`per_layer_token_embd`, ~40 GB BF16) which is passed through
+/// verbatim. [`write_gguf_streaming`] holds one full payload per tensor; this
+/// holds only one CHUNK, so peak residency stays at the chunk size regardless
+/// of tensor size.
+///
+/// Byte layout is IDENTICAL to [`write_gguf_streaming`] / [`build_gguf`]: the
+/// same header (via [`build_streaming_header`]), then each tensor's chunks
+/// concatenated and padded to `alignment`. The caller must yield exactly
+/// `meta.data_len` bytes total per tensor (enforced here) and must not reorder
+/// chunks.
+///
+/// `chunk_fn` is called once per tensor (in `metas` order) and returns an
+/// iterator over that tensor's payload chunks.
+pub fn write_gguf_streaming_chunked<W: Write, F, I>(
+    w: &mut W,
+    kv: &[KvEntry],
+    metas: &[TensorMeta],
+    alignment: usize,
+    mut chunk_fn: F,
+) -> Result<(), WriteError>
+where
+    F: FnMut(usize) -> Result<I, WriteError>,
+    I: IntoIterator<Item = Vec<u8>>,
+{
+    assert!(alignment.is_power_of_two() && alignment > 0, "alignment must be a power of two");
+
+    let header = build_streaming_header(kv, metas, alignment)?;
+    w.write_all(&header)?;
+    w.flush()?;
+
+    // --- data region: stream each tensor's payload chunk-by-chunk ---
+    for (i, m) in metas.iter().enumerate() {
+        let mut written = 0usize;
+        for chunk in chunk_fn(i)? {
+            if chunk.is_empty() {
+                continue;
+            }
+            w.write_all(&chunk)?;
+            written += chunk.len();
+        }
+        if written != m.data_len {
+            let name = String::from_utf8_lossy(&m.name).into_owned();
+            return Err(WriteError::BadPayload {
+                name,
+                got: written,
+                expected: "the length declared in TensorMeta",
+            });
+        }
+        let pad = ggml_pad(m.data_len, alignment) - m.data_len;
+        if pad > 0 {
+            w.write_all(&std::iter::repeat(0u8).take(pad).collect::<Vec<u8>>())?;
+        }
     }
     w.flush()?;
     Ok(())
@@ -582,6 +654,80 @@ mod tests {
         assert_eq!(r.tensors[0].ggml_type, GGML_TYPE_F32);
         assert_eq!(r.tensors[1].name, b"b.weight");
         assert_eq!(r.tensors[1].ggml_type, GGML_TYPE_BF16);
+    }
+
+    /// The chunked streaming writer must produce a BYTE-IDENTICAL image to the
+    /// whole-payload streaming writer (and to build_gguf), even when each
+    /// tensor's payload is yielded as many small chunks. This is the invariant
+    /// that lets us stream a huge passthrough tensor (the PLE table) chunk-wise
+    /// without changing the on-disk layout.
+    #[test]
+    fn streaming_writer_chunked_matches_streaming() {
+        use crate::reader::Reader;
+        let kv = vec![
+            KvEntry { key: b"a".to_vec(), value: GgufValue::U32(1) },
+            KvEntry { key: b"b".to_vec(), value: GgufValue::F32(2.5) },
+        ];
+        let f32_data: Vec<u8> = (0..32u32).flat_map(|v| (v as f32).to_le_bytes()).collect();
+        let bf16_data: Vec<u8> = (0..8u16).flat_map(|v| v.to_le_bytes()).collect();
+        let tensors = vec![
+            TensorOut { name: b"a.weight".to_vec(), dims: vec![4, 8], ggml_type: GGML_TYPE_F32, data: f32_data.clone() },
+            TensorOut { name: b"b.weight".to_vec(), dims: vec![8], ggml_type: GGML_TYPE_BF16, data: bf16_data.clone() },
+        ];
+        let metas: Vec<TensorMeta> = tensors
+            .iter()
+            .map(|t| TensorMeta {
+                name: t.name.clone(),
+                dims: t.dims.clone(),
+                ggml_type: t.ggml_type,
+                data_len: t.data.len(),
+            })
+            .collect();
+
+        let whole = build_gguf(&kv, &tensors, 32).unwrap();
+
+        // Whole-payload streaming reference.
+        let mut streamed: Vec<u8> = Vec::new();
+        write_gguf_streaming(&mut streamed, &kv, &metas, 32, |i| {
+            Ok(tensors[i].data.clone())
+        })
+        .unwrap();
+
+        // Chunked streaming: yield each tensor's payload in 7-byte chunks (an
+        // awkward size that exercises padding + multi-chunk concatenation).
+        let mut chunked: Vec<u8> = Vec::new();
+        write_gguf_streaming_chunked(&mut chunked, &kv, &metas, 32, |i| {
+            Ok(tensors[i].data.chunks(7).map(|c| c.to_vec()).collect::<Vec<Vec<u8>>>())
+        })
+        .unwrap();
+
+        assert_eq!(chunked, streamed, "chunked output must equal whole-payload streaming");
+        assert_eq!(chunked, whole, "chunked output must equal build_gguf byte-for-byte");
+
+        let r = Reader::new(&chunked).unwrap();
+        assert_eq!(r.tensors.len(), 2);
+        assert_eq!(r.tensors[0].ggml_type, GGML_TYPE_F32);
+        assert_eq!(r.tensors[1].ggml_type, GGML_TYPE_BF16);
+    }
+
+    /// The chunked writer rejects a tensor whose chunks total less than the
+    /// declared data_len (BadPayload) — the guard that catches a truncated
+    /// passthrough stream.
+    #[test]
+    fn streaming_writer_chunked_short_payload_rejected() {
+        let metas = vec![TensorMeta {
+            name: b"big.weight".to_vec(),
+            dims: vec![1024],
+            ggml_type: GGML_TYPE_BF16,
+            data_len: 2048, // 1024 BF16 elems * 2 B
+        }];
+        let mut out: Vec<u8> = Vec::new();
+        // Yield only 1000 bytes instead of 2048.
+        let err = write_gguf_streaming_chunked(&mut out, &[], &metas, 32, |_| {
+            Ok(vec![vec![0u8; 1000]])
+        })
+        .unwrap_err();
+        assert!(matches!(err, WriteError::BadPayload { got: 1000, .. }), "got {err:?}");
     }
 
     /// A streaming-written Q4_K tensor round-trips through the reader (same

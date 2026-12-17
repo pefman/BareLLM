@@ -193,6 +193,41 @@ fn classify(name: &str, dims: &[u64], n_elems: usize) -> Option<usize> {
     None
 }
 
+/// A lazy iterator that yields a passthrough tensor's raw bytes in fixed-size
+/// chunks, reading each chunk straight from its home shard on demand. This is
+/// what keeps a huge verbatim tensor (the ~40 GB PLE n-gram table) from ever
+/// being materialized whole: peak residency stays at one chunk. Used as the
+/// payload source for [`barellm_gguf::writer::write_gguf_streaming_chunked`].
+struct ShardChunkIter<'a> {
+    lazy: &'a barellm_gguf::shards::LazyGguf,
+    shard: u32,
+    /// File offset of the NEXT chunk to read.
+    next_offset: u64,
+    /// Bytes still to yield.
+    remaining: usize,
+    chunk: usize,
+}
+
+impl<'a> Iterator for ShardChunkIter<'a> {
+    type Item = Vec<u8>;
+
+    fn next(&mut self) -> Option<Vec<u8>> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let n = self.chunk.min(self.remaining);
+        let mut buf = vec![0u8; n];
+        self.lazy
+            .read_bytes(self.shard, self.next_offset, &mut buf)
+            .unwrap_or_else(|e| {
+                panic!("stream chunk @ shard {} off {}: {e:?}", self.shard, self.next_offset)
+            });
+        self.next_offset += n as u64;
+        self.remaining -= n;
+        Some(buf)
+    }
+}
+
 /// Quantize the multi-shard trunk into a single consolidated GGUF.
 pub fn quantize_trunk(
     shard1: &str,
@@ -340,64 +375,81 @@ pub fn quantize_trunk(
         .map(|t| t.n_bytes.unwrap_or(0) as usize)
         .collect();
 
-    let data_fn = |i: usize| -> Result<Vec<u8>, barellm_gguf::writer::WriteError> {
+    // Chunk size for streaming a huge passthrough tensor (the PLE n-gram table)
+    // straight from its shard to the writer without ever materializing it whole.
+    const PASSTHROUGH_CHUNK: usize = 16 << 20; // 16 MiB
+
+    let chunk_fn = |i: usize| -> Result<Box<dyn Iterator<Item = Vec<u8>>>, barellm_gguf::writer::WriteError> {
         let (shard, file_offset, src_type, dims) = &src[i];
         let tensor_meta = &metas[i];
         let slen = src_len[i];
-        // Read the tensor's source bytes from its home shard (lazy, on demand).
-        // For the huge PLE table we still read it whole here (40 GB < 64 GB RAM
-        // with basalt off); a future chunked variant would stream it to the
-        // writer directly, but `write_gguf_streaming`'s contract is one payload
-        // per call, so one-tensor residency is the bound.
-        let mut raw = vec![0u8; slen];
-        lazy.read_bytes(*shard, *file_offset, &mut raw)
-            .map_err(|e| barellm_gguf::writer::WriteError::Io(std::io::Error::other(format!(
-                "read '{}' @ shard {shard} off {file_offset}: {e:?}",
-                String::from_utf8_lossy(&tensor_meta.name)
-            ))))?;
+        let name = String::from_utf8_lossy(&tensor_meta.name).into_owned();
         match &decisions[i] {
-            Decision::Expert { per_expert } => {
+            // Passthrough (embeddings, PLE table, norms, router, biases, inject
+            // matrices): copy the source bytes VERBATIM, no decode. Huge tensors
+            // (the 40 GB PLE table) are streamed in 16 MiB chunks straight from
+            // the shard via a LAZY iterator, so peak residency stays at one
+            // chunk regardless of tensor size — this is what makes a full-trunk
+            // run RAM-safe.
+            Decision::Passthrough => Ok(Box::new(ShardChunkIter {
+                lazy: &lazy,
+                shard: *shard,
+                next_offset: *file_offset,
+                remaining: slen,
+                chunk: PASSTHROUGH_CHUNK,
+            })),
+            // Quantized tensors (experts / flat matrices): they MUST be decoded
+            // to f32 to quantize, and each is <= ~1 GB BF16 source, so reading
+            // the whole source payload is safe. Yield the Q4_K bytes as one
+            // chunk (the writer concatenates + pads exactly as for whole-payload).
+            Decision::Expert { .. } | Decision::Flat => {
+                let mut raw = vec![0u8; slen];
+                lazy.read_bytes(*shard, *file_offset, &mut raw).map_err(|e| {
+                    barellm_gguf::writer::WriteError::Io(std::io::Error::other(format!(
+                        "read '{name}' @ shard {shard} off {file_offset}: {e:?}"
+                    )))
+                })?;
                 let decoded = decode_tensor_explicit(dims, *src_type, &raw)
                     .map_err(|_| barellm_gguf::writer::WriteError::BadPayload {
-                        name: String::from_utf8_lossy(&tensor_meta.name).into_owned(),
+                        name: name.clone(),
                         got: raw.len(),
                         expected: "a decodable source payload",
                     })?;
-                let n_elems = dims.iter().product::<u64>() as usize;
-                let n_experts = n_elems / per_expert;
-                let mut qbytes = Vec::with_capacity((n_elems / QK_K) * Q4_K_BLOCK_BYTES);
-                for e in 0..n_experts {
-                    let start = e * per_expert;
-                    let slice = &decoded.data[start..start + per_expert];
-                    let n_blocks = per_expert / QK_K;
-                    let mut blk = vec![0u8; n_blocks * Q4_K_BLOCK_BYTES];
-                    let written =
-                        barellm_core::quant::q4_k::quantize_row_q4_k_ref(&mut blk, slice);
-                    debug_assert_eq!(written, n_blocks);
-                    qbytes.extend_from_slice(&blk);
-                }
-                Ok(qbytes)
+                let qbytes = match decisions[i] {
+                    Decision::Expert { per_expert } => {
+                        let n_elems = dims.iter().product::<u64>() as usize;
+                        let n_experts = n_elems / per_expert;
+                        let mut q = Vec::with_capacity((n_elems / QK_K) * Q4_K_BLOCK_BYTES);
+                        for e in 0..n_experts {
+                            let start = e * per_expert;
+                            let slice = &decoded.data[start..start + per_expert];
+                            let n_blocks = per_expert / QK_K;
+                            let mut blk = vec![0u8; n_blocks * Q4_K_BLOCK_BYTES];
+                            let written =
+                                barellm_core::quant::q4_k::quantize_row_q4_k_ref(&mut blk, slice);
+                            debug_assert_eq!(written, n_blocks);
+                            q.extend_from_slice(&blk);
+                        }
+                        q
+                    }
+                    _ => {
+                        let n_blocks = decoded.data.len() / QK_K;
+                        let mut q = vec![0u8; n_blocks * Q4_K_BLOCK_BYTES];
+                        let written =
+                            barellm_core::quant::q4_k::quantize_row_q4_k_ref(&mut q, &decoded.data);
+                        debug_assert_eq!(written, n_blocks);
+                        q
+                    }
+                };
+                Ok(Box::new(std::iter::once(qbytes)))
             }
-            Decision::Flat => {
-                let decoded = decode_tensor_explicit(dims, *src_type, &raw)
-                    .map_err(|_| barellm_gguf::writer::WriteError::BadPayload {
-                        name: String::from_utf8_lossy(&tensor_meta.name).into_owned(),
-                        got: raw.len(),
-                        expected: "a decodable source payload",
-                    })?;
-                let n_blocks = decoded.data.len() / QK_K;
-                let mut qbytes = vec![0u8; n_blocks * Q4_K_BLOCK_BYTES];
-                let written =
-                    barellm_core::quant::q4_k::quantize_row_q4_k_ref(&mut qbytes, &decoded.data);
-                debug_assert_eq!(written, n_blocks);
-                Ok(qbytes)
-            }
-            Decision::Passthrough { .. } => Ok(raw),
         }
     };
 
-    barellm_gguf::writer::write_gguf_streaming(&mut writer, &kv, &metas, alignment, data_fn)
-        .map_err(|e| format!("streaming write failed: {e}"))?;
+    barellm_gguf::writer::write_gguf_streaming_chunked(
+        &mut writer, &kv, &metas, alignment, chunk_fn,
+    )
+    .map_err(|e| format!("streaming write failed: {e}"))?;
     writer
         .flush()
         .map_err(|e| format!("flush '{output:?}': {e}"))?;
@@ -535,11 +587,12 @@ mod tests {
             return;
         };
 
-        // Quantize to a unique temp file.
-        let out = std::env::temp_dir().join(format!(
-            "barellm-q4k-roundtrip-{}.gguf",
-            std::process::id()
-        ));
+        // Quantize to a unique temp file. Write under the crate dir (disk-backed
+        // and gitignored via `*.gguf`), NOT the system temp dir: on this dev box
+        // `/tmp` is a 32 GB tmpfs (RAM-backed), so a multi-GB quant artifact
+        // there would eat RAM instead of disk.
+        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("barellm-q4k-roundtrip-{}.gguf", std::process::id()));
         let res = quantize_trunk(
             bf16.to_str().expect("bf16 path is utf-8"),
             out.as_path(),
