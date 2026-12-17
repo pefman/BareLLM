@@ -42,8 +42,10 @@ use barellm_core::Tensor;
 const GGML_F32: u32 = 0;
 /// ggml type id for Q4_K (`GGML_TYPE_Q4_K`, ggml.h:229).
 const GGML_Q4_K: u32 = 12;
-/// ggml type id for IQ2_XXS (`GGML_TYPE_IQ2_XXS`, ggml.h:222).
+/// ggml type id for IQ2_XXS (`GGML_TYPE_IQ2_XXS`, ggml.h:235).
 const GGML_IQ2_XXS: u32 = 16;
+/// ggml type id for IQ4_NL (`GGML_TYPE_IQ4_NL`, ggml.h:239).
+const GGML_IQ4_NL: u32 = 20;
 /// ggml type id for BF16 (`GGML_TYPE_BF16`, ggml.h:246).
 const GGML_BF16: u32 = 30;
 /// ggml type id for NVFP4 (`GGML_TYPE_NVFP4`, ggml.h:259) — the Blackwell-native
@@ -54,6 +56,11 @@ const GGML_NVFP4: u32 = 40;
 /// for 256 elements.
 pub const IQ2_XXS_BLOCK_BYTES: usize = 66;
 pub const IQ2_XXS_BLOCK_ELEMS: usize = 256;
+
+/// IQ4_NL block: 2 bytes scale d (f16) + 16 bytes packed nibbles = 18 bytes
+/// for 32 elements.
+pub const IQ4_NL_BLOCK_BYTES: usize = 18;
+pub const IQ4_NL_BLOCK_ELEMS: usize = 32;
 
 /// Decode a raw byte slice according to the GGUF tensor description.
 ///
@@ -118,6 +125,19 @@ fn decode(
         }
         let mut data = vec![0.0f32; n_elems];
         barellm_core::quant::iq2_xxs::dequantize_row_iq2_xxs(&mut data, &bytes[..expected_len], n_elems);
+        return Ok(Tensor::from_vec(shape, data));
+    }
+
+    // IQ4_NL is block-serialized (18 bytes per 32-element block: 2 bytes scale
+    // + 16 bytes packed nibbles). Same up-front handling, delegating to core codec.
+    if ggml_type == GGML_IQ4_NL {
+        let n_blocks = n_elems.div_ceil(IQ4_NL_BLOCK_ELEMS);
+        let expected_len = n_blocks * IQ4_NL_BLOCK_BYTES;
+        if bytes.len() < expected_len {
+            return Err(ReaderError::TooShort);
+        }
+        let mut data = vec![0.0f32; n_elems];
+        barellm_core::quant::iq4_nl::dequantize_row_iq4_nl(&mut data, &bytes[..expected_len], n_elems);
         return Ok(Tensor::from_vec(shape, data));
     }
 

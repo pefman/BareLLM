@@ -5,5 +5,6 @@
 //! Q8_0 / Q5_K / Q6_K land with the GGUF reader work in Phase B.
 
 pub mod iq2_xxs;
+pub mod iq4_nl;
 pub mod nvfp4;
 pub mod q4_k;
