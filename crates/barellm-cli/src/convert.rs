@@ -8,9 +8,12 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::{Read,SeekFrom};
 use std::path::Path;
 
-use safetensors::{SafeTensors, View, Dtype};
+use safetensors::{Dtype, SafeTensors, SafeTensorError};
+use barellm_container::writer::BarellmWriter;
+use barellm_container::metadata::TensorMeta;
 
 /// Mapping from NVIDIA HF naming to BareLLM block naming
 pub struct Nvfp4NameMapper;
@@ -273,6 +276,181 @@ pub fn read_safetensors_index(index_path: &Path) -> Result<HashMap<String, Strin
     }
     
     Ok(result)
+}
+
+/// NVFP4 tensor metadata (weight + scales extracted from safetensors)
+pub struct Nvfp4TensorData {
+    pub weight: Vec<u8>,          // Packed E2M1 nibbles
+    pub weight_scale: Vec<u8>,    // UE4M3 sub-block scales
+    pub weight_scale_2: Vec<f32>, // FP32 global scale
+    pub input_scale: Vec<f32>,    // FP32 input quantization scale (optional)
+}
+
+/// Read NVFP4 tensor components from safetensors
+pub fn read_nvfp4_tensor(
+    tensors: &SafeTensors,
+    base_name: &str,
+) -> Result<Nvfp4TensorData, String> {
+    // Try to read weight (packed E2M1 nibbles)
+    let weight_view = tensors.tensor(base_name)
+        .map_err(|e| format!("Tensor not found: {base_name}: {e}"))?;
+    let weight = weight_view.data().to_vec()
+        .map_err(|e| format!("Failed to read weight: {e}"))?;
+    
+    // Try to read weight_scale (UE4M3 sub-block scales)
+    let weight_scale = if let Ok(view) = tensors.tensor(&format!("{base_name}.weight_scale")) {
+        view.data().to_vec()
+            .map_err(|e| format!("Failed to read weight_scale: {e}"))?
+    } else {
+        Vec::new()
+    };
+    
+    // Try to read weight_scale_2 (FP32 global scale)
+    let weight_scale_2 = if let Ok(view) = tensors.tensor(&format!("{base_name}.weight_scale_2")) {
+        view.data().chunks_exact(4).flat_map(|c| [c[0], c[1], c[2], c[3]]).map(|c| f32::from_le_bytes(c)).collect::<Vec<f32>>()
+            .map_err(|e| format!("Failed to read weight_scale_2: {e}"))?
+    } else {
+        Vec::new()
+    };
+    
+    // Try to read input_scale (FP32 input quantization scale)
+    let input_scale = if let Ok(view) = tensors.tensor(&format!("{base_name}.input_scale")) {
+        view.data().chunks_exact(4).flat_map(|c| [c[0], c[1], c[2], c[3]]).map(|c| f32::from_le_bytes(c)).collect::<Vec<f32>>()
+            .map_err(|e| format!("Failed to read input_scale: {e}"))?
+    } else {
+        Vec::new()
+    };
+    
+    Ok(Nvfp4TensorData {
+        weight,
+        weight_scale,
+        weight_scale_2,
+        input_scale,
+    })
+}
+
+/// Main conversion function: safetensors directory → single .barellm file
+pub fn convert_safetensors_to_barellm(
+    input_dir: &Path,
+    output_path: &Path,
+) -> Result<(), String> {
+    // Load safetensors index
+    let index_path = input_dir.join("model.safetensors.index.json");
+    let weight_map = read_safetensors_index(&index_path)?;
+    
+    // Build writer
+    let mut writer = BarellmWriter::new(
+        "Qwen4-35B-A3B-NVFP4",
+        "Qwen4MoeForConditionalGeneration",
+        "35B-A3B",
+        "Apache 2.0",
+    );
+    
+    // Track which shard files we've opened
+    let mut opened_shards: HashMap<String, SafeTensors> = HashMap::new();
+    let mut tensor_count = 0;
+    
+    // Process each tensor in the index
+    for (nvidia_name, shard_file) in weight_map {
+        // Map NVIDIA name to BareLLM name
+        let barellm_name = match Nvfp4NameMapper::map_nvidia_to_barellm(&nvidia_name) {
+            Some(name) => name,
+            None => {
+                eprintln!("Warning: skipping unmapped tensor: {nvidia_name}");
+                continue;
+            }
+        };
+        
+        // Open shard if not already cached
+        if !opened_shards.contains_key(&shard_file) {
+            let shard_path = input_dir.join(&shard_file);
+            let file_data = fs::read(&shard_path)
+                .map_err(|e| format!("Failed to read {}: {e}", shard_path.display()))?;
+            let tensors = SafeTensors::deserialize(&file_data)
+                .map_err(|e| format!("Failed to deserialize {}: {e}", shard_path.display()))?;
+            opened_shards.insert(shard_file.clone(), tensors);
+        }
+        
+        let tensors = opened_shards.get(&shard_file).unwrap();
+        
+        // Check if this is an NVFP4 quantized tensor (has weight_scale_2)
+        if nvidia_name.ends_with(".weight_scale_2") {
+            // Extract base name (strip .weight_scale_2)
+            let base_name = &nvidia_name[..nvidia_name.len() - ".weight_scale_2".len()];
+            
+            // Read NVFP4 components
+            match read_nvfp4_tensor(tensors, base_name) {
+                Ok(nvfp4_data) => {
+                    // Pack into single tensor blob with metadata
+                    // Format: [weight | weight_scale | weight_scale_2 | input_scale]
+                    let mut blob = Vec::new();
+                    blob.extend_from_slice(&nvfp4_data.weight);
+                    blob.extend_from_slice(&nvfp4_data.weight_scale);
+                    blob.extend_from_slice(&(nvfp4_data.weight_scale_2.len() as u64).to_le_bytes());
+                    for scale in &nvfp4_data.weight_scale_2 {
+                        blob.extend_from_slice(&scale.to_le_bytes());
+                    }
+                    blob.extend_from_slice(&(nvfp4_data.input_scale.len() as u64).to_le_bytes());
+                    for scale in &nvfp4_data.input_scale {
+                        blob.extend_from_slice(&scale.to_le_bytes());
+                    }
+                    
+                    // Add to writer
+                    writer.add_tensor_auto(
+                        &barellm_name,
+                        vec![], // Shape unknown from safetensors metadata alone
+                        "NVFP4",
+                        blob,
+                    );
+                    
+                    tensor_count += 1;
+                    if tensor_count % 100 == 0 {
+                        println!("Converted {tensor_count} tensors...");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Warning: failed to read NVFP4 tensor {base_name}: {e}");
+                }
+            }
+        } else if !nvidia_name.ends_with(".weight_scale") && !nvidia_name.ends_with(".input_scale") {
+            // Non-NVFP4 tensor (embeddings, norms, etc.)
+            if let Ok(view) = tensors.tensor(&nvidia_name) {
+                match view.dtype() {
+                    Dtype::F32 => {
+                        let data = view.data().chunks_exact(4).flat_map(|c| [c[0], c[1], c[2], c[3]]).map(|c| f32::from_le_bytes(c)).collect::<Vec<f32>>()
+                            .map_err(|e| format!("Failed to read f32 tensor: {e}"))?;
+                        writer.add_tensor_auto(
+                            &barellm_name,
+                            view.shape().to_vec(),
+                            "F32",
+                            data.as_bytes()[..data.len() * 4].to_vec(),
+                        );
+                        tensor_count += 1;
+                    }
+                    Dtype::BF16 => {
+                        let data = view.data().to_vec();
+                        writer.add_tensor_auto(
+                            &barellm_name,
+                            view.shape().to_vec(),
+                            "BF16",
+                            data.to_vec(),
+                        );
+                        tensor_count += 1;
+                    }
+                    _ => {
+                        eprintln!("Warning: skipping unsupported dtype for {barellm_name}");
+                    }
+                }
+            }
+        }
+    }
+    
+    // Write final .barellm file
+    writer.write(output_path)
+        .map_err(|e| format!("Failed to write .barellm: {e}"))?;
+    
+    println!("Conversion complete: {tensor_count} tensors written to {}", output_path.display());
+    Ok(())
 }
 
 #[cfg(test)]

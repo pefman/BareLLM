@@ -26,6 +26,7 @@ barellm-tok = { path = "crates/barellm-tok" }
 barellm-hf = { path = "crates/barellm-hf" }
 barellm-testkit = { path = "crates/barellm-testkit" }
 barellm-cuda = { path = "crates/barellm-cuda" }
+barellm-container = { path = "crates/barellm-container" }
 safetensors = "0.8"
 
 # Phase A/B stubs declare deps ahead of wiring (tok/hf → core, cli → tok/hf,

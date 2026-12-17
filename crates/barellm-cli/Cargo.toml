@@ -20,6 +20,7 @@ barellm-tok.workspace = true
 barellm-hf.workspace = true
 # NVIDIA NVFP4 safetensors → .barellm converter (Phase 4)
 safetensors.workspace = true
+barellm-container.workspace = true
 # GPU decode mirror (`--gpu`). Optional so the default build stays truly
 # offline / toolkit-free: barellm-cuda's build.rs needs the CUDA toolkit to
 # emit `-lcudart`/`-lcuda` link flags, which a CPU-only host will not have.
