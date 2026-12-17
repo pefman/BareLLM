@@ -104,40 +104,14 @@ pub const IQ2XXS_GRID: [u64; 256] = [
     0x2b2b082b08080808, 0x2b2b190808192b08, 0x2b2b2b0819190808, 0x2b2b2b1908081908,
 ];
 
-/// Convert ggml_half (IEEE 754 half-precision) to f32
-/// Reference: ggml-common.h GGML_FP16_TO_FP32 macro
+/// Convert ggml_half (IEEE 754 half-precision) to f32.
+///
+/// Delegates to the workspace-pinned `dtype::f16_bits_to_f32`, which is the
+/// bit-exact port of `ggml_compute_fp16_to_fp32`
+/// (`~/.unsloth/llama.cpp/ggml/src/ggml-impl.h:408-429`).
 #[inline]
 fn half_to_f32(h: u16) -> f32 {
-    let sign = ((h >> 15) & 1) as u32;
-    let exp = ((h >> 10) & 0x1f) as i32;
-    let mant = (h & 0x3ff) as u32;
-    
-    let result = if exp == 0 {
-        // Subnormal or zero
-        if mant == 0 {
-            f32::from_bits(sign << 31)
-        } else {
-            // Subnormal: normalize and convert
-            let mut mant_norm = mant | 0x400;
-            let mut exp_norm = -14;
-            while mant_norm & 0x400 == 0 {
-                mant_norm <<= 1;
-                exp_norm -= 1;
-            }
-            mant_norm &= !0x400;
-            let f32_exp = (exp_norm + 127) as u32;
-            f32::from_bits((sign << 31) | (f32_exp << 23) | (mant_norm << 13))
-        }
-    } else if exp == 31 {
-        // Inf or NaN
-        f32::from_bits((sign << 31) | (0xff << 23) | (mant << 13))
-    } else {
-        // Normal number
-        let f32_exp = (exp - 15 + 127) as u32;
-        f32::from_bits((sign << 31) | (f32_exp << 23) | (mant << 13))
-    };
-    
-    result
+    crate::dtype::f16_bits_to_f32(h)
 }
 
 /// IQ2_XXS block size: 66 bytes (2 for scale + 64 for qs)

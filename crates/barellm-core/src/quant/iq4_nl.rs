@@ -55,11 +55,12 @@ pub fn dequantize_row_iq4_nl(out: &mut [f32], data: &[u8], n_elems: usize) {
         let d = f16_bits_to_f32(d_bits);
 
         // Extract qs: 16 bytes, each byte packs 2 nibbles -> 32 elements
+        // C reference: y[j] = d * kvalues[qs[j] & 0xf]; y[j+16] = d * kvalues[qs[j] >> 4]
         let qs_start = block_start + 2;
         for j in 0..(QK4_NL / 2) {
             let byte = data[qs_start + j];
-            out[y_idx] = d * KVALUES_IQ4NL[(byte & 0xf) as usize] as f32;
-            out[y_idx + QK4_NL / 2] = d * KVALUES_IQ4NL[(byte >> 4) as usize] as f32;
+            out[y_idx + j] = d * KVALUES_IQ4NL[(byte & 0xf) as usize] as f32;
+            out[y_idx + j + QK4_NL / 2] = d * KVALUES_IQ4NL[(byte >> 4) as usize] as f32;
         }
 
         y_idx += QK4_NL;

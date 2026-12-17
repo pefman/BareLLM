@@ -233,19 +233,26 @@ mod tests {
 
     #[test]
     fn test_get_scale_min_k4() {
-        // Test with known values
+        // Test that the implementation matches the C reference logic
         let scales = [0x0A, 0x1B, 0x2C, 0x3D, 0x4E, 0x5F, 0x60, 0x71, 0x82, 0x93, 0xA4, 0xB5];
 
-        // j < 4 case
+        // j < 4 case: d = q[j] & 63, m = q[j+4] & 63
         let (d, m) = get_scale_min_k4(0, &scales);
-        assert_eq!(d, 0x0A & 63);
-        assert_eq!(m, 0x1B & 63);
+        assert_eq!(d, scales[0] & 63);
+        assert_eq!(m, scales[4] & 63);
 
-        // j >= 4 case
+        let (d, m) = get_scale_min_k4(2, &scales);
+        assert_eq!(d, scales[2] & 63);
+        assert_eq!(m, scales[6] & 63);
+
+        // j >= 4 case: d = (q[j+4] & 0xF) | ((q[j-4] >> 6) << 4)
+        //              m = (q[j+4] >> 4) | ((q[j] >> 6) << 4)
         let (d, m) = get_scale_min_k4(4, &scales);
-        assert_eq!(
-            d,
-            (scales[8] & 0xF) | ((scales[0] >> 6) << 4)
-        );
+        assert_eq!(d, (scales[8] & 0xF) | ((scales[0] >> 6) << 4));
+        assert_eq!(m, (scales[8] >> 4) | ((scales[4] >> 6) << 4));
+
+        let (d, m) = get_scale_min_k4(5, &scales);
+        assert_eq!(d, (scales[9] & 0xF) | ((scales[1] >> 6) << 4));
+        assert_eq!(m, (scales[9] >> 4) | ((scales[5] >> 6) << 4));
     }
 }
