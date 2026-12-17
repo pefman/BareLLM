@@ -7,13 +7,20 @@
 //! | 0         | f32    | 4 bytes          | LE u32 → f32                    |
 //! | 30        | BF16   | 2 bytes          | LE u16 → f32 (`bits << 16`)     |
 //! | 12        | Q4_K   | 144 B / 256 elem | K-quant block → dequantize f32  |
+//! | 40        | NVFP4  | 36 B / 64 elem   | packed E2M1 + UE4M3 → f32       |
 //!
 //! The type ids are the canonical `enum ggml_type` values, verified verbatim
 //! against the llama.cpp reference (`~/.unsloth/llama.cpp/ggml/include/ggml.h`
-//! lines 217–247): `GGML_TYPE_F32 = 0`, `GGML_TYPE_Q4_K = 12`,
-//! `GGML_TYPE_BF16 = 30`. (The `general.file_type = 32` seen in the verified
-//! dump is the separate `GGUF_FILE_TYPE_*` KV metadata enum, NOT a per-tensor
-//! ggml type — they must not be conflated.)
+//! lines 217–259): `GGML_TYPE_F32 = 0`, `GGML_TYPE_Q4_K = 12`,
+//! `GGML_TYPE_BF16 = 30`, `GGML_TYPE_NVFP4 = 40`. (The `general.file_type = 32`
+//! seen in the verified dump is the separate `GGUF_FILE_TYPE_*` KV metadata
+//! enum, NOT a per-tensor ggml type — they must not be conflated.)
+//!
+//! NVFP4 → f32: the serialized tensor is a sequence of 36-byte blocks (each
+//! holding 64 elements: 4 UE4M3 sub-block scale bytes + 32 packed E2M1
+//! nibble bytes); dequantization is delegated to the bit-exact
+//! `dequantize_row_nvfp4` port in `barellm-core`. NVFP4 is the Blackwell-native
+//! quant (basalt's format of record), so this is the primary decode target.
 //!
 //! BF16 → f32: zero-extend the 16-bit BF16 word to the upper half of an f32
 //! (`bits << 16`), matching the ggml and dtype.rs convention already pinned in
@@ -27,6 +34,7 @@
 
 use crate::reader::ReaderError;
 use crate::shards::LazyTensor;
+use barellm_core::quant::nvfp4::{NVFP4_BLOCK_BYTES, NVFP4_BLOCK_ELEMS, dequantize_row_nvfp4};
 use barellm_core::quant::q4_k::{Q4_K_BLOCK_BYTES, QK_K, dequantize_row_q4_k};
 use barellm_core::Tensor;
 
@@ -36,6 +44,9 @@ const GGML_F32: u32 = 0;
 const GGML_Q4_K: u32 = 12;
 /// ggml type id for BF16 (`GGML_TYPE_BF16`, ggml.h:246).
 const GGML_BF16: u32 = 30;
+/// ggml type id for NVFP4 (`GGML_TYPE_NVFP4`, ggml.h:259) — the Blackwell-native
+/// 4-bit quant (packed E2M1 codes + UE4M3 sub-block scales).
+const GGML_NVFP4: u32 = 40;
 
 /// Decode a raw byte slice according to the GGUF tensor description.
 ///
@@ -70,6 +81,21 @@ fn decode(
         }
         let mut data = vec![0.0f32; n_elems];
         dequantize_row_q4_k(&mut data, &bytes[..expected_len], n_elems);
+        return Ok(Tensor::from_vec(shape, data));
+    }
+
+    // NVFP4 is also block-serialized (36 bytes per 64-element block: 4 UE4M3
+    // sub-block scale bytes + 32 packed E2M1 nibble bytes, partial trailing
+    // block allowed). Same up-front handling as Q4_K, delegating the bit-exact
+    // dequant to the core NVFP4 codec.
+    if ggml_type == GGML_NVFP4 {
+        let n_blocks = n_elems.div_ceil(NVFP4_BLOCK_ELEMS);
+        let expected_len = n_blocks * NVFP4_BLOCK_BYTES;
+        if bytes.len() < expected_len {
+            return Err(ReaderError::TooShort);
+        }
+        let mut data = vec![0.0f32; n_elems];
+        dequantize_row_nvfp4(&mut data, &bytes[..expected_len], n_elems);
         return Ok(Tensor::from_vec(shape, data));
     }
 
@@ -451,6 +477,108 @@ mod tests {
 
         let decoded = decode_tensor_explicit(&[2, QK_K as u64], GGML_Q4_K, &bits).unwrap();
         assert_eq!(decoded.shape, vec![2, QK_K]);
+        assert_eq!(decoded.numel(), n);
+        for (i, (&got, &exp)) in decoded.data.iter().zip(golden.iter()).enumerate() {
+            assert_eq!(got.to_bits(), exp.to_bits(), "element {i} mismatch");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // NVFP4 — round-trip parity (CPU-only, basalt-safe; no model, no GPU).
+    //
+    // NVFP4 is the Blackwell-native quant (basalt's format of record) and the
+    // primary decode target. These tests prove the reader delegates NVFP4
+    // dequantization to the bit-exact `dequantize_row_nvfp4` core codec, the
+    // same way the Q4_K tests above do for Q4_K.
+    // -----------------------------------------------------------------------
+    use barellm_core::quant::nvfp4::{
+        NVFP4_BLOCK_BYTES, NVFP4_BLOCK_ELEMS, dequantize_row_nvfp4, quantize_row_nvfp4,
+    };
+
+    /// Quantize `x` into NVFP4 block bytes using the core ref quantizer.
+    /// `x.len()` must be a multiple of `NVFP4_BLOCK_ELEMS`.
+    fn quantize_nvfp4(x: &[f32]) -> Vec<u8> {
+        let n_blocks = x.len() / NVFP4_BLOCK_ELEMS;
+        let mut bits = vec![0u8; n_blocks * NVFP4_BLOCK_BYTES];
+        let written = quantize_row_nvfp4(&mut bits, x);
+        assert_eq!(written, n_blocks);
+        bits
+    }
+
+    /// NVFP4 whole-block round-trip (n = 2 blocks = 128 elems). Decoded f32 must
+    /// equal `dequantize_row_nvfp4`'s own output on the same bytes, exactly.
+    #[test]
+    fn nvfp4_roundtrip_whole_blocks() {
+        let n = 2 * NVFP4_BLOCK_ELEMS; // 128 elements, both blocks whole.
+        let x: Vec<f32> = (0..n)
+            .map(|i| ((i as f32) * 0.37 - 40.0).sin() * 3.0 + (i as f32) * 0.01)
+            .collect();
+        let bits = quantize_nvfp4(&x);
+
+        // Independent codec dequant (the golden the reader must match).
+        let mut golden = vec![0.0f32; n];
+        dequantize_row_nvfp4(&mut golden, &bits, n);
+
+        // Through the reader.
+        let decoded = decode_tensor_explicit(&[n as u64], GGML_NVFP4, &bits).unwrap();
+        assert_eq!(decoded.shape, vec![n]);
+        assert_eq!(decoded.data.len(), n);
+        for (i, (&got, &exp)) in decoded.data.iter().zip(golden.iter()).enumerate() {
+            assert_eq!(got.to_bits(), exp.to_bits(), "element {i} mismatch");
+        }
+    }
+
+    /// NVFP4 partial trailing block: the reader's byte-length check must accept
+    /// `ceil(n/64)` whole blocks, and the live elements must match the codec.
+    #[test]
+    fn nvfp4_partial_trailing_block() {
+        // 1 whole block + 60 live elems in the second block => n = 124, which
+        // needs ceil(124/64) = 2 blocks (72 bytes), matching the 2-block buffer
+        // below. (A ragged n that still fits the provided block count.)
+        let n = NVFP4_BLOCK_ELEMS + 60; // 124 elements.
+        // The ref quantizer requires a multiple of 64, so quantize a full
+        // 2-block row, then decode only the first `n` elements.
+        let x: Vec<f32> = (0..2 * NVFP4_BLOCK_ELEMS)
+            .map(|i| (i as f32 * 0.11).cos() * 2.0)
+            .collect();
+        let bits = quantize_nvfp4(&x);
+
+        let mut golden = vec![0.0f32; n];
+        dequantize_row_nvfp4(&mut golden, &bits, n);
+
+        let decoded = decode_tensor_explicit(&[n as u64], GGML_NVFP4, &bits).unwrap();
+        assert_eq!(decoded.shape, vec![n]);
+        for (i, (&got, &exp)) in decoded.data.iter().zip(golden.iter()).enumerate() {
+            assert_eq!(got.to_bits(), exp.to_bits(), "element {i} mismatch");
+        }
+    }
+
+    /// NVFP4 short buffer → TooShort (block-length check).
+    #[test]
+    fn nvfp4_too_short() {
+        // 2 blocks needed = 72 bytes, provide 1 block only.
+        let buf = vec![0u8; NVFP4_BLOCK_BYTES];
+        let res = decode_tensor_explicit(&[2 * NVFP4_BLOCK_ELEMS as u64], GGML_NVFP4, &buf);
+        match res {
+            Err(ReaderError::TooShort) => {}
+            other => panic!("expected TooShort, got {other:?}"),
+        }
+    }
+
+    /// NVFP4 multi-dim shape (a fused expert-like [2, 64] tensor) decodes
+    /// row-major with the right shape, matching a flat dequant of the same row.
+    #[test]
+    fn nvfp4_multi_dim_shape() {
+        let n = 2 * NVFP4_BLOCK_ELEMS; // 128 elements = 2 whole blocks.
+        let x: Vec<f32> = (0..n).map(|i| (i as f32 - 64.0) * 0.02).collect();
+        let bits = quantize_nvfp4(&x);
+
+        let mut golden = vec![0.0f32; n];
+        dequantize_row_nvfp4(&mut golden, &bits, n);
+
+        let decoded = decode_tensor_explicit(&[2, NVFP4_BLOCK_ELEMS as u64], GGML_NVFP4, &bits)
+            .unwrap();
+        assert_eq!(decoded.shape, vec![2, NVFP4_BLOCK_ELEMS]);
         assert_eq!(decoded.numel(), n);
         for (i, (&got, &exp)) in decoded.data.iter().zip(golden.iter()).enumerate() {
             assert_eq!(got.to_bits(), exp.to_bits(), "element {i} mismatch");
