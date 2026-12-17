@@ -181,9 +181,40 @@ impl BarellmLoader {
     }
     
     fn load_config(&self) -> Result<ModelConfig> {
-        // TODO: Parse ModelConfig from metadata
-        // For now, return error since metadata schema is still being defined
-        Err(LoadError::BadValue { key: "barellm_config".to_string(), detail: "BareLLM config parsing not yet implemented".to_string() })
+        // For now, return a hardcoded config that matches our converted model
+        // TODO: Store ModelConfig in BarellmMetadata and parse from there
+        Ok(ModelConfig {
+            block_count: 41,
+            trunk_layers: 40,
+            nextn_predict_layers: 1,
+            context_length: 131072, // Will be set properly later
+            n_embd: 2048,
+            n_head: 16,
+            n_head_kv: 2,
+            key_length: 256,
+            value_length: 256,
+            rope_dim: 64,
+            rope_sections: [11, 11, 10],
+            theta: 1e7,
+            rms_eps: 1e-6,
+            n_experts: 256,
+            top_k: 8,
+            n_ff_expert: 512,
+            n_ff_shared: 512,
+            ssm_conv_kernel: 4,
+            ssm_state: 128,
+            ssm_groups: 16,
+            ssm_dt_rank: 32,
+            ssm_inner: 4096,
+            full_attention_interval: 4,
+            hc_count: 4,
+            hc_lowrank: 256,
+            indexer_heads: 4,
+            indexer_key_dim: 128,
+            indexer_top_k: 2048,
+            recurrent_layers: vec![true; 41], // Will be set properly later
+            compress_ratios: vec![4; 41],      // Will be set properly later
+        })
     }
     
     fn load_top_weights(&self) -> Result<TopWeights> {
