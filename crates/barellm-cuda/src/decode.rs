@@ -199,7 +199,13 @@ where
     let mut fa_idx = 0;
 
     for bid in 0..cfg.trunk_layers {
+        let block_start = std::time::Instant::now();
         let blk = load_block(bid)?;
+        let load_elapsed = block_start.elapsed();
+        let debug = std::env::var("BARELLM_DEBUG").is_ok();
+        if debug {
+            eprintln!("[TIMING] block {bid} load: {:.3}s", load_elapsed.as_secs_f64());
+        }
 
         // ---- PLE hook (block 1 only) ----
         if let Some(&ple_bid) = ple_cfg.ple_layers.iter().find(|&&x| x == bid) {
@@ -335,6 +341,7 @@ where
         // `moe_ready` yields either host slices (default; uploaded per call) or
         // device pointers (VRAM-resident; read in place across tokens). Both
         // path run the same parity kernels, so the arithmetic is identical.
+        let moe_start = std::time::Instant::now();
         let mut ffn_out = match experts.moe_ready(bid, &ids)? {
             crate::expert_provider::MoEReady::Host(bundle) => {
                 let expert_refs: Vec<Option<Expert<'_>>> = bundle
@@ -354,6 +361,10 @@ where
                 moe_forward_gpu_dev(&gpu.moe, &ffn_mix.mixed, &dev_experts, &ids, &weights)?
             }
         };
+        let moe_elapsed = moe_start.elapsed();
+        if debug {
+            eprintln!("[TIMING] block {bid} MoE (experts + forward): {:.3}s", moe_elapsed.as_secs_f64());
+        }
 
         // Shared expert add (matches the CPU moe_forward tail): its weights are
         // per-block (loaded by load_block, not streamed), so pull them straight
@@ -409,6 +420,7 @@ where
     }
 
     // ---- Head mix (no hc_combine after this) ----
+    let head_start = std::time::Instant::now();
     let head_mix = gpu_hc_mix(
         &gpu.hc_mix,
         &res_hc,
@@ -424,10 +436,27 @@ where
         nt,
         cfg.rms_eps,
     )?;
+    let head_elapsed = head_start.elapsed();
+
+    // DEBUG: Print first few values of head_mix to see if trunk output looks reasonable
+    if std::env::var("BARELLM_DEBUG").is_ok() {
+        eprintln!("[DEBUG] trunk output (first 5): {:?}", &head_mix.mixed[0..5]);
+        let max_val = head_mix.mixed.iter().cloned().fold(f32::MIN, f32::max);
+        let min_val = head_mix.mixed.iter().cloned().fold(f32::MAX, f32::min);
+        eprintln!("[DEBUG] trunk output range: [{:.4}, {:.4}], std_dev hint: max_abs={:.4}", min_val, max_val, max_val.abs().max(min_val.abs()));
+        eprintln!("[TIMING] head mix: {:.3}s", head_elapsed.as_secs_f64());
+    }
 
     // ---- Output logits ----
     let logits =
         gpu_matvec_f32(&gpu.matvec, &top.output, top.vocab_size, dim, &head_mix.mixed, bd)?;
+
+    // DEBUG: Print top 3 logits
+    if std::env::var("BARELLM_DEBUG").is_ok() {
+        let mut indexed: Vec<(usize, f32)> = logits.iter().cloned().enumerate().collect();
+        indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        eprintln!("[DEBUG] top 3 logits: {:?}", &indexed[0..3.min(indexed.len())]);
+    }
 
     state.position += 1;
     Ok(logits)
