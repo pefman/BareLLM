@@ -89,6 +89,9 @@ pub struct MetadataInfo {
     pub created: String,
     pub tool: String,
     pub checksum: Option<String>,
+    /// Model architecture configuration (Qwen4 config.json fields).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<serde_json::Value>,
     /// Additional key-value metadata (e.g., PLE hash constants).
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub extra: std::collections::HashMap<String, Vec<i64>>,

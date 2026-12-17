@@ -262,6 +262,129 @@ pub fn read_safetensors_index(index_path: &Path) -> Result<HashMap<String, Strin
     Ok(result)
 }
 
+/// Extract architecture config from HF config.json and convert to GGUF-style
+/// KV map. This maps HF naming (e.g. `text_config.num_hidden_layers`) to the
+/// GGUF key names the engine expects (e.g. `qwen4exp.block_count`).
+fn extract_config_kv(config: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let text = config
+        .get("text_config")
+        .ok_or("config.json missing text_config")?;
+    
+    let num_layers = text.get("num_hidden_layers").and_then(|v| v.as_u64())
+        .ok_or("missing text_config.num_hidden_layers")?;
+    let num_nextn = text.get("mtp_num_hidden_layers").and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let num_experts = text.get("num_experts").and_then(|v| v.as_u64())
+        .ok_or("missing text_config.num_experts")?;
+    let top_k = text.get("num_experts_per_tok").and_then(|v| v.as_u64())
+        .ok_or("missing text_config.num_experts_per_tok")?;
+    let n_embd = text.get("hidden_size").and_then(|v| v.as_u64())
+        .ok_or("missing text_config.hidden_size")?;
+    let hc_count = text.get("hc_count").and_then(|v| v.as_u64())
+        .ok_or("missing text_config.hc_count")?;
+    let hc_lowrank = text.get("hc_lowrank").and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let n_head = text.get("num_attention_heads").and_then(|v| v.as_u64())
+        .ok_or("missing text_config.num_attention_heads")?;
+    let n_head_kv = text.get("num_key_value_heads").and_then(|v| v.as_u64())
+        .ok_or("missing text_config.num_key_value_heads")?;
+    let key_length = text.get("head_dim").and_then(|v| v.as_u64())
+        .ok_or("missing text_config.head_dim")?;
+    let value_length = key_length; // Qwen4 uses same for Q/K
+    let context_length = text.get("max_position_embeddings").and_then(|v| v.as_u64())
+        .ok_or("missing text_config.max_position_embeddings")?;
+    let rope_theta = text
+        .get("rope_parameters")
+        .and_then(|v| v.get("rope_theta").and_then(|t| t.as_f64()))
+        .ok_or("missing text_config.rope_parameters.rope_theta")? as f32;
+    let rms_eps = text.get("rms_norm_eps").and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(1e-6);
+    let n_ff_expert = text.get("moe_intermediate_size").and_then(|v| v.as_u64())
+        .ok_or("missing text_config.moe_intermediate_size")?;
+    let n_ff_shared = text.get("shared_expert_intermediate_size").and_then(|v| v.as_u64())
+        .unwrap_or(n_ff_expert);
+    let ssm_conv_kernel = text.get("linear_conv_kernel_dim").and_then(|v| v.as_u64())
+        .unwrap_or(4);
+    let ssm_state = 128; // Hardcoded per Qwen4 spec
+    let ssm_groups = text.get("linear_num_key_heads").and_then(|v| v.as_u64())
+        .unwrap_or(16);
+    let ssm_dt_rank = text.get("ssm_dt_rank").and_then(|v| v.as_u64())
+        .unwrap_or(32);
+    let interval = text.get("full_attention_interval").and_then(|v| v.as_u64())
+        .ok_or("missing text_config.full_attention_interval")?;
+    let indexer_heads = text.get("indexer_n_heads").and_then(|v| v.as_u64())
+        .unwrap_or(4);
+    let indexer_key_dim = text.get("indexer_head_dim").and_then(|v| v.as_u64())
+        .unwrap_or(128);
+    let indexer_top_k = text.get("indexer_budget").and_then(|v| v.as_u64())
+        .unwrap_or(2048);
+    
+    // Extract layer_types to build recurrent_layers boolean array.
+    let layer_types = text.get("layer_types").and_then(|v| v.as_array())
+        .ok_or("missing text_config.layer_types")?;
+    let recurrent_layers: Vec<bool> = layer_types
+        .iter()
+        .map(|v| v.as_str() == Some("linear_attention"))
+        .collect();
+    
+    // Extract mrope_section from rope_parameters.
+    let mrope_section = text
+        .get("rope_parameters")
+        .and_then(|v| v.get("mrope_section").and_then(|s| s.as_array()))
+        .ok_or("missing rope_parameters.mrope_section")?;
+    let dimension_sections: Vec<u64> = if mrope_section.len() >= 3 {
+        vec![
+            mrope_section[0].as_u64().unwrap_or(0),
+            mrope_section[1].as_u64().unwrap_or(0),
+            mrope_section[2].as_u64().unwrap_or(0),
+            0, // Padding to 4 elements.
+        ]
+    } else {
+        vec![0, 0, 0, 0]
+    };
+    
+    // Rope dimension: partial_rotary_factor * head_dim.
+    let partial_rotary = text.get("partial_rotary_factor").and_then(|v| v.as_f64())
+        .unwrap_or(0.25);
+    let rope_dim = (key_length as f64 * partial_rotary) as u64;
+    
+    // Build KV map.
+    let mut kv = serde_json::Map::new();
+    kv.insert("qwen4exp.block_count".to_string(), serde_json::json!(num_layers));
+    kv.insert("qwen4exp.nextn_predict_layers".to_string(), serde_json::json!(num_nextn));
+    kv.insert("qwen4exp.context_length".to_string(), serde_json::json!(context_length));
+    kv.insert("qwen4exp.embedding_length".to_string(), serde_json::json!(n_embd));
+    kv.insert("qwen4exp.attention.head_count".to_string(), serde_json::json!(n_head));
+    kv.insert("qwen4exp.attention.head_count_kv".to_string(), serde_json::json!(n_head_kv));
+    kv.insert("qwen4exp.attention.key_length".to_string(), serde_json::json!(key_length));
+    kv.insert("qwen4exp.attention.value_length".to_string(), serde_json::json!(value_length));
+    kv.insert("qwen4exp.rope.dimension_count".to_string(), serde_json::json!(rope_dim));
+    kv.insert("qwen4exp.rope.freq_base".to_string(), serde_json::json!(rope_theta));
+    kv.insert("qwen4exp.attention.layer_norm_rms_epsilon".to_string(), serde_json::json!(rms_eps));
+    kv.insert("qwen4exp.expert_count".to_string(), serde_json::json!(num_experts));
+    kv.insert("qwen4exp.expert_used_count".to_string(), serde_json::json!(top_k));
+    kv.insert("qwen4exp.expert_feed_forward_length".to_string(), serde_json::json!(n_ff_expert));
+    kv.insert("qwen4exp.expert_shared_feed_forward_length".to_string(), serde_json::json!(n_ff_shared));
+    kv.insert("qwen4exp.ssm.conv_kernel".to_string(), serde_json::json!(ssm_conv_kernel));
+    kv.insert("qwen4exp.ssm.state_size".to_string(), serde_json::json!(ssm_state));
+    kv.insert("qwen4exp.ssm.group_count".to_string(), serde_json::json!(ssm_groups));
+    kv.insert("qwen4exp.ssm.time_step_rank".to_string(), serde_json::json!(ssm_dt_rank));
+    kv.insert("qwen4exp.full_attention_interval".to_string(), serde_json::json!(interval));
+    kv.insert("qwen4exp.hyper_connection.count".to_string(), serde_json::json!(hc_count));
+    kv.insert("qwen4exp.hyper_connection.low_rank".to_string(), serde_json::json!(hc_lowrank));
+    kv.insert("qwen4exp.attention.indexer.head_count".to_string(), serde_json::json!(indexer_heads));
+    kv.insert("qwen4exp.attention.indexer.key_length".to_string(), serde_json::json!(indexer_key_dim));
+    kv.insert("qwen4exp.attention.indexer.top_k".to_string(), serde_json::json!(indexer_top_k));
+    kv.insert("qwen4exp.attention.recurrent_layers".to_string(), serde_json::json!(recurrent_layers));
+    
+    // Use actual mrope_section from config.
+    kv.insert("qwen4exp.rope.dimension_sections".to_string(), serde_json::json!(dimension_sections));
+    kv.insert("qwen4exp.attention.compress_ratios".to_string(), serde_json::json!(vec![4u64; num_layers as usize]));
+    
+    Ok(serde_json::Value::Object(kv))
+}
+
 // ---------------------------------------------------------------------------
 // Streaming writer
 // ---------------------------------------------------------------------------
@@ -358,6 +481,7 @@ impl StreamingWriter {
         architecture: &str,
         size_label: &str,
         license: &str,
+        config: Option<serde_json::Value>,
     ) -> Result<(), String> {
         let metadata = BarellmMetadata {
             version: "barellm-1.0".to_string(),
@@ -375,8 +499,9 @@ impl StreamingWriter {
             metadata: Some(barellm_container::metadata::MetadataInfo {
                 created: created_stamp(),
                 tool: format!("barellm-convert ({} tensors)", self.entries.len()),
-                extra: std::mem::take(&mut self.extra),
                 checksum: None,
+                config,
+                extra: std::mem::take(&mut self.extra),
             }),
         };
         let json =
@@ -662,6 +787,14 @@ pub fn convert_safetensors_to_barellm(
 
     let index_path = input_dir.join("model.safetensors.index.json");
     let weight_map = read_safetensors_index(&index_path)?;
+
+    // Read config.json for model architecture parameters.
+    let config_path = input_dir.join("config.json");
+    let config_json = std::fs::read_to_string(&config_path)
+        .map_err(|e| format!("read config.json: {e}"))?;
+    let config_value: serde_json::Value = serde_json::from_str(&config_json)
+        .map_err(|e| format!("parse config.json: {e}"))?;
+    let config_kv = extract_config_kv(&config_value)?;
 
     // ---- Classify ------------------------------------------------------
     // NVFP4 groups: base name → {component → (nvidia_name, shard)}.
@@ -980,6 +1113,7 @@ pub fn convert_safetensors_to_barellm(
         "Qwen4MoeForConditionalGeneration",
         "35B-A3B",
         "Apache 2.0",
+        Some(config_kv),
     )?;
 
     eprintln!(
