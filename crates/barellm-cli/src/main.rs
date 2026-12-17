@@ -562,12 +562,69 @@ fn run_decode<D: Decoder>(
         .map_err(|e| format!("seed decode failed: {e}"))?;
 
     let mut rng = if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed };
+    
+    // Progress reporter: show status every 10 seconds with CPU/GPU usage.
+    use std::time::{Duration, Instant};
+    let start_time = Instant::now();
+    let mut last_status = Instant::now();
+    let mut tokens_generated = 0;
+    
     for _ in 0..max_tokens {
         let next = sample_next(&last_logits, temp, &mut rng);
         // Decode this token to text and stream it out.
         emit(&vocab.decode(&[next as i32]));
         // Advance the state with the sampled token to get the next logits.
         last_logits = decoder.decode(state, next).map_err(|e| format!("decode failed: {e}"))?;
+        
+        tokens_generated += 1;
+        
+        // Print status every 10 seconds.
+        if last_status.elapsed() >= Duration::from_secs(10) {
+            let elapsed = start_time.elapsed().as_secs_f64();
+            let tps = tokens_generated as f64 / elapsed;
+            eprintln!(
+                "[progress] {}/{} tokens ({} tok/s, {:.1}s elapsed)",
+                tokens_generated, max_tokens, tps, elapsed
+            );
+            // Get CPU/GPU stats for this process (Linux only).
+            #[cfg(target_os = "linux")]
+            {
+                let pid = std::process::id();
+                if let Ok(status) = std::fs::read_to_string(format!("/proc/{}/status", pid)) {
+                    let mut vm_rss_kb = 0;
+                    let mut threads = 0;
+                    for line in status.lines() {
+                        if line.starts_with("VmRSS:") {
+                            vm_rss_kb = line.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+                        } else if line.starts_with("Threads:") {
+                            threads = line.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+                        }
+                    }
+                    let vm_rss_mb = vm_rss_kb as f64 / 1024.0;
+                    eprintln!("  CPU/RSS: {:.0} MiB RAM, {} threads", vm_rss_mb, threads);
+                }
+                // Try to get GPU memory from nvidia-smi (if available).
+                if let Ok(output) = std::process::Command::new("nvidia-smi")
+                    .args(&[
+                        "--query-compute-apps=pid,used_memory",
+                        "--format=csv,noheader,nounits"
+                    ])
+                    .output()
+                {
+                    if output.status.success() {
+                        let stdout = String::from_utf8_lossy(&output.stdout);
+                        for line in stdout.lines() {
+                            if let Some(gpu_mem) = line.split(',').nth(1) {
+                                eprintln!("  GPU: {} MiB", gpu_mem.trim());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            
+            last_status = Instant::now();
+        }
     }
     let _ = std::io::stdout().flush();
     Ok(())
