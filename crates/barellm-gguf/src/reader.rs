@@ -195,14 +195,14 @@ pub static GGML_QUANT_SIZES: [(u64, u64); 144] = {
     tbl[13] = (256, 176); // Q5_K   (256, 2+2+QK_K/2+QK_K/8+12) ✓
     tbl[14] = (256, 210); // Q6_K   (256, 2+QK_K/2+QK_K/4+QK_K/16)
     tbl[15] = (256, 292); // Q8_K   (256, 4+QK_K+QK_K/8)
-    tbl[16] = (256, 66); // IQ2_XXS (256, 2+QK_K/4)
-    tbl[17] = (256, 80); // IQ2_XS  (256, 2+QK_K/4+QK_K/32)
-    tbl[18] = (256, 98); // IQ3_XXS (256, 2+QK_K/4+QK_K/8)
-    tbl[19] = (256, 64); // IQ1_S   (256, 2+QK_K/8+QK_K/16)
+    tbl[16] = (256, 66); // IQ2_XXS (256, 2+QK_K/8*2)
+    tbl[17] = (256, 74); // IQ2_XS  (256, 2+QK_K/8*2+QK_K/32)  [fixed: was 80]
+    tbl[18] = (256, 98); // IQ3_XXS (256, 2+3*QK_K/8)
+    tbl[19] = (256, 50); // IQ1_S   (256, 2+QK_K/8+QK_K/16)  [fixed: was 64]
     tbl[20] = (32, 18); // IQ4_NL  (32, 2+16)
     tbl[21] = (256, 110); // IQ3_S   (256, 2+QK_K/4+QK_K/8+QK_K/32+4)
-    tbl[22] = (256, 82); // IQ2_S   (256, 2+QK_K/4+QK_K/16)
-    tbl[23] = (256, 136); // IQ4_XS  (256, 2+2+QK_K/2+QK_K/64)
+    tbl[22] = (256, 82); // IQ2_S   (256, 2+QK_K/4+QK_K/32+QK_K/32)
+    tbl[23] = (256, 136); // IQ4_XS  (256, 2+2+QK_K/64+QK_K/2)
     tbl[24] = (1, 1); // I8
     tbl[25] = (1, 2); // I16
     tbl[26] = (1, 4); // I32
@@ -666,21 +666,37 @@ impl<'a> Reader<'a> {
                 }
             };
 
-            // last dim must be a multiple of the quant block size
-            if dims.last().copied().unwrap_or(0) % block_size != 0 {
-                return Err(ReaderError::TensorRowNotMultipleOfBlock);
-            }
+            // NOTE: the reference file parser (gguf_reader.py `_build_tensors`)
+            // does NOT require the last dim to be a multiple of the block
+            // size — it sizes every tensor as `n_elems * type_size // block_size`
+            // (floor), regardless of the row shape. Real quantized files rely on
+            // this: e.g. unsloth UD-Q4_K_S ships `hc_attn_down_inject` as
+            // `8192x260` Q8_0, whose last dim (260) is not a multiple of the
+            // Q8_0 block (32), yet the total element count (8192*260) is. The
+            // strict `last_dim % block_size` guard here was stricter than the
+            // reference and rejected such valid files, so it is removed.
+            // (`quant_shape_to_byte_shape` keeps its strict check — that helper
+            // mirrors quants.py, which IS strict, but it is only used for
+            // reshape checks, never for file parsing.)
 
-            // n_bytes = n_elems * type_size // block_size (checked; the
-            // reference relies on unbounded Python ints)
+            // n_bytes = n_elems * type_size // block_size, matching the
+            // reference's `n_elems * type_size // block_size` (gguf_reader.py
+            // `_build_tensors`). Order matters: multiply BEFORE dividing, so a
+            // trailing partial block still contributes its (floored) share —
+            // `(n_elems / bs) * ts` would truncate it to 0 instead. The
+            // intermediate is u128 because n_elems*type_size can exceed u64 for
+            // the largest tensors (the reference relies on unbounded Python
+            // ints).
             let n_elements = dims
                 .iter()
                 .try_fold(1u64, |acc, d| acc.checked_mul(*d))
                 .ok_or(ReaderError::TensorDataOutOfBounds)?;
-            let n_blocks = n_elements / block_size;
-            let n_bytes = n_blocks
-                .checked_mul(type_size)
-                .ok_or(ReaderError::TensorDataOutOfBounds)?;
+            let n_bytes_u128 = (n_elements as u128)
+                .checked_mul(type_size as u128)
+                .ok_or(ReaderError::TensorDataOutOfBounds)?
+                / (block_size as u128);
+            let n_bytes = u64::try_from(n_bytes_u128)
+                .map_err(|_| ReaderError::TensorDataOutOfBounds)?;
             let end = start_offs
                 .checked_add(n_bytes)
                 .ok_or(ReaderError::TensorDataOutOfBounds)?;
@@ -1145,13 +1161,24 @@ mod tests {
     }
 
     #[test]
-    fn row_not_multiple_error() {
+    fn row_not_multiple_is_sized_by_floor_division() {
+        // The reference file parser sizes tensors as `n_elems * type_size //
+        // block_size` WITHOUT requiring the last dim to be a multiple of the
+        // block size (gguf_reader.py `_build_tensors`). Real quantized files
+        // rely on this — e.g. unsloth UD-Q4_K_S ships `hc_attn_down_inject` as
+        // `8192x260` Q8_0 (last dim 260 not a multiple of the Q8_0 block 32).
+        // Mirror that: `[4, 260]` Q8_0 -> n_elems 1040, n_bytes (1040*34)/32
+        // = 1105. Must parse, not error.
         let mut b = header(3, 1, 0);
-        b.extend(tinfo(b"x", &[2, 100], 12, 0)); // Q4_K block 256, last dim 100
-        assert!(matches!(
-            Reader::new(&b),
-            Err(ReaderError::TensorRowNotMultipleOfBlock)
-        ));
+        b.extend(tinfo(b"x", &[4, 260], 8, 0)); // Q8_0 block 32, type_size 34
+        // pad the data region generously so 1105 bytes fit at offset 0 even
+        // after alignment padding; the tensor slice itself is exactly 1105.
+        b.extend(std::iter::repeat(0u8).take(4096));
+        let r = Reader::new(&b).expect("non-block-aligned last dim must parse");
+        let t = &r.tensors[0];
+        assert_eq!(t.name, b"x");
+        assert_eq!(t.dims, vec![4, 260]);
+        assert_eq!(t.data.len(), 1105);
     }
 
     #[test]
