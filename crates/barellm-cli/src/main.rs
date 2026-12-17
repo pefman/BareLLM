@@ -890,8 +890,8 @@ fn gen_cmd(args: &[String]) -> i32 {
                     return 1;
                 }
             };
-            let reserve_bytes = (reserve_vram_gib * (1024.0 * 1024.0 * 1024.0)) as usize;
-            // Leave the reserve free for the OS/display; the rest is ours.
+            // Use the actual free VRAM with a 1 GiB safety margin.
+            let reserve_bytes = (1.0 * (1024.0 * 1024.0 * 1024.0)) as usize;
             let budget = free_bytes.saturating_sub(reserve_bytes);
             let per_expert = model.config.n_ff_expert
                 * model.config.n_embd
@@ -905,30 +905,25 @@ fn gen_cmd(args: &[String]) -> i32 {
             if max_resident == 0 {
                 eprintln!(
                     "barellm gen: --vram-experts budget too small \
-                     (free {:.2} GiB − reserve {:.2} GiB < one expert ≈ {:.1} MiB)",
+                     (free {:.2} GiB − reserve 1.00 GiB < one expert ≈ {:.1} MiB)",
                     free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                    reserve_vram_gib,
                     per_expert as f64 / (1024.0 * 1024.0),
                 );
                 return 1;
             }
-            // Use 90% of the budget. The reserve_vram_gib (default 1 GiB) leaves
-            // room for CUDA context, prompt activations, and temporary buffers.
-            let effective_budget = (max_resident as f64 * 0.90) as usize;
             eprintln!(
-                "barellm gen: --vram-experts resident budget ≈ {} experts \
-                 (free {:.2} GiB, reserve {:.2} GiB, ~{:.1} MiB/expert; total VRAM {:.2} GiB)",
-                effective_budget,
+                "barellm gen: --vram-experts budget = {} experts \
+                 (free {:.2} GiB - 1 GiB margin = {:.2} GiB usable, ~{:.1} MiB/expert)",
+                max_resident,
                 free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                reserve_vram_gib,
+                budget as f64 / (1024.0 * 1024.0 * 1024.0),
                 per_expert as f64 / (1024.0 * 1024.0),
-                total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             );
             GpuExperts::Vram(
                 barellm_cuda::VramExpertProvider::new(
                     &model.lazy,
                     &model.config,
-                    effective_budget,
+                    max_resident,
                     model.config.n_ff_expert,
                     model.config.n_embd,
                 ),
