@@ -912,12 +912,9 @@ fn gen_cmd(args: &[String]) -> i32 {
                 );
                 return 1;
             }
-            // Use 75% of the calculated budget to leave room for:
-            // - Prompt prefill activations
-            // - CUDA context overhead  
-            // - Temporary allocations during decode
-            // This balances VRAM utilization with stability.
-            let effective_budget = (max_resident as f64 * 0.75) as usize;
+            // Use 90% of the budget. The reserve_vram_gib (default 1 GiB) leaves
+            // room for CUDA context, prompt activations, and temporary buffers.
+            let effective_budget = (max_resident as f64 * 0.90) as usize;
             eprintln!(
                 "barellm gen: --vram-experts resident budget ≈ {} experts \
                  (free {:.2} GiB, reserve {:.2} GiB, ~{:.1} MiB/expert; total VRAM {:.2} GiB)",
