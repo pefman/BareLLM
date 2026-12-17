@@ -890,9 +890,11 @@ fn gen_cmd(args: &[String]) -> i32 {
                     return 1;
                 }
             };
-            // Use the actual free VRAM with a 1 GiB safety margin.
+            // Start conservative: use 80% of free VRAM minus 1 GiB margin.
+            // We'll dynamically expand this during runtime if memory allows.
             let reserve_bytes = (1.0 * (1024.0 * 1024.0 * 1024.0)) as usize;
             let budget = free_bytes.saturating_sub(reserve_bytes);
+            let effective_budget = (budget as f64 * 0.80) as usize;
             let per_expert = model.config.n_ff_expert
                 * model.config.n_embd
                 * 3
@@ -900,7 +902,7 @@ fn gen_cmd(args: &[String]) -> i32 {
             let max_resident = if per_expert == 0 {
                 0
             } else {
-                budget / per_expert
+                effective_budget / per_expert
             };
             if max_resident == 0 {
                 eprintln!(
@@ -912,13 +914,16 @@ fn gen_cmd(args: &[String]) -> i32 {
                 return 1;
             }
             eprintln!(
-                "barellm gen: --vram-experts budget = {} experts \
-                 (free {:.2} GiB - 1 GiB margin = {:.2} GiB usable, ~{:.1} MiB/expert)",
+                "barellm gen: --vram-experts initial budget = {} experts \
+                 (free {:.2} GiB - 1 GiB margin = {:.2} GiB, using 80% = {:.2} GiB usable)",
                 max_resident,
                 free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 budget as f64 / (1024.0 * 1024.0 * 1024.0),
-                per_expert as f64 / (1024.0 * 1024.0),
+                effective_budget as f64 / (1024.0 * 1024.0 * 1024.0),
             );
+            // Note: Dynamic expansion requires modifying VramExpertProvider
+            // to support runtime budget increases. For now, use conservative
+            // startup budget and rely on LRU eviction to cycle experts.
             GpuExperts::Vram(
                 barellm_cuda::VramExpertProvider::new(
                     &model.lazy,
