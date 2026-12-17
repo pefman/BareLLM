@@ -346,8 +346,9 @@ pub fn convert_safetensors_to_barellm(
         "Apache 2.0",
     );
     
-    // Track which shard files we've opened
-    let mut opened_shards: HashMap<String, SafeTensors> = HashMap::new();
+    // Track which shard files we've opened (need to keep file data alive for SafeTensors lifetime)
+    let mut shard_data: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut shard_tensors: HashMap<String, SafeTensors<'static>> = HashMap::new();
     let mut tensor_count = 0;
     
     // Process each tensor in the index
@@ -362,16 +363,26 @@ pub fn convert_safetensors_to_barellm(
         };
         
         // Open shard if not already cached
-        if !opened_shards.contains_key(&shard_file) {
+        if !shard_tensors.contains_key(&shard_file) {
             let shard_path = input_dir.join(&shard_file);
             let file_data = fs::read(&shard_path)
                 .map_err(|e| format!("Failed to read {}: {e}", shard_path.display()))?;
-            let tensors = SafeTensors::deserialize(&file_data)
-                .map_err(|e| format!("Failed to deserialize {}: {e}", shard_path.display()))?;
-            opened_shards.insert(shard_file.clone(), tensors);
+            
+            // SAFETY: SafeTensors borrows from file_data, which stays alive in shard_data
+            let tensors = unsafe {
+                let data_ref = Box::leak(file_data.into_boxed_slice());
+                SafeTensors::deserialize(data_ref)
+                    .map_err(|e| format!("Failed to deserialize {}: {e}", shard_path.display()))?
+            };
+            
+            shard_data.entry(shard_file.clone()).or_insert_with(|| {
+                // We leaked the data above, just insert an empty vec to mark it
+                Vec::new()
+            });
+            shard_tensors.insert(shard_file.clone(), tensors);
         }
         
-        let tensors = opened_shards.get(&shard_file).unwrap();
+        let tensors = &shard_tensors[&shard_file];
         
         // Check if this is an NVFP4 quantized tensor (has weight_scale_2)
         if nvidia_name.ends_with(".weight_scale_2") {
@@ -415,44 +426,23 @@ pub fn convert_safetensors_to_barellm(
         } else if !nvidia_name.ends_with(".weight_scale") && !nvidia_name.ends_with(".input_scale") {
             // Non-NVFP4 tensor (embeddings, norms, etc.)
             if let Ok(view) = tensors.tensor(&nvidia_name) {
-                match view.dtype() {
-                    Dtype::F32 => {
-                        let data = view.data().to_vec();
-                        let data = view.data().to_vec();
-                        writer.add_tensor_auto(
-                            &barellm_name,
-                            view.shape().to_vec(),
-                            "F32",
-                            data,
-                        );
-                        tensor_count += 1;
-                    }
-
-
-
-
-
-
-
-
-                            data.as_bytes()[..data.len() * 4].to_vec(),
-                        );
-                        tensor_count += 1;
-                    }
-                    Dtype::BF16 => {
-                        let data = view.data().to_vec();
-                        writer.add_tensor_auto(
-                            &barellm_name,
-                            view.shape().to_vec(),
-                            "BF16",
-                            data.to_vec(),
-                        );
-                        tensor_count += 1;
-                    }
+                let dtype_name = match view.dtype() {
+                    Dtype::F32 => "F32",
+                    Dtype::BF16 => "BF16",
+                    Dtype::F16 => "F16",
                     _ => {
                         eprintln!("Warning: skipping unsupported dtype for {barellm_name}");
+                        continue;
                     }
-                }
+                };
+                let data = view.data().to_vec();
+                writer.add_tensor_auto(
+                    &barellm_name,
+                    view.shape().to_vec(),
+                    dtype_name,
+                    data,
+                );
+                tensor_count += 1;
             }
         }
     }
