@@ -1,0 +1,13 @@
+[package]
+name = "barellm-loader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+barellm-core = { path = "../barellm-core" }
+barellm-container = { path = "../barellm-container" }
+barellm-gguf = { path = "../barellm-gguf" }
+
+[lints]
+workspace = true
