@@ -294,29 +294,29 @@ pub fn read_nvfp4_tensor(
     // Try to read weight (packed E2M1 nibbles)
     let weight_view = tensors.tensor(base_name)
         .map_err(|e| format!("Tensor not found: {base_name}: {e}"))?;
-    let weight = weight_view.data().to_vec()
-        .map_err(|e| format!("Failed to read weight: {e}"))?;
+    let weight = weight_view.data().to_vec();
     
     // Try to read weight_scale (UE4M3 sub-block scales)
     let weight_scale = if let Ok(view) = tensors.tensor(&format!("{base_name}.weight_scale")) {
         view.data().to_vec()
-            .map_err(|e| format!("Failed to read weight_scale: {e}"))?
     } else {
         Vec::new()
     };
     
     // Try to read weight_scale_2 (FP32 global scale)
     let weight_scale_2 = if let Ok(view) = tensors.tensor(&format!("{base_name}.weight_scale_2")) {
-        view.data().chunks_exact(4).flat_map(|c| [c[0], c[1], c[2], c[3]]).map(|c| f32::from_le_bytes(c)).collect::<Vec<f32>>()
-            .map_err(|e| format!("Failed to read weight_scale_2: {e}"))?
+        view.data().chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect::<Vec<f32>>()
     } else {
         Vec::new()
     };
     
     // Try to read input_scale (FP32 input quantization scale)
     let input_scale = if let Ok(view) = tensors.tensor(&format!("{base_name}.input_scale")) {
-        view.data().chunks_exact(4).flat_map(|c| [c[0], c[1], c[2], c[3]]).map(|c| f32::from_le_bytes(c)).collect::<Vec<f32>>()
-            .map_err(|e| format!("Failed to read input_scale: {e}"))?
+        view.data().chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect::<Vec<f32>>()
     } else {
         Vec::new()
     };
@@ -417,12 +417,24 @@ pub fn convert_safetensors_to_barellm(
             if let Ok(view) = tensors.tensor(&nvidia_name) {
                 match view.dtype() {
                     Dtype::F32 => {
-                        let data = view.data().chunks_exact(4).flat_map(|c| [c[0], c[1], c[2], c[3]]).map(|c| f32::from_le_bytes(c)).collect::<Vec<f32>>()
-                            .map_err(|e| format!("Failed to read f32 tensor: {e}"))?;
+                        let data = view.data().to_vec();
+                        let data = view.data().to_vec();
                         writer.add_tensor_auto(
                             &barellm_name,
                             view.shape().to_vec(),
                             "F32",
+                            data,
+                        );
+                        tensor_count += 1;
+                    }
+
+
+
+
+
+
+
+
                             data.as_bytes()[..data.len() * 4].to_vec(),
                         );
                         tensor_count += 1;
