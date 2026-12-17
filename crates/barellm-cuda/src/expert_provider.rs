@@ -1,22 +1,24 @@
 // crates/barellm-cuda/src/expert_provider.rs
 //
-// Production [`ExpertProvider`] for the GPU decode mirror: a host-RAM LRU
-// cache of MoE expert weights backed by [`GgufExpertSource`] (disk cold-miss).
+// One expert cache for the GPU decode mirror: VRAM, then host RAM, then NVMe.
 //
-// This is the "stream what doesn't fit" wiring. The full expert set is far too
-// large to keep resident (256 experts/layer × 40 layers, ~110 GB BF16). Each
-// token's router picks TOP_K=8 experts; this provider fetches exactly those —
-// from the host-RAM cache if warm, else from disk via the GGUF reader — and
-// hands the decode loop borrowed f32 slices. An LRU cap bounds host-RAM use;
-// evicted experts re-fetch from disk on their next use (a cold miss, not a
-// per-token firehose, matching the llama.cpp / basalt residency design).
+// A lookup hits the VRAM tier, then the host-RAM tier, then reads the expert
+// from the GGUF shards ([`GgufExpertSource`]) and inserts it at the highest
+// tier that can hold the whole routed batch. Evicting a VRAM resident demotes
+// it into RAM when RAM has a free slot; otherwise the bytes are dropped and
+// the next use reads NVMe again. The two older providers (host-only LRU and
+// VRAM-only LRU) are this one path with a zero cap on the tier that is off.
 //
-// Determinism: this module only *moves* expert bytes (BF16→f32 promotion is
-// the GGUF reader's, already parity-proven); the arithmetic stays in the
-// parity kernels, so byte-for-byte parity with the CPU golden is unaffected.
+// Slot counts come from the memory budget. This module does not know the
+// resident byte size — `ExpertWeights` is today's f32 payload, and a later
+// packed format can keep the same tier logic by changing only the upload.
+//
+// Determinism: the module moves expert bytes. BF16→f32 promotion is the GGUF
+// reader's, already parity-proven. The matmuls stay in the parity kernels.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use barellm_core::model::expert_cache::{ExpertKey, Lookup, ThreeLevelCache};
 use barellm_core::model::loader::ModelConfig;
 use barellm_gguf::shards::LazyGguf;
 
@@ -26,88 +28,143 @@ use crate::expert_source::GgufExpertSource;
 use crate::moe::ExpertWeights;
 use crate::moe_forward::ExpertDev;
 
-/// MoE input for one token, either a host-slice bundle (the parity-proven
-/// default) or **device pointers** to VRAM-resident expert tensors (the
-/// `--vram-experts` path, which reuses experts across tokens).
+/// MoE input for one token. `Dev` when every routed expert is in VRAM;
+/// `Host` when the batch is served from RAM (or from an ephemeral copy).
 pub enum MoEReady<'a> {
-    /// Host slices `Vec<Option<(&gate, &up, &down)>>`, indexed by expert id;
-    /// the decode function uploads them per call.
+    /// Host slices indexed by expert id. The decode function uploads them.
     Host(BlockExperts<'a>),
-    /// `Vec<Option<ExpertDev>>` device pointers (n_ff/n_embd carried), indexed
-    /// by expert id; the decode function reads them in place on the GPU.
+    /// Device pointers indexed by expert id. The decode function reads them
+    /// in place.
     Dev(Vec<Option<ExpertDev>>),
 }
 
-/// A host-RAM LRU cache of expert weights, fetching cold misses from disk.
+/// Where the current routed batch was placed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchPlace {
+    Vram,
+    Ram,
+    /// Neither tier can hold the whole batch. Weights live in `ephemeral`
+    /// for this call only.
+    Ephemeral,
+}
+
+/// One VRAM-resident expert. Dropped (VRAM freed) on eviction. Demotion
+/// downloads these buffers back to [`ExpertWeights`] first.
+struct VramResidentExpert {
+    gate: DeviceBuf<f32>,
+    up: DeviceBuf<f32>,
+    down: DeviceBuf<f32>,
+    n_ff: usize,
+    n_embd: usize,
+}
+
+impl VramResidentExpert {
+    fn to_host(&self) -> std::result::Result<ExpertWeights, crate::device::CudaError> {
+        let mut gate = vec![0.0; self.gate.len()];
+        let mut up = vec![0.0; self.up.len()];
+        let mut down = vec![0.0; self.down.len()];
+        self.gate.download(&mut gate)?;
+        self.up.download(&mut up)?;
+        self.down.download(&mut down)?;
+        Ok(ExpertWeights { gate, up, down })
+    }
+}
+
+/// VRAM → RAM → NVMe expert cache.
 ///
-/// One instance serves the whole decode (all trunk blocks); entries are keyed
-/// by `(bid, eid)`. `max_resident` bounds the number of cached experts.
-pub struct StreamingExpertProvider<'a> {
+/// `vram_slots` / `ram_slots` are the budget's slot counts (0 disables that
+/// tier). A batch larger than a tier's cap is not placed there: the tier
+/// could not hold every routed expert at once, so it would evict one of them
+/// before the forward ran.
+pub struct TieredExpertProvider<'a> {
     source: GgufExpertSource<'a>,
+    cache: ThreeLevelCache<VramResidentExpert, ExpertWeights>,
     n_experts: usize,
-    max_resident: usize,
-    /// (bid, eid) -> resident host-RAM weights.
-    cache: HashMap<(usize, usize), ExpertWeights>,
-    /// LRU order: front = least recently used. Keys are (bid, eid).
-    lru: Vec<(usize, usize)>,
+    n_ff: usize,
+    n_embd: usize,
+    /// Host copies for this call when a VRAM resident must be viewed from
+    /// the host, and for batches that fit in neither tier.
+    ephemeral: HashMap<ExpertKey, ExpertWeights>,
+    since_log: u64,
 }
 
-impl<'a> StreamingExpertProvider<'a> {
-    /// Bind to an open shard set + parsed config, caching at most `max_resident`
-    /// experts in host RAM.
-    pub fn new(lazy: &'a LazyGguf, cfg: &'a ModelConfig, max_resident: usize) -> Self {
-        StreamingExpertProvider {
+impl<'a> TieredExpertProvider<'a> {
+    /// `vram_slots` and `ram_slots` may be 0. They are not raised to 1.
+    pub fn new(
+        lazy: &'a LazyGguf,
+        cfg: &'a ModelConfig,
+        vram_slots: usize,
+        ram_slots: usize,
+        n_ff: usize,
+        n_embd: usize,
+    ) -> Self {
+        TieredExpertProvider {
             source: GgufExpertSource::new(lazy, cfg),
+            cache: ThreeLevelCache::new(vram_slots, ram_slots),
             n_experts: cfg.n_experts,
-            max_resident: max_resident.max(1),
-            cache: HashMap::new(),
-            lru: Vec::new(),
+            n_ff,
+            n_embd,
+            ephemeral: HashMap::new(),
+            since_log: 0,
         }
     }
 
-    /// Fetch (bid, eid) into the cache if not resident, evicting LRU experts
-    /// beyond the cap. Does not return a reference (the caller re-borrows the
-    /// whole cache immutably afterwards, so no `&mut`/`&` borrows interleave).
-    fn ensure(&mut self, bid: usize, eid: usize) -> Result<()> {
-        let key = (bid, eid);
-        if !self.cache.contains_key(&key) {
-            while self.cache.len() >= self.max_resident {
-                self.evict_lru();
-            }
-            let w = self.source.load(bid, eid).map_err(|e| {
-                DecodeError::Other(format!("expert {bid}/{eid} load failed: {e}"))
-            })?;
-            self.cache.insert(key, w);
-        }
-        self.touch(key);
-        Ok(())
+    /// Hit counters (VRAM / RAM / NVMe).
+    pub fn stats(&self) -> barellm_core::model::expert_cache::TierStats {
+        self.cache.stats()
     }
 
-    /// Move `key` to the back of the LRU (most recently used).
-    fn touch(&mut self, key: (usize, usize)) {
-        if let Some(pos) = self.lru.iter().position(|&x| x == key) {
-            self.lru.remove(pos);
-        }
-        self.lru.push(key);
+    fn emit_hit_log(&self) {
+        let s = self.cache.stats();
+        eprintln!(
+            "expert cache hits: vram={} ram={} nvme={}",
+            s.vram_hits, s.ram_hits, s.nvme_hits
+        );
     }
 
-    /// Drop the least-recently-used resident expert.
-    fn evict_lru(&mut self) {
-        while let Some(key) = self.lru.first().copied() {
-            self.lru.remove(0);
-            if self.cache.remove(&key).is_some() {
-                return;
-            }
+    fn note_lookup(&mut self) {
+        self.since_log += 1;
+        if self.since_log >= 256 {
+            self.emit_hit_log();
+            self.since_log = 0;
         }
     }
-}
 
-impl<'a> ExpertProvider for StreamingExpertProvider<'a> {
-    fn experts(&mut self, bid: usize, ids: &[usize]) -> Result<BlockExperts<'_>> {
-        // Phase 1: ensure every routed expert is resident (all `&mut` fetches
-        // happen here, each borrow ending before the next). The shared expert
-        // is NOT streamed: its weights are per-block (loaded by load_block) and
-        // the decode loop applies the shared add from `blk`.
+    fn upload(&self, w: ExpertWeights) -> Result<VramResidentExpert> {
+        let expect = self
+            .n_ff
+            .checked_mul(self.n_embd)
+            .ok_or_else(|| DecodeError::Other("expert shape overflow".into()))?;
+        if w.gate.len() != expect || w.up.len() != expect || w.down.len() != expect {
+            return Err(DecodeError::Other(format!(
+                "expert length {} != {expect}",
+                w.gate.len()
+            )));
+        }
+        let gate = DeviceBuf::new(w.gate.len()).map_err(cuda_err)?;
+        let up = DeviceBuf::new(w.up.len()).map_err(cuda_err)?;
+        let down = DeviceBuf::new(w.down.len()).map_err(cuda_err)?;
+        gate.upload(&w.gate).map_err(cuda_err)?;
+        up.upload(&w.up).map_err(cuda_err)?;
+        down.upload(&w.down).map_err(cuda_err)?;
+        Ok(VramResidentExpert {
+            gate,
+            up,
+            down,
+            n_ff: self.n_ff,
+            n_embd: self.n_embd,
+        })
+    }
+
+    fn load_disk(&self, bid: usize, eid: usize) -> Result<ExpertWeights> {
+        self.source
+            .load(bid, eid)
+            .map_err(|e| DecodeError::Other(format!("expert {bid}/{eid} load failed: {e}")))
+    }
+
+    fn ensure_batch(&mut self, bid: usize, ids: &[usize]) -> Result<BatchPlace> {
+        let mut seen = HashSet::new();
+        let mut uniq = Vec::new();
         for &id in ids {
             if id >= self.n_experts {
                 return Err(DecodeError::Other(format!(
@@ -115,126 +172,108 @@ impl<'a> ExpertProvider for StreamingExpertProvider<'a> {
                     self.n_experts
                 )));
             }
-            self.ensure(bid, id)?;
+            if seen.insert(id) {
+                uniq.push(id);
+            }
         }
-        // Phase 2: borrow the resident slices immutably (these coexist). The
-        // returned bundle ties to this `&mut self` reborrow and is consumed
-        // within the trunk-loop iteration, before the next `experts` call.
+        let protect: HashSet<ExpertKey> = uniq.iter().map(|&id| (bid, id)).collect();
+        let n = uniq.len();
+        let use_vram = self.cache.vram_cap() > 0 && self.cache.vram_cap() >= n;
+        let use_ram = !use_vram && self.cache.ram_cap() > 0 && self.cache.ram_cap() >= n;
+
+        if use_vram {
+            for &id in &uniq {
+                let key = (bid, id);
+                match self.cache.lookup(key) {
+                    Lookup::Vram => {}
+                    Lookup::Ram => {
+                        let host = self.cache.take_ram(key).expect("ram hit");
+                        let slot = self.upload(host)?;
+                        self.cache
+                            .insert_vram(key, slot, &protect, |v| v.to_host().ok())
+                            .map_err(|_| {
+                                DecodeError::Other(format!(
+                                    "VRAM expert cache could not place {bid}/{id}"
+                                ))
+                            })?;
+                    }
+                    Lookup::Miss => {
+                        let host = self.load_disk(bid, id)?;
+                        let slot = self.upload(host)?;
+                        self.cache
+                            .insert_vram(key, slot, &protect, |v| v.to_host().ok())
+                            .map_err(|_| {
+                                DecodeError::Other(format!(
+                                    "VRAM expert cache could not place {bid}/{id}"
+                                ))
+                            })?;
+                    }
+                }
+                self.note_lookup();
+            }
+            return Ok(BatchPlace::Vram);
+        }
+
+        if use_ram {
+            for &id in &uniq {
+                let key = (bid, id);
+                match self.cache.lookup(key) {
+                    Lookup::Ram => {}
+                    Lookup::Vram => {
+                        let host = {
+                            let slot = self.cache.vram_get(key).expect("vram hit");
+                            slot.to_host().map_err(cuda_err)?
+                        };
+                        self.ephemeral.insert(key, host);
+                    }
+                    Lookup::Miss => {
+                        let host = self.load_disk(bid, id)?;
+                        if let Err((_, host)) = self.cache.insert_ram(key, host, &protect) {
+                            self.ephemeral.insert(key, host);
+                        }
+                    }
+                }
+                self.note_lookup();
+            }
+            return Ok(BatchPlace::Ram);
+        }
+
+        for &id in &uniq {
+            let key = (bid, id);
+            let host = match self.cache.lookup(key) {
+                Lookup::Vram => {
+                    let slot = self.cache.vram_get(key).expect("vram hit");
+                    slot.to_host().map_err(cuda_err)?
+                }
+                Lookup::Ram => self.cache.ram_get(key).expect("ram hit").clone(),
+                Lookup::Miss => self.load_disk(bid, id)?,
+            };
+            self.ephemeral.insert(key, host);
+            self.note_lookup();
+        }
+        Ok(BatchPlace::Ephemeral)
+    }
+
+    fn host_bundle(&self, bid: usize, ids: &[usize]) -> Result<BlockExperts<'_>> {
         let mut routed: Vec<Option<(&[f32], &[f32], &[f32])>> = vec![None; self.n_experts];
         for &id in ids {
-            let w = self.cache.get(&(bid, id)).expect("ensured resident");
+            let key = (bid, id);
+            let w = self
+                .ephemeral
+                .get(&key)
+                .or_else(|| self.cache.ram_get(key))
+                .ok_or_else(|| DecodeError::Other(format!("expert {bid}/{id} has no host copy")))?;
             routed[id] = Some((&w.gate, &w.up, &w.down));
         }
         Ok(BlockExperts { routed })
     }
 }
 
-/// One VRAM-resident expert: three device buffers (gate/up/down) held across
-/// tokens. Dropped (VRAM freed) on eviction.
-struct VramResidentExpert {
-    gate: DeviceBuf<f32>,
-    up: DeviceBuf<f32>,
-    down: DeviceBuf<f32>,
-    /// Rows of gate/up (n_ff); columns / down rows (n_embd) come from config.
-    n_ff: usize,
-    n_embd: usize,
-}
-
-/// A **VRAM-resident** LRU cache of expert weights: cold misses stream from disk
-/// into GPU buffers, and each expert stays in VRAM across tokens until evicted.
-///
-/// This is the `--vram-experts` path. Unlike [`StreamingExpertProvider`] (host
-/// RAM, upload every call), this keeps the gate/up/down tensors on the GPU and
-/// hands the decode loop [`ExpertDev`] device pointers, so the expert matmuls
-/// read weights in place and only the activation vector shuttles. `max_resident`
-/// bounds VRAM use (auto-sized from free VRAM − reserve by the CLI).
-///
-/// Determinism: identical to the host path — the same parity kernels run on the
-/// same weights (the GPU upload is a lossless f32 copy); only the data location
-/// changes.
-pub struct VramExpertProvider<'a> {
-    source: GgufExpertSource<'a>,
-    n_experts: usize,
-    n_ff: usize,
-    n_embd: usize,
-    max_resident: usize,
-    /// (bid, eid) -> resident VRAM buffers.
-    cache: HashMap<(usize, usize), VramResidentExpert>,
-    /// LRU order: front = least recently used.
-    lru: Vec<(usize, usize)>,
-}
-
-impl<'a> VramExpertProvider<'a> {
-    /// Bind to an open shard set + parsed config, keeping at most `max_resident`
-    /// experts resident in VRAM. `n_ff`/`n_embd` are the per-expert dimensions
-    /// (carried on each [`ExpertDev`]).
-    pub fn new(
-        lazy: &'a LazyGguf,
-        cfg: &'a ModelConfig,
-        max_resident: usize,
-        n_ff: usize,
-        n_embd: usize,
-    ) -> Self {
-        VramExpertProvider {
-            source: GgufExpertSource::new(lazy, cfg),
-            n_experts: cfg.n_experts,
-            n_ff,
-            n_embd,
-            max_resident: max_resident.max(1),
-            cache: HashMap::new(),
-            lru: Vec::new(),
-        }
-    }
-
-    /// Fetch (bid, eid) into VRAM if not resident, evicting LRU experts beyond
-    /// the cap. The cold miss goes disk → host f32 (the GGUF reader's
-    /// BF16→f32 promotion) → device.
-    fn ensure(&mut self, bid: usize, eid: usize) -> Result<()> {
-        let key = (bid, eid);
-        if !self.cache.contains_key(&key) {
-            // Evict LRU experts if cache is full.
-            while self.cache.len() >= self.max_resident {
-                self.evict_lru();
-            }
-            let w = self.source.load(bid, eid).map_err(|e| {
-                DecodeError::Other(format!("expert {bid}/{eid} VRAM load failed: {e}"))
-            })?;
-            let ne = self.n_embd;
-            let nff = self.n_ff;
-            let gate = DeviceBuf::new(w.gate.len()).map_err(cuda_err)?;
-            let up = DeviceBuf::new(w.up.len()).map_err(cuda_err)?;
-            let down = DeviceBuf::new(w.down.len()).map_err(cuda_err)?;
-            gate.upload(&w.gate).map_err(cuda_err)?;
-            up.upload(&w.up).map_err(cuda_err)?;
-            down.upload(&w.down).map_err(cuda_err)?;
-            self.cache.insert(
-                key,
-                VramResidentExpert {
-                    gate,
-                    up,
-                    down,
-                    n_ff: nff,
-                    n_embd: ne,
-                },
-            );
-        }
-        self.touch(key);
-        Ok(())
-    }
-
-    fn touch(&mut self, key: (usize, usize)) {
-        if let Some(pos) = self.lru.iter().position(|&x| x == key) {
-            self.lru.remove(pos);
-        }
-        self.lru.push(key);
-    }
-
-    fn evict_lru(&mut self) {
-        while let Some(key) = self.lru.first().copied() {
-            self.lru.remove(0);
-            if self.cache.remove(&key).is_some() {
-                return;
-            }
+impl Drop for TieredExpertProvider<'_> {
+    fn drop(&mut self) {
+        let s = self.cache.stats();
+        if s.vram_hits + s.ram_hits + s.nvme_hits > 0 {
+            self.emit_hit_log();
         }
     }
 }
@@ -243,49 +282,49 @@ fn cuda_err(e: crate::device::CudaError) -> DecodeError {
     DecodeError::Cuda(e)
 }
 
-impl<'a> ExpertProvider for VramExpertProvider<'a> {
+impl ExpertProvider for TieredExpertProvider<'_> {
     fn experts(&mut self, bid: usize, ids: &[usize]) -> Result<BlockExperts<'_>> {
-        // Fallback for the host-slice contract: ensure resident, promote the
-        // device buffers back to host slices. Only used if a caller asks for
-        // host slices from a VRAM provider; the decode loop uses moe_ready.
-        for &id in ids {
-            if id >= self.n_experts {
-                return Err(DecodeError::Other(format!(
-                    "expert id {id} >= n_experts {}",
-                    self.n_experts
-                )));
+        self.ephemeral.clear();
+        let place = self.ensure_batch(bid, ids)?;
+        if place == BatchPlace::Vram {
+            for &id in ids {
+                let key = (bid, id);
+                if self.ephemeral.contains_key(&key) {
+                    continue;
+                }
+                let host = {
+                    let slot = self.cache.vram_get(key).ok_or_else(|| {
+                        DecodeError::Other(format!("expert {bid}/{id} missing from VRAM"))
+                    })?;
+                    slot.to_host().map_err(cuda_err)?
+                };
+                self.ephemeral.insert(key, host);
             }
-            self.ensure(bid, id)?;
         }
-        Err(DecodeError::Other(
-            "VramExpertProvider has no host-slice view; use moe_ready (device pointers)".into(),
-        ))
+        self.host_bundle(bid, ids)
     }
 
     fn moe_ready(&mut self, bid: usize, ids: &[usize]) -> Result<MoEReady<'_>> {
-        // Ensure each routed expert is resident (all `&mut` fetches happen here).
-        for &id in ids {
-            if id >= self.n_experts {
-                return Err(DecodeError::Other(format!(
-                    "expert id {id} >= n_experts {}",
-                    self.n_experts
-                )));
+        self.ephemeral.clear();
+        let place = self.ensure_batch(bid, ids)?;
+        if place == BatchPlace::Vram {
+            let mut dev: Vec<Option<ExpertDev>> = vec![None; self.n_experts];
+            for &id in ids {
+                let slot = self.cache.vram_get((bid, id)).ok_or_else(|| {
+                    DecodeError::Other(format!("expert {bid}/{id} missing from VRAM"))
+                })?;
+                dev[id] = Some(ExpertDev {
+                    gate: slot.gate.as_ptr(),
+                    up: slot.up.as_ptr(),
+                    down: slot.down.as_ptr(),
+                    n_ff: slot.n_ff,
+                    n_embd: slot.n_embd,
+                });
             }
-            self.ensure(bid, id)?;
+            Ok(MoEReady::Dev(dev))
+        } else {
+            Ok(MoEReady::Host(self.host_bundle(bid, ids)?))
         }
-        // Build the ExpertDev list (device pointers) without interleaving borrows.
-        let mut dev: Vec<Option<ExpertDev>> = vec![None; self.n_experts];
-        for &id in ids {
-            let r = self.cache.get(&(bid, id)).expect("ensured resident");
-            dev[id] = Some(ExpertDev {
-                gate: r.gate.as_ptr(),
-                up: r.up.as_ptr(),
-                down: r.down.as_ptr(),
-                n_ff: r.n_ff,
-                n_embd: r.n_embd,
-            });
-        }
-        Ok(MoEReady::Dev(dev))
     }
 }
 
@@ -293,51 +332,12 @@ impl<'a> ExpertProvider for VramExpertProvider<'a> {
 mod tests {
     use super::*;
 
-    /// The provider is a thin wrapper: constructor + ExpertProvider impl must
-    /// type-check. We can't hit real shards (113 GB, gitignored) in a unit
-    /// test, so this only pins the contract.
+    /// The production provider is the single `ExpertProvider` impl. Tier
+    /// behavior (hits, demotion, drop-when-full) is covered by
+    /// `barellm_core::model::expert_cache` without a device.
     #[test]
     fn provider_contract_compiles() {
         fn _assert_impl<T: ExpertProvider>() {}
-        _assert_impl::<StreamingExpertProvider<'_>>();
-    }
-
-    /// LRU eviction bookkeeping, host-only (no disk / no GPU). Mirrors the
-    /// cache logic with a synthetic fetch so the eviction order is provable.
-    #[test]
-    fn lru_evicts_oldest() {
-        // Standalone mirror of the provider's LRU helpers (can't call ensure()
-        // without a GgufExpertSource bound to shards).
-        let mut cache: HashMap<(usize, usize), u32> = HashMap::new();
-        let mut lru: Vec<(usize, usize)> = Vec::new();
-        let max = 2;
-        let fetch = |key: (usize, usize),
-                     cache: &mut HashMap<(usize, usize), u32>,
-                     lru: &mut Vec<(usize, usize)>| {
-            while cache.len() >= max {
-                if let Some(oldest) = lru.first().copied() {
-                    lru.remove(0);
-                    cache.remove(&oldest);
-                }
-            }
-            cache.insert(key, key.1 as u32);
-            if let Some(pos) = lru.iter().position(|&x| x == key) {
-                lru.remove(pos);
-            }
-            lru.push(key);
-        };
-        fetch((0, 1), &mut cache, &mut lru);
-        fetch((0, 2), &mut cache, &mut lru);
-        assert_eq!(cache.len(), 2);
-        // Touch (0,1) so (0,2) becomes LRU, then insert (0,3) -> evicts (0,2).
-        if let Some(pos) = lru.iter().position(|&x| x == (0, 1)) {
-            lru.remove(pos);
-        }
-        lru.push((0, 1));
-        fetch((0, 3), &mut cache, &mut lru);
-        assert_eq!(cache.len(), 2);
-        assert!(cache.contains_key(&(0, 1)));
-        assert!(cache.contains_key(&(0, 3)));
-        assert!(!cache.contains_key(&(0, 2)));
+        _assert_impl::<TieredExpertProvider<'_>>();
     }
 }

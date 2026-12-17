@@ -157,6 +157,36 @@ impl<T> DeviceBuf<T> {
         )
     }
 
+    /// Copy `host` into this buffer starting at element `elem_off`.
+    ///
+    /// Used to fill a large device buffer (the n-gram table) in chunks so the
+    /// host never holds the whole table at once.
+    pub fn copy_from_host_at(&self, elem_off: usize, host: &[T]) -> Result<(), CudaError> {
+        let end = elem_off
+            .checked_add(host.len())
+            .expect("DeviceBuf::copy_from_host_at overflow");
+        assert!(
+            end <= self.len,
+            "DeviceBuf::copy_from_host_at out of range"
+        );
+        if host.is_empty() {
+            return Ok(());
+        }
+        let byte_off = elem_off * std::mem::size_of::<T>();
+        let bytes = host.len() * std::mem::size_of::<T>();
+        check(
+            unsafe {
+                cudaMemcpy(
+                    (self.ptr + byte_off) as *mut _,
+                    host.as_ptr() as *const _,
+                    bytes,
+                    MEMCPY_HOST_TO_DEVICE,
+                )
+            },
+            "cudaMemcpy H2D range",
+        )
+    }
+
     /// Copy this buffer into `host` (device -> host).
     pub fn download(&self, host: &mut [T]) -> Result<(), CudaError> {
         assert_eq!(host.len(), self.len, "DeviceBuf::download length mismatch");
@@ -173,6 +203,30 @@ impl<T> DeviceBuf<T> {
                 )
             },
             "cudaMemcpy D2H",
+        )
+    }
+
+    /// Copy `host.len()` elements starting at element `elem_off` into `host`.
+    pub fn download_range(&self, elem_off: usize, host: &mut [T]) -> Result<(), CudaError> {
+        let end = elem_off
+            .checked_add(host.len())
+            .expect("DeviceBuf::download_range overflow");
+        assert!(end <= self.len, "DeviceBuf::download_range out of range");
+        if host.is_empty() {
+            return Ok(());
+        }
+        let byte_off = elem_off * std::mem::size_of::<T>();
+        let bytes = host.len() * std::mem::size_of::<T>();
+        check(
+            unsafe {
+                cudaMemcpy(
+                    host.as_mut_ptr() as *mut _,
+                    (self.ptr + byte_off) as *const _,
+                    bytes,
+                    MEMCPY_DEVICE_TO_HOST,
+                )
+            },
+            "cudaMemcpy D2H range",
         )
     }
 

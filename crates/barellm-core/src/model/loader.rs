@@ -621,12 +621,11 @@ pub fn mirror_hc_gamma(src: &[f32], dim: usize, hc: usize, fold_one_plus_w: bool
 /// Random-access source for the PLE per-layer token-embedding table
 /// (`per_layer_token_embd.weight`, `128 × 160,003,584` BF16, shard 3).
 ///
-/// The table is ~82 GB as f32 (160,003,584 rows × 128 × 4 B) — far beyond
-/// RAM, so it is NEVER materialized. The gguf-side implementation gathers
-/// bounded row slices per PLE forward: row `r` is the contiguous 256-byte
-/// (128 × BF16) slice at `file_offset + r*256`, promoted `bf16 << 16` →
-/// 128 f32 (docs §8: 498 padding rows past Σ vocab are unreachable by the
-/// hash but remain gatherable).
+/// The table is ~41 GB as BF16 and ~82 GB promoted to f32. The streaming
+/// implementation gathers one BF16 row at a time (`file_offset + r*256`,
+/// promoted `bf16 << 16`). A resident BF16 copy is optional when a memory
+/// budget says those bytes fit; it uses the same promotion, so gathered f32
+/// values match the streaming path. The f32 table is not materialized.
 pub trait PleRowSource {
     /// Row width in f32 (`embedding_length_per_layer_input` = 128).
     fn row_width(&self) -> usize;

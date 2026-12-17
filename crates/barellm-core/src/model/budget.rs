@@ -1,0 +1,915 @@
+//! One memory budget for every GPU this engine runs on.
+//!
+//! `plan` takes a measurement of the machine (free and total VRAM, available
+//! and total RAM, a sequential NVMe read) plus the byte sizes of the workload
+//! and returns where trunk weights, the n-gram table, and expert slots should
+//! live, and how long a context the leftover RAM can hold. There is no
+//! per-card profile and no low-memory mode: a 32 GB card and a 16 GB card go
+//! through this function with different measurements and nothing else.
+//!
+//! The expert cache is sized in **slots**. `expert_bytes` is whatever one
+//! resident expert costs in the storage format the cache actually holds
+//! (f32 gate/up/down today; a later NVFP4 resident format passes a smaller
+//! number and receives more slots). This module never hardcodes that size.
+//!
+//! Allocation order, after the hardware floor and the fixed headrooms:
+//! 1. Trunk weights, preferring host RAM (the decode loop reads them as host
+//!    slices), then VRAM, otherwise streamed from disk.
+//! 2. The n-gram table, same preference.
+//! 3. Expert slots. Leftover VRAM becomes VRAM slots. Leftover RAM is split
+//!    between the RAM expert tier and the KV cache; a slower measured NVMe
+//!    read keeps more experts in RAM, a faster read keeps one token's working
+//!    set and gives the rest to context.
+//! 4. `max_context_tokens` is the KV bytes that remain, divided by
+//!    `bytes_per_context_token`, and capped by the model's context limit.
+//!    KV state is host-resident in the current decode loop, so context is
+//!    charged to RAM only.
+//!
+//! Below the floor (`about 16 GB` VRAM and `about 64 GB` RAM) [`plan`]
+//! returns [`BudgetError::BelowFloor`] and does not invent a smaller policy.
+
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+use std::time::Instant;
+
+use super::loader::ModelConfig;
+
+/// About 16 GB of VRAM, compared against `cudaMemGetInfo`'s total. That total
+/// sits a little under the marketed figure, so the cutoff is 15×10⁹ bytes
+/// (~14.0 GiB). A 16 GB card passes; a 12 GB card does not.
+pub const FLOOR_VRAM_BYTES: u64 = 15_000_000_000;
+
+/// About 64 GB of system RAM (`MemTotal`). 60×10⁹ bytes (~55.9 GiB) leaves
+/// room for the firmware hole on a 64 GB machine. A 32 GB machine does not pass.
+pub const FLOOR_RAM_BYTES: u64 = 60_000_000_000;
+
+/// Host RAM held back so the process and the kernel are not pinned to zero.
+/// Capped at one eighth of `MemAvailable` so a machine that is merely busy
+/// still yields a usable number. Not a per-card knob.
+pub const HOST_HEADROOM_BYTES: u64 = 2 << 30;
+
+/// At or above this sequential read rate the RAM expert tier shrinks to one
+/// token's working set and the rest of leftover RAM becomes context.
+pub const NVME_FAST_BPS: u64 = 8 << 30;
+
+/// At or below this rate the RAM expert tier takes half of the leftover RAM
+/// (the other half stays context). Between the two rates the split is linear.
+pub const NVME_SLOW_BPS: u64 = 1 << 30;
+
+/// Where a weight group lives for the run. `Stream` keeps today's on-demand
+/// disk reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    Ram,
+    Vram,
+    Stream,
+}
+
+/// Bytes the planner can see without opening a device or a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MachineSample {
+    pub total_vram_bytes: u64,
+    pub free_vram_bytes: u64,
+    pub total_ram_bytes: u64,
+    pub available_ram_bytes: u64,
+    /// Sequential read rate. `0` means the probe failed; the plan then treats
+    /// the disk as slow (keep more experts in RAM).
+    pub nvme_bytes_per_sec: u64,
+}
+
+/// Sizes of one model in the resident storage format. All fields are bytes
+/// or counts supplied by the caller — nothing here is Qwen-specific except
+/// the helpers that *compute* those bytes from a [`ModelConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Workload {
+    /// Non-expert trunk weights, resident f32 bytes (0 → nothing to place).
+    pub trunk_bytes: u64,
+    /// N-gram table in the resident representation (BF16 file bytes today).
+    pub ngram_bytes: u64,
+    /// One expert in the cache's storage format. Must be non-zero.
+    pub expert_bytes: u64,
+    /// Experts in the model. Slot counts are capped here.
+    pub expert_count: u64,
+    /// Experts one token touches (`layers × top_k`). The fast-disk RAM tier
+    /// keeps this many and no more.
+    pub experts_per_token: u64,
+    /// Host bytes the KV / indexer caches grow by per generated token.
+    pub bytes_per_context_token: u64,
+    /// Model's own context limit. The plan never exceeds it.
+    pub context_limit: u64,
+}
+
+/// Inputs to [`plan`]. Overrides replace a computed slot count; they do not
+/// select a different code path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanInput<'a> {
+    pub machine: &'a MachineSample,
+    pub workload: &'a Workload,
+    /// Free VRAM held back for activations and the driver (`--reserve-vram`).
+    pub reserve_vram_bytes: u64,
+    /// When set, this exact RAM slot count is used (still capped by
+    /// `expert_count`). There is no 64..512 clamp.
+    pub ram_expert_slots_override: Option<u64>,
+}
+
+/// What the engine should allocate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryPlan {
+    pub trunk: Placement,
+    pub ngram: Placement,
+    pub vram_expert_slots: u64,
+    pub ram_expert_slots: u64,
+    pub expert_bytes: u64,
+    pub max_context_tokens: u64,
+    pub nvme_bytes_per_sec: u64,
+    pub reserve_vram_bytes: u64,
+    /// VRAM left after `--reserve-vram`, before trunk / n-gram charges.
+    pub usable_vram_bytes: u64,
+    /// RAM left after the host headroom, before trunk / n-gram charges.
+    pub usable_ram_bytes: u64,
+    /// RAM left after trunk and n-gram charges, before the expert tier.
+    pub ram_after_weights: u64,
+}
+
+/// [`plan`] refused the machine or the workload.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BudgetError {
+    /// Totals are under the floor. The string is the message to print.
+    BelowFloor(String),
+    /// `expert_bytes == 0`, so a slot count would be a division by zero.
+    ZeroExpertBytes,
+}
+
+impl std::fmt::Display for BudgetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BudgetError::BelowFloor(msg) => write!(f, "{msg}"),
+            BudgetError::ZeroExpertBytes => {
+                write!(f, "expert resident size is 0 bytes; cannot size the cache")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BudgetError {}
+
+impl std::fmt::Display for Placement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Placement::Ram => "ram",
+            Placement::Vram => "vram",
+            Placement::Stream => "stream",
+        })
+    }
+}
+
+impl std::fmt::Display for MemoryPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let nvme = if self.nvme_bytes_per_sec == 0 {
+            "nvme bandwidth unknown, treating disk as slow".to_string()
+        } else {
+            format!("nvme {}", fmt_rate(self.nvme_bytes_per_sec))
+        };
+        write!(
+            f,
+            "memory budget: {nvme}, reserve vram {}\n  \
+             usable vram {}, usable ram {}\n  \
+             trunk: {}\n  \
+             n-gram: {}\n  \
+             experts: {} VRAM slots, {} RAM slots ({} each)\n  \
+             max context: {} tokens",
+            fmt_gib(self.reserve_vram_bytes),
+            fmt_gib(self.usable_vram_bytes),
+            fmt_gib(self.usable_ram_bytes),
+            self.trunk,
+            self.ngram,
+            self.vram_expert_slots,
+            self.ram_expert_slots,
+            fmt_mib(self.expert_bytes),
+            self.max_context_tokens,
+        )
+    }
+}
+
+fn fmt_gib(bytes: u64) -> String {
+    format!("{:.2} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+}
+
+fn fmt_mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+fn fmt_rate(bps: u64) -> String {
+    format!("{:.2} GiB/s", bps as f64 / (1024.0 * 1024.0 * 1024.0))
+}
+
+/// `Some(message)` when `total_vram` or `total_ram` is under the floor.
+/// Sizing uses free/available bytes; the floor uses totals, so a busy 64 GB
+/// machine still passes and then gets a small cache from whatever is free.
+pub fn floor_error(machine: &MachineSample) -> Option<String> {
+    let mut lines = Vec::new();
+    if machine.total_vram_bytes < FLOOR_VRAM_BYTES {
+        lines.push(format!(
+            "  VRAM total {} is below the {} floor (about 16 GB)",
+            fmt_gib(machine.total_vram_bytes),
+            fmt_gib(FLOOR_VRAM_BYTES),
+        ));
+    }
+    if machine.total_ram_bytes < FLOOR_RAM_BYTES {
+        lines.push(format!(
+            "  system RAM total {} is below the {} floor (about 64 GB)",
+            fmt_gib(machine.total_ram_bytes),
+            fmt_gib(FLOOR_RAM_BYTES),
+        ));
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "refusing to start: this machine is below the floor of about 16 GB VRAM and 64 GB RAM\n{}\nNo smaller configuration is supported.",
+            lines.join("\n"),
+        ))
+    }
+}
+
+fn host_headroom(available: u64) -> u64 {
+    HOST_HEADROOM_BYTES.min(available / 8)
+}
+
+/// Allocator slack on a big contiguous resident copy (Vec capacity, alignment).
+fn padded(n: u64) -> u64 {
+    n.saturating_add(n / 8)
+}
+
+/// 0 at [`NVME_SLOW_BPS`] and below, 1000 at [`NVME_FAST_BPS`] and above.
+fn disk_reliance_millis(bps: u64) -> u64 {
+    if bps <= NVME_SLOW_BPS {
+        0
+    } else if bps >= NVME_FAST_BPS {
+        1000
+    } else {
+        (bps - NVME_SLOW_BPS) * 1000 / (NVME_FAST_BPS - NVME_SLOW_BPS)
+    }
+}
+
+/// `slow` at millis 0, `fast` at millis 1000. Integer division.
+fn lerp_u64(slow: u64, fast: u64, millis: u64) -> u64 {
+    if fast >= slow {
+        slow + (fast - slow) * millis / 1000
+    } else {
+        slow - (slow - fast) * millis / 1000
+    }
+}
+
+/// Prefer RAM, then VRAM, otherwise leave the bytes on disk and charge nothing.
+fn place(need: u64, ram: &mut u64, vram: &mut u64) -> Placement {
+    if need == 0 {
+        return Placement::Stream;
+    }
+    let cost = padded(need);
+    if cost <= *ram {
+        *ram -= cost;
+        Placement::Ram
+    } else if cost <= *vram {
+        *vram -= cost;
+        Placement::Vram
+    } else {
+        Placement::Stream
+    }
+}
+
+/// Build the plan. Same function for every card; only `input` changes.
+pub fn plan(input: &PlanInput<'_>) -> Result<MemoryPlan, BudgetError> {
+    if let Some(msg) = floor_error(input.machine) {
+        return Err(BudgetError::BelowFloor(msg));
+    }
+    if input.workload.expert_bytes == 0 {
+        return Err(BudgetError::ZeroExpertBytes);
+    }
+
+    let usable_vram = input
+        .machine
+        .free_vram_bytes
+        .saturating_sub(input.reserve_vram_bytes);
+    let usable_ram = input
+        .machine
+        .available_ram_bytes
+        .saturating_sub(host_headroom(input.machine.available_ram_bytes));
+
+    let mut ram = usable_ram;
+    let mut vram = usable_vram;
+    let w = input.workload;
+    let trunk = place(w.trunk_bytes, &mut ram, &mut vram);
+    let ngram = place(w.ngram_bytes, &mut ram, &mut vram);
+    let ram_after_weights = ram;
+
+    let vram_expert_slots = (vram / w.expert_bytes).min(w.expert_count);
+    let max_by_ram = ram / w.expert_bytes;
+    let fast_slots = w.experts_per_token.min(max_by_ram);
+    let slow_slots = (max_by_ram / 2).max(fast_slots);
+    let millis = disk_reliance_millis(input.machine.nvme_bytes_per_sec);
+    let mut ram_expert_slots = lerp_u64(slow_slots, fast_slots, millis).min(w.expert_count);
+    if let Some(over) = input.ram_expert_slots_override {
+        ram_expert_slots = over.min(w.expert_count);
+    }
+
+    let expert_ram_bytes = ram_expert_slots.saturating_mul(w.expert_bytes);
+    let context_bytes = ram.saturating_sub(expert_ram_bytes);
+    let max_context_tokens = if w.bytes_per_context_token == 0 {
+        w.context_limit
+    } else {
+        (context_bytes / w.bytes_per_context_token).min(w.context_limit)
+    };
+
+    Ok(MemoryPlan {
+        trunk,
+        ngram,
+        vram_expert_slots,
+        ram_expert_slots,
+        expert_bytes: w.expert_bytes,
+        max_context_tokens,
+        nvme_bytes_per_sec: input.machine.nvme_bytes_per_sec,
+        reserve_vram_bytes: input.reserve_vram_bytes,
+        usable_vram_bytes: usable_vram,
+        usable_ram_bytes: usable_ram,
+        ram_after_weights,
+    })
+}
+
+/// Resident f32 bytes of one expert: gate + up + down, each `n_ff × n_embd`.
+pub fn expert_f32_bytes(n_ff: usize, n_embd: usize) -> u64 {
+    (n_ff as u64)
+        .saturating_mul(n_embd as u64)
+        .saturating_mul(3)
+        .saturating_mul(4)
+}
+
+/// BF16 byte size of an n-gram table with `row_count` rows of `row_width`.
+pub fn ngram_resident_bytes(row_count: u64, row_width: u64) -> u64 {
+    row_count.saturating_mul(row_width).saturating_mul(2)
+}
+
+/// Non-expert f32 bytes for trunk blocks `0..trunk_layers`, plus PLE tensors
+/// on `ple_layers` that fall inside the trunk.
+///
+/// Lengths match `BlockWeights::validate` / `validate_streaming`: routed
+/// expert tensors (`gate_exps` / `up_exps` / `down_exps`) are not included,
+/// because the expert cache owns those. The nextn block is outside the trunk
+/// loop and is not included.
+pub fn estimate_trunk_bytes(
+    cfg: &ModelConfig,
+    ple_layers: &[usize],
+    ple_conv_kernel: usize,
+) -> u64 {
+    let ne = cfg.n_embd as u64;
+    let hc = cfg.hc_count as u64;
+    let hdim = ne.saturating_mul(hc);
+    let lr = cfg.hc_lowrank as u64;
+    let nexp = cfg.n_experts as u64;
+    let nff_s = cfg.n_ff_shared as u64;
+
+    let common = {
+        let norms = hdim.saturating_mul(2);
+        let ups = hdim.saturating_mul(lr).saturating_mul(2);
+        let downs = lr.saturating_add(hc).saturating_mul(hdim).saturating_mul(2);
+        let gate = nexp.saturating_mul(ne);
+        let shexp_gate = ne;
+        let shared = nff_s.saturating_mul(ne).saturating_mul(3);
+        norms + ups + downs + gate + shexp_gate + shared
+    };
+    // GDN: qkv rows = hc_dim + ssm_inner (8192 + 4096 on Qwen4Exp).
+    let gdn = {
+        let qkv = hdim.saturating_add(cfg.ssm_inner as u64).saturating_mul(ne);
+        let conv = hdim.saturating_mul(cfg.ssm_conv_kernel as u64);
+        let rank = cfg.ssm_dt_rank as u64;
+        let out = ne.saturating_mul(cfg.ssm_inner as u64);
+        let ba = 2u64.saturating_mul(rank).saturating_mul(ne);
+        qkv + conv + rank + rank + (cfg.ssm_state as u64) + out + ba
+    };
+    // QSA: attn_v uses `n_head_kv * key_length`, matching `validate`.
+    let qsa = {
+        let q = (cfg.n_head as u64)
+            .saturating_mul(2)
+            .saturating_mul(cfg.key_length as u64)
+            .saturating_mul(ne);
+        let kv = (cfg.n_head_kv as u64)
+            .saturating_mul(cfg.key_length as u64)
+            .saturating_mul(ne);
+        let out = ne
+            .saturating_mul(cfg.n_head as u64)
+            .saturating_mul(cfg.value_length as u64);
+        let iq = (cfg.indexer_heads as u64)
+            .saturating_mul(cfg.indexer_key_dim as u64)
+            .saturating_mul(ne);
+        let ik = (cfg.indexer_key_dim as u64).saturating_mul(ne);
+        q + kv + kv + out + (cfg.key_length as u64) * 2 + iq + ik + (cfg.indexer_key_dim as u64) * 2
+    };
+    let ple = {
+        let key = hdim.saturating_mul(ne);
+        let value = ne.saturating_mul(ne);
+        let conv = hdim.saturating_mul(ple_conv_kernel as u64);
+        let norms = hdim.saturating_mul(3);
+        key + value + conv + norms
+    };
+
+    let mut elems = 0u64;
+    for bid in 0..cfg.trunk_layers {
+        elems = elems.saturating_add(common);
+        if cfg.layer_is_linear(bid) {
+            elems = elems.saturating_add(gdn);
+        }
+        if cfg.layer_is_full_attention(bid) {
+            elems = elems.saturating_add(qsa);
+        }
+    }
+    for &bid in ple_layers {
+        if bid < cfg.trunk_layers {
+            elems = elems.saturating_add(ple);
+        }
+    }
+    elems.saturating_mul(4)
+}
+
+/// Host bytes added per token by the QSA caches (K, V, indexer key, and the
+/// amortized pooled key / pool index). GDN state is fixed-size and is not
+/// included. Charged entirely to host RAM: the decode state lives on the host.
+pub fn kv_bytes_per_token(cfg: &ModelConfig) -> u64 {
+    let mut total = 0u64;
+    let f = 4u64;
+    for bid in 0..cfg.trunk_layers {
+        if !cfg.layer_is_full_attention(bid) {
+            continue;
+        }
+        total = total.saturating_add((cfg.indexer_key_dim as u64).saturating_mul(f));
+        total = total.saturating_add(
+            (cfg.n_head_kv as u64)
+                .saturating_mul(cfg.key_length as u64)
+                .saturating_mul(f),
+        );
+        total = total.saturating_add(
+            (cfg.n_head_kv as u64)
+                .saturating_mul(cfg.value_length as u64)
+                .saturating_mul(f),
+        );
+        let kpool = cfg.compress_ratios.get(bid).copied().unwrap_or(0);
+        if kpool > 0 {
+            total = total.saturating_add((cfg.indexer_key_dim as u64).saturating_mul(f) / kpool);
+            // `kpool` i32 member ids per completed pool, once per `kpool` tokens.
+            total = total.saturating_add(4);
+        }
+    }
+    total
+}
+
+/// `MemTotal` / `MemAvailable` in bytes from a `/proc/meminfo` document.
+pub fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
+    let mut total_kb = None;
+    let mut avail_kb = None;
+    for line in text.lines() {
+        let (slot, rest) = if let Some(rest) = line.strip_prefix("MemTotal:") {
+            (&mut total_kb, rest)
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            (&mut avail_kb, rest)
+        } else {
+            continue;
+        };
+        let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+        *slot = Some(kb);
+    }
+    Some((total_kb? * 1024, avail_kb? * 1024))
+}
+
+/// Read `/proc/meminfo`. `None` when the file is missing or unparseable.
+pub fn read_linux_meminfo() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    parse_meminfo(&text)
+}
+
+/// Time one sequential read of up to `sample_bytes` from the start of `path`.
+/// Returns bytes/second. `None` when the file cannot be read.
+///
+/// The buffer is touched after the read so a future optimizer cannot delete
+/// the copy. A zero-length file returns `None` (there is nothing to time).
+pub fn measure_sequential_read_bps(path: &Path, sample_bytes: u64) -> Option<u64> {
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len == 0 || sample_bytes == 0 {
+        return None;
+    }
+    let n = sample_bytes.min(len) as usize;
+    let mut buf = vec![0u8; n];
+    let start = Instant::now();
+    f.read_exact(&mut buf).ok()?;
+    let elapsed = start.elapsed();
+    // Keep the bytes live across the timer.
+    std::hint::black_box(buf[0]);
+    std::hint::black_box(buf[n - 1]);
+    let nanos = elapsed.as_nanos().max(1);
+    let bps = (n as u128).saturating_mul(1_000_000_000) / nanos;
+    u64::try_from(bps).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn machine(
+        total_vram: u64,
+        free_vram: u64,
+        total_ram: u64,
+        avail_ram: u64,
+        bps: u64,
+    ) -> MachineSample {
+        MachineSample {
+            total_vram_bytes: total_vram,
+            free_vram_bytes: free_vram,
+            total_ram_bytes: total_ram,
+            available_ram_bytes: avail_ram,
+            nvme_bytes_per_sec: bps,
+        }
+    }
+
+    fn above_floor() -> MachineSample {
+        machine(16 << 30, 14 << 30, 64 << 30, 48 << 30, NVME_SLOW_BPS)
+    }
+
+    fn workload() -> Workload {
+        Workload {
+            trunk_bytes: 0,
+            ngram_bytes: 0,
+            expert_bytes: 1 << 30,
+            expert_count: 10_000,
+            experts_per_token: 8,
+            bytes_per_context_token: 10,
+            context_limit: 1_000_000,
+        }
+    }
+
+    fn run(m: &MachineSample, w: &Workload, reserve: u64, over: Option<u64>) -> MemoryPlan {
+        plan(&PlanInput {
+            machine: m,
+            workload: w,
+            reserve_vram_bytes: reserve,
+            ram_expert_slots_override: over,
+        })
+        .expect("floor passes")
+    }
+
+    #[test]
+    fn floor_rejects_small_vram_and_small_ram() {
+        let vram = machine(8 << 30, 7 << 30, 64 << 30, 48 << 30, 0);
+        let err = plan(&PlanInput {
+            machine: &vram,
+            workload: &workload(),
+            reserve_vram_bytes: 0,
+            ram_expert_slots_override: None,
+        })
+        .unwrap_err();
+        let BudgetError::BelowFloor(msg) = err else {
+            panic!("expected floor error");
+        };
+        assert!(msg.contains("VRAM"), "{msg}");
+        assert!(msg.contains("16 GB"), "{msg}");
+        assert!(!msg.contains("system RAM"), "{msg}");
+
+        let ram = machine(16 << 30, 14 << 30, 32 << 30, 28 << 30, 0);
+        let BudgetError::BelowFloor(msg) = plan(&PlanInput {
+            machine: &ram,
+            workload: &workload(),
+            reserve_vram_bytes: 0,
+            ram_expert_slots_override: None,
+        })
+        .unwrap_err() else {
+            panic!("expected floor error");
+        };
+        assert!(msg.contains("system RAM"), "{msg}");
+        assert!(msg.contains("64 GB"), "{msg}");
+        assert!(!msg.contains("VRAM total"), "{msg}");
+
+        let both = machine(8 << 30, 4 << 30, 16 << 30, 8 << 30, 0);
+        let BudgetError::BelowFloor(msg) = floor_error(&both).map(BudgetError::BelowFloor).unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(msg.contains("VRAM"), "{msg}");
+        assert!(msg.contains("system RAM"), "{msg}");
+        assert!(msg.contains("No smaller configuration"), "{msg}");
+    }
+
+    #[test]
+    fn floor_boundary_is_about_sixteen_and_sixty_four() {
+        // 15e9 − 1 fails; 15e9 passes the VRAM half. Same for RAM at 60e9.
+        let mut m = above_floor();
+        m.total_vram_bytes = FLOOR_VRAM_BYTES - 1;
+        assert!(floor_error(&m).unwrap().contains("VRAM"));
+        m.total_vram_bytes = FLOOR_VRAM_BYTES;
+        m.total_ram_bytes = FLOOR_RAM_BYTES - 1;
+        assert!(floor_error(&m).unwrap().contains("system RAM"));
+        m.total_ram_bytes = FLOOR_RAM_BYTES;
+        assert!(floor_error(&m).is_none());
+    }
+
+    #[test]
+    fn zero_expert_bytes_is_an_error_above_the_floor() {
+        let m = above_floor();
+        let mut w = workload();
+        w.expert_bytes = 0;
+        assert_eq!(
+            plan(&PlanInput {
+                machine: &m,
+                workload: &w,
+                reserve_vram_bytes: 0,
+                ram_expert_slots_override: None,
+            })
+            .unwrap_err(),
+            BudgetError::ZeroExpertBytes
+        );
+    }
+
+    #[test]
+    fn reserve_vram_is_the_only_vram_headroom() {
+        // 10 GiB free, 1 GiB reserve, 1 GiB experts, nothing else in VRAM.
+        // 9 slots. A hidden 60% haircut would yield 5.
+        let m = machine(16 << 30, 10 << 30, 64 << 30, 0, NVME_FAST_BPS);
+        let w = workload();
+        let p = run(&m, &w, 1 << 30, None);
+        assert_eq!(p.vram_expert_slots, 9, "{p}");
+        assert_eq!(p.usable_vram_bytes, 9 << 30);
+
+        let bigger_reserve = run(&m, &w, 4 << 30, None);
+        assert_eq!(bigger_reserve.vram_expert_slots, 6);
+    }
+
+    #[test]
+    fn same_measurements_same_plan_for_every_card() {
+        // Identical samples — the only thing a 5080 and a 5060 Ti share when
+        // their free bytes match. No card name enters `plan`.
+        let m = above_floor();
+        let w = workload();
+        let a = run(&m, &w, 1 << 30, None);
+        let b = run(&m, &w, 1 << 30, None);
+        assert_eq!(a, b);
+
+        // A 32 GB card is the same call with a larger free-VRAM measurement.
+        let mut big = m;
+        big.total_vram_bytes = 32 << 30;
+        big.free_vram_bytes = 28 << 30;
+        let wide = run(&big, &w, 1 << 30, None);
+        assert!(wide.vram_expert_slots > a.vram_expert_slots);
+        assert_eq!(wide.trunk, a.trunk);
+        assert_eq!(wide.ngram, a.ngram);
+    }
+
+    #[test]
+    fn fast_disk_keeps_a_working_set_slow_disk_keeps_half() {
+        // available 8000 → headroom min(2 GiB, 1000) = 1000 → usable 7000.
+        // trunk 1000 → padded 1125. n-gram does not fit (padded 9000 > leftover
+        // and > vram) so it streams. leftover RAM = 5875. expert 100.
+        // max slots 58; fast = 8; slow = 29.
+        let m_slow = machine(16 << 30, 2_000, 64 << 30, 8_000, NVME_SLOW_BPS);
+        let m_fast = machine(16 << 30, 2_000, 64 << 30, 8_000, NVME_FAST_BPS);
+        let mut w = workload();
+        w.trunk_bytes = 1_000;
+        w.ngram_bytes = 8_000;
+        w.expert_bytes = 100;
+        w.experts_per_token = 8;
+        w.bytes_per_context_token = 10;
+        w.context_limit = 100_000;
+        let slow = run(&m_slow, &w, 1_000, None);
+        let fast = run(&m_fast, &w, 1_000, None);
+        assert_eq!(slow.trunk, Placement::Ram);
+        assert_eq!(slow.ngram, Placement::Stream);
+        assert_eq!(slow.ram_after_weights, 5_875);
+        assert_eq!(slow.ram_expert_slots, 29, "{slow}");
+        assert_eq!(fast.ram_expert_slots, 8, "{fast}");
+        assert!(fast.max_context_tokens > slow.max_context_tokens);
+        assert_eq!(fast.max_context_tokens, 507, "{fast}");
+        assert_eq!(slow.max_context_tokens, 297, "{slow}");
+        // VRAM leftover is 2000 − 1000 reserve = 1000, / 100 = 10 slots.
+        assert_eq!(slow.vram_expert_slots, 10);
+    }
+
+    #[test]
+    fn midpoint_bandwidth_interpolates_slot_counts() {
+        let mid = (NVME_SLOW_BPS + NVME_FAST_BPS) / 2;
+        let m = machine(16 << 30, 2_000, 64 << 30, 8_000, mid);
+        let mut w = workload();
+        w.trunk_bytes = 1_000;
+        w.ngram_bytes = 8_000;
+        w.expert_bytes = 100;
+        w.experts_per_token = 8;
+        // slow 29, fast 8, midpoint → 29 - (21 * 500 / 1000) = 29 - 10 = 19.
+        let p = run(&m, &w, 1_000, None);
+        assert_eq!(disk_reliance_millis(mid), 500);
+        assert_eq!(p.ram_expert_slots, 19, "{p}");
+    }
+
+    #[test]
+    fn trunk_moves_to_vram_when_ram_cannot_hold_it() {
+        // usable RAM 7000, trunk padded = 9000, so RAM refuses it.
+        // usable VRAM = 20_000 − 1_000 = 19_000 ≥ 9000 → VRAM, charged 9000.
+        let m = machine(16 << 30, 20_000, 64 << 30, 8_000, NVME_FAST_BPS);
+        let mut w = workload();
+        w.trunk_bytes = 8_000;
+        w.expert_bytes = 100;
+        let p = run(&m, &w, 1_000, None);
+        assert_eq!(p.trunk, Placement::Vram);
+        assert_eq!(p.vram_expert_slots, (19_000 - 9_000) / 100);
+    }
+
+    #[test]
+    fn weights_stream_when_neither_pool_can_hold_them() {
+        let m = machine(16 << 30, 2_000, 64 << 30, 8_000, NVME_SLOW_BPS);
+        let mut w = workload();
+        w.trunk_bytes = 100_000;
+        w.ngram_bytes = 100_000;
+        w.expert_bytes = 100;
+        let p = run(&m, &w, 500, None);
+        assert_eq!(p.trunk, Placement::Stream);
+        assert_eq!(p.ngram, Placement::Stream);
+        // Neither charge landed, so expert RAM sees the full usable RAM.
+        assert_eq!(p.ram_after_weights, p.usable_ram_bytes);
+    }
+
+    #[test]
+    fn ngram_prefers_ram_after_trunk_then_vram() {
+        // Trunk takes the RAM. N-gram fits in what RAM remains.
+        let m = machine(16 << 30, 30_000, 64 << 30, 8_000, NVME_FAST_BPS);
+        let mut w = workload();
+        w.trunk_bytes = 1_000; // padded 1125, usable ram 7000
+        w.ngram_bytes = 4_000; // padded 4500, fits in 5875
+        w.expert_bytes = 100;
+        let in_ram = run(&m, &w, 0, None);
+        assert_eq!(in_ram.trunk, Placement::Ram);
+        assert_eq!(in_ram.ngram, Placement::Ram);
+
+        // N-gram too big for the RAM remainder, fits in VRAM.
+        w.ngram_bytes = 8_000; // padded 9000 > 5875, usable vram 30000
+        let in_vram = run(&m, &w, 0, None);
+        assert_eq!(in_vram.ngram, Placement::Vram);
+    }
+
+    #[test]
+    fn ram_slots_follow_the_budget_past_both_old_clamps() {
+        // available/8 ≥ 2 GiB (available ≥ 16 GiB) so the headroom is the
+        // full 2 GiB cap. Slow disk, 1 MiB experts → well above 512 slots.
+        let avail = 20 << 30;
+        let head = host_headroom(avail);
+        assert_eq!(head, HOST_HEADROOM_BYTES);
+        let usable = avail - head;
+        let m = machine(16 << 30, 2 << 30, 64 << 30, avail, 0); // bps 0 → slow
+        let mut w = workload();
+        w.expert_bytes = 1 << 20; // 1 MiB
+        w.experts_per_token = 32;
+        w.expert_count = 100_000;
+        w.bytes_per_context_token = 1;
+        let p = run(&m, &w, 1 << 30, None);
+        let expect = (usable / w.expert_bytes) / 2;
+        assert_eq!(p.ram_expert_slots, expect, "{p}");
+        assert!(p.ram_expert_slots > 512, "{}", p.ram_expert_slots);
+
+        // Tight leftover, large experts → under 64, and not raised up to 64.
+        let avail = 4 << 30;
+        let usable = avail - host_headroom(avail);
+        let m = machine(16 << 30, 2 << 30, 64 << 30, avail, NVME_SLOW_BPS);
+        w.expert_bytes = 256 << 20;
+        w.experts_per_token = 1;
+        let p = run(&m, &w, 1 << 30, None);
+        let expect = (usable / w.expert_bytes) / 2;
+        assert_eq!(p.ram_expert_slots, expect, "{p}");
+        assert!(expect < 64 && expect > 0, "{expect}");
+    }
+
+    #[test]
+    fn expert_cache_override_is_not_clamped_to_a_range() {
+        let m = machine(16 << 30, 4 << 30, 64 << 30, 8_000, NVME_FAST_BPS);
+        let mut w = workload();
+        w.expert_bytes = 100;
+        w.expert_count = 100_000;
+        w.bytes_per_context_token = 10;
+        // Far above what  the leftover RAM can hold, and far above 512.
+        let p = run(&m, &w, 0, Some(10_000));
+        assert_eq!(p.ram_expert_slots, 10_000);
+        assert_eq!(
+            p.max_context_tokens, 0,
+            "override consumes the context bytes"
+        );
+
+        let capped = run(&m, &w, 0, Some(500_000));
+        assert_eq!(capped.ram_expert_slots, w.expert_count);
+    }
+
+    #[test]
+    fn context_is_capped_by_the_model_limit() {
+        let m = machine(16 << 30, 2 << 30, 64 << 30, 8_000, NVME_FAST_BPS);
+        let mut w = workload();
+        w.expert_bytes = 100;
+        w.experts_per_token = 0;
+        w.bytes_per_context_token = 1;
+        w.context_limit = 10;
+        let p = run(&m, &w, 2 << 30, None);
+        // Fast + working set 0 → 0 RAM slots, context bytes = leftover, but
+        // the model limit wins.
+        assert_eq!(p.ram_expert_slots, 0);
+        assert_eq!(p.max_context_tokens, 10);
+    }
+
+    #[test]
+    fn qwen4_trunk_and_kv_sizes_match_the_validated_layout() {
+        let cfg = qwen_cfg();
+        // Hand sum of `validate` lengths for the 40 trunk blocks + the PLE
+        // block at layer 1. Routed experts are excluded. See the arithmetic
+        // in the module tests' history: 1_804_031_104 f32s.
+        assert_eq!(estimate_trunk_bytes(&cfg, &[1], 4), 7_216_124_416);
+        // 10 QSA layers × (index 128 + K 512 + V 512) f32, plus pooled key
+        // 128 f32 / 4 and 4 bytes of pool ids.
+        assert_eq!(kv_bytes_per_token(&cfg), 47_400);
+        assert_eq!(expert_f32_bytes(512, 2048), 12_582_912);
+    }
+
+    #[test]
+    fn parse_meminfo_reads_totals_in_bytes() {
+        let text = "\
+MemTotal:       65536000 kB\n\
+MemFree:        10000000 kB\n\
+MemAvailable:   40000000 kB\n\
+Buffers:          100000 kB\n";
+        assert_eq!(
+            parse_meminfo(text),
+            Some((65_536_000 * 1024, 40_000_000 * 1024))
+        );
+        assert_eq!(parse_meminfo("MemTotal: 1 kB\n"), None);
+    }
+
+    #[test]
+    fn read_linux_meminfo_on_this_host() {
+        match read_linux_meminfo() {
+            Some((total, avail)) => {
+                assert!(total > 0 && avail <= total, "{total} {avail}");
+            }
+            None => eprintln!("skip read_linux_meminfo: /proc/meminfo unreadable"),
+        }
+    }
+
+    #[test]
+    fn sequential_read_probe_returns_a_positive_rate() {
+        let path = std::env::temp_dir().join(format!(
+            "barellm-budget-read-{}-{}.bin",
+            std::process::id(),
+            NVME_SLOW_BPS
+        ));
+        std::fs::write(&path, vec![0xABu8; 256 * 1024]).unwrap();
+        let bps = measure_sequential_read_bps(&path, 128 * 1024).expect("probe");
+        assert!(bps > 0, "{bps}");
+        assert!(
+            measure_sequential_read_bps(std::path::Path::new("/no/such/barellm-probe"), 64)
+                .is_none()
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    fn qwen_cfg() -> ModelConfig {
+        let n = 41;
+        let mut recurrent = vec![false; n];
+        for b in 0..40 {
+            recurrent[b] = (b + 1) % 4 != 0;
+        }
+        let mut ratios = vec![0u64; n];
+        for b in [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 40] {
+            ratios[b] = 4;
+        }
+        ModelConfig {
+            block_count: 41,
+            trunk_layers: 40,
+            nextn_predict_layers: 1,
+            context_length: 1_048_576,
+            n_embd: 2048,
+            n_head: 16,
+            n_head_kv: 2,
+            key_length: 256,
+            value_length: 256,
+            rope_dim: 64,
+            rope_sections: [11, 11, 10],
+            theta: 1e7,
+            rms_eps: 1e-6,
+            n_experts: 256,
+            top_k: 8,
+            n_ff_expert: 512,
+            n_ff_shared: 512,
+            ssm_conv_kernel: 4,
+            ssm_state: 128,
+            ssm_groups: 16,
+            ssm_dt_rank: 32,
+            ssm_inner: 4096,
+            full_attention_interval: 4,
+            hc_count: 4,
+            hc_lowrank: 256,
+            indexer_heads: 4,
+            indexer_key_dim: 128,
+            indexer_top_k: 2048,
+            recurrent_layers: recurrent,
+            compress_ratios: ratios,
+        }
+    }
+}
