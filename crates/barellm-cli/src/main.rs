@@ -912,15 +912,16 @@ fn gen_cmd(args: &[String]) -> i32 {
                 );
                 return 1;
             }
-            // Allow up to 2x the per-layer expert count (n_experts) to improve
-            // cache hit rate across layers without OOM. The 40 layers × 256 experts
-            // ≈ 10K experts exceeds VRAM, but 2× (512 experts ≈ 6 GiB) fits comfortably
-            // in 14-16 GiB GPUs and provides good cross-layer reuse.
-            let max_cacheable = max_resident.min(model.config.n_experts * 2);
+            // Use 75% of the calculated budget to leave room for:
+            // - Prompt prefill activations
+            // - CUDA context overhead  
+            // - Temporary allocations during decode
+            // This balances VRAM utilization with stability.
+            let effective_budget = (max_resident as f64 * 0.75) as usize;
             eprintln!(
                 "barellm gen: --vram-experts resident budget ≈ {} experts \
                  (free {:.2} GiB, reserve {:.2} GiB, ~{:.1} MiB/expert; total VRAM {:.2} GiB)",
-                max_cacheable,
+                effective_budget,
                 free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 reserve_vram_gib,
                 per_expert as f64 / (1024.0 * 1024.0),
@@ -930,7 +931,7 @@ fn gen_cmd(args: &[String]) -> i32 {
                 barellm_cuda::VramExpertProvider::new(
                     &model.lazy,
                     &model.config,
-                    max_cacheable,
+                    effective_budget,
                     model.config.n_ff_expert,
                     model.config.n_embd,
                 ),
