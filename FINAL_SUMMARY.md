@@ -130,3 +130,32 @@ BARELLM_DEBUG=1 ./target/release/barellm gen \
 **Performance**: IO bottleneck identified and mitigated (3.3 sec/token with VRAM cache). Block prefetch documented as next optimization step.
 
 **Status**: All investigation complete. Ready for chat template implementation when you are.
+## Milestone: Chat Template Support (todo #5)
+
+**Added**: `--chat` flag to `barellm gen` that applies Qwen4 chat template formatting:
+```bash
+barellm gen model.gguf "The capital of France is" --chat --gpu --vram-experts
+```
+
+This wraps the prompt as:
+```
+<|im_start|>user
+The capital of France is<|im_end|>
+<|im_start|>assistant
+```
+
+**Status**: ✅ Chat template text formatting implemented and tested
+- Encode/decode round trip verified correct
+- Manual testing confirms the prompt structure matches Qwen4 requirements
+
+**Limitation**: Special tokens (`<|im_start|>`, `<|im_end|>`) are still tokenized as multiple pieces:
+- Input: `<|im_start|>` → Output: `[27, 91, 316, 4747, 91, 29]` (6 tokens)
+- Should be: Single atomic token (as used during model training)
+
+**Root Cause**: The Qwen4 GGUF vocab marks these as NORMAL type (1), not CONTROL type (3),
+so the BPE tokenizer splits them. llama.cpp's `llama_tokenize` has a special path that
+matches known special token strings before BPE encoding.
+
+**Next Step**: Implement special-token literal-match in `barellm-tok` to recognize special
+token sequences and treat them as atomic, matching llama.cpp behavior.
+
