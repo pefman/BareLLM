@@ -1181,6 +1181,101 @@ pub fn load_vocab_from_barellm<P: AsRef<Path>>(
 }
 
 // ---------------------------------------------------------------------------
+// Test support (sibling-module unit tests — same crate, cfg(test))
+// ---------------------------------------------------------------------------
+
+/// Construction-only synthetic inputs for unit tests in OTHER modules of
+/// this crate (e.g. `api::core`'s Engine-construction test). NOT for
+/// decoding: empty tensor map, default top weights, scaled config, and a
+/// zero-byte backing file that is never read. Kept here because
+/// `BarellmLoadedModel`'s fields are private to this module.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// A minimal `BarellmLoadedModel` (mirrors the expert-slice test's
+    /// direct-construction pattern; `slice_test_cfg` geometry).
+    pub fn synthetic_engine_model() -> BarellmLoadedModel {
+        let path = std::env::temp_dir().join(format!(
+            "barellm_engine_synthetic_{}.barellm",
+            std::process::id()
+        ));
+        // Zero bytes: the construction test never reads through the file.
+        let file = File::create(&path).expect("create synthetic engine file");
+        let tensors: HashMap<String, BarellmTensorInfo> = HashMap::new();
+        BarellmLoadedModel {
+            reader: std::cell::RefCell::new(BarellmFileReader {
+                file: file.try_clone().expect("clone synthetic file"),
+                tensors,
+                raw_scratch: Vec::new(),
+            }),
+            config: ModelConfig {
+                block_count: 1,
+                trunk_layers: 1,
+                nextn_predict_layers: 0,
+                context_length: 1024,
+                n_embd: 128,
+                n_head: 16,
+                n_head_kv: 2,
+                key_length: 256,
+                value_length: 256,
+                rope_dim: 64,
+                rope_sections: [11, 11, 10],
+                theta: 1e7,
+                rms_eps: 1e-6,
+                n_experts: 2,
+                top_k: 8,
+                n_ff_expert: 64,
+                n_ff_shared: 64,
+                ssm_conv_kernel: 4,
+                ssm_state: 128,
+                ssm_groups: 16,
+                ssm_dt_rank: 32,
+                ssm_inner: 4096,
+                full_attention_interval: 4,
+                hc_count: 4,
+                hc_lowrank: 256,
+                indexer_heads: 4,
+                indexer_key_dim: 128,
+                indexer_top_k: 2048,
+                recurrent_layers: vec![true],
+                compress_ratios: vec![0],
+            },
+            ple: PleConfig {
+                ple_layers: vec![],
+                ngram_size: 3,
+                heads_per_ngram: 8,
+                n_heads: 16,
+                conv_kernel: 4,
+                eos_token: 248_044,
+                image_token: 248_056,
+                embed_dim: 128,
+                multipliers: vec![1, 2, 3],
+                head_offsets: vec![0; 16],
+                head_vocab_sizes: vec![1; 16],
+            },
+            top: TopWeights::default(),
+            file_handle: file,
+            // Never indexed by a construction test; decoding would fail
+            // fast on the empty tensor map (intended).
+            plans: std::cell::RefCell::new(Vec::new()),
+            validated: std::cell::RefCell::new(HashSet::new()),
+            gamma_cache: std::cell::RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// A tiny two-token vocab (encode/decode unused in construction tests).
+    pub fn synthetic_engine_vocab() -> barellm_tok::vocab::Vocab {
+        barellm_tok::vocab::from_parts(
+            vec!["hello".to_string(), " world".to_string()],
+            vec![barellm_tok::vocab::tok_type::NORMAL; 2],
+            vec![],
+        )
+        .expect("synthetic vocab must build")
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 

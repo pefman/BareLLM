@@ -1,12 +1,12 @@
-//! OpenAI-compatible `/v1` HTTP server — Stage 2 endpoint compatibility.
+//! OpenAI-compatible `/v1` HTTP server — routing + wire framing only.
 //!
 //! A **zero-dependency** HTTP/1.1 server built directly on `std::net`
 //! (`TcpListener` + hand-rolled request/response framing), reusing the
-//! project's existing `json` parser and the CPU decode core that powers
-//! `barellm gen`. Rationale: the workspace has no external dependencies and
-//! crates.io is offline-403, so there is no axum/hyper/tokio. A blocking,
-//! single-user server is the right shape for a local inference box: one
-//! connection at a time, served in a loop.
+//! project's existing `json` parser. All inference goes through the shared
+//! [`crate::api::core::Engine`] (todo #57): request bodies are translated
+//! into [`ApiRequest`]s, the engine runs the SAME decode loop `barellm gen`
+//! runs, and responses are translated back. The server itself never touches
+//! the decode loop, sampling, or stop handling.
 //!
 //! Endpoints (OpenAI-standard request/response shapes):
 //! - `GET  /v1/models`        — list the served model.
@@ -14,11 +14,11 @@
 //! - `POST /v1/chat/completions` — chat (streaming via SSE or buffered).
 //! - `POST /v1/completions`   — raw text completion (buffered).
 //!
-//! The same core (load_model → DecodeState → decode_token loop) backs every
-//! endpoint, so local and remote use are numerically identical (plan Stage 2
-//! exit criterion).
+//! The wire surface parsed here is deliberately minimal: Task 4 pins the
+//! full request/response shapes (tools, stop, seed, content part arrays,
+//! 16-hex ids, MAX_BODY) and moves the handlers into `api/openai_chat.rs`.
 //!
-//! NOTE: This module is intentionally `#![deny(missing_docs)]`-clean and has
+//! NOTE: This module is intentionally `#![deny(missing_docs)`-clean and has
 //! no `unsafe`. It does NOT launch a full LLM run on its own — the server only
 //! decodes when a client actually sends a request. Starting the server is a
 //! deliberate act by the operator (the `serve` subcommand), consistent with
@@ -29,40 +29,9 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::api::core::{ApiRequest, ApiResponse, Engine};
+use crate::chat_template::{ChatMessage, Role, StreamPiece};
 use crate::json;
-
-/// A loaded model + vocab, shared across all requests. Built once
-/// by `serve_cmd` (expensive: file load + vocab extraction + eager top
-/// weights) and held for the process lifetime behind an `Arc`.
-///
-/// The trunk is NOT resident: `decode_token` streams one block from disk per
-/// layer via the `load_block` closure, so only ~one block + the eager top
-/// weights stay in RAM. The model is shared immutable (RefCell interior
-/// mutability); each request gets its own `DecodeState`.
-pub struct Engine {
-    /// Model identifier advertised by `/v1/models` and used as the response
-    /// `model` field (OpenAI clients echo it back).
-    pub model_id: String,
-    /// The loaded model (config + PLE + eager top weights).
-    pub model: Arc<crate::barellm_loader::BarellmLoadedModel>,
-    /// The Qwen4 BPE vocab (encode prompt → ids, decode ids → text).
-    pub vocab: Arc<barellm_tok::vocab::Vocab>,
-}
-
-impl Engine {
-    /// Build from a loaded `.barellm` model + vocab.
-    pub fn new_barellm(
-        model_id: String,
-        model: crate::barellm_loader::BarellmLoadedModel,
-        vocab: barellm_tok::vocab::Vocab,
-    ) -> Self {
-        Self {
-            model_id,
-            model: Arc::new(model),
-            vocab: Arc::new(vocab),
-        }
-    }
-}
 
 /// Start the server and serve requests until the listener errors or the
 /// process is signalled. Blocks. Single-user: handles one connection at a
@@ -178,16 +147,46 @@ fn handle_chat(stream: &mut TcpStream, engine: &Arc<Engine>, body: &[u8]) -> std
         }
     };
 
+    // Minimal adapter (Task 4 pins the full wire surface): tools/seed/stop
+    // are not parsed yet; thinking is on by default.
+    let api_req = ApiRequest {
+        messages: req.messages,
+        tools: None,
+        max_tokens: req.max_tokens,
+        temperature: req.temperature,
+        seed: 0,
+        stop: Vec::new(),
+        enable_thinking: true,
+    };
+
     // Decode and either stream (SSE) or buffer.
     if req.stream {
-        stream_chat_sse(stream, engine, &req)
+        stream_chat_sse(stream, engine, &api_req)
     } else {
-        let text = generate(engine, &req.prompt, req.max_tokens, req.temperature, 0);
-        write_response(stream, 200, "application/json", &chat_completion_json(&engine.model_id, &text))
+        match engine.generate(&api_req) {
+            Ok(resp) => write_response(
+                stream,
+                200,
+                "application/json",
+                &chat_completion_json(&engine.model_id, &resp),
+            ),
+            Err(e) => {
+                eprintln!("barellm serve: generation failed: {e}");
+                write_response(
+                    stream,
+                    500,
+                    "application/json",
+                    &error_json("server_error", &e.to_string(), 500),
+                )
+            }
+        }
     }
 }
 
-/// `POST /v1/completions` — raw text completion (buffered; prompt is raw).
+/// `POST /v1/completions` — raw text completion (buffered). Until Task 4
+/// adds `raw_prompt` to `ApiRequest`, the prompt goes through the chat
+/// template as a single user turn (reasoning stays separated into its own
+/// field, so `text` is unaffected).
 fn handle_completions(stream: &mut TcpStream, engine: &Arc<Engine>, body: &[u8]) -> std::io::Result<()> {
     let raw = std::str::from_utf8(body).unwrap_or("");
     let v = match json::parse(raw) {
@@ -208,42 +207,89 @@ fn handle_completions(stream: &mut TcpStream, engine: &Arc<Engine>, body: &[u8])
         .to_string();
     let max_tokens = v.get("max_tokens").and_then(|m| m.as_i64()).unwrap_or(64) as usize;
     let temperature = v.get("temperature").and_then(|t| t.as_f64()).unwrap_or(0.0) as f32;
-    let text = generate(engine, &prompt, max_tokens, temperature, 0);
-    let body = completion_json(&engine.model_id, &text);
-    write_response(stream, 200, "application/json", &body)
+    let api_req = ApiRequest {
+        messages: vec![ChatMessage {
+            role: Role::User,
+            content: prompt,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            reasoning_content: None,
+        }],
+        tools: None,
+        max_tokens,
+        temperature,
+        seed: 0,
+        stop: Vec::new(),
+        enable_thinking: true,
+    };
+    match engine.generate(&api_req) {
+        Ok(resp) => {
+            let body = completion_json(&engine.model_id, &resp);
+            write_response(stream, 200, "application/json", &body)
+        }
+        Err(e) => {
+            eprintln!("barellm serve: completion failed: {e}");
+            write_response(
+                stream,
+                500,
+                "application/json",
+                &error_json("server_error", &e.to_string(), 500),
+            )
+        }
+    }
 }
 
-/// A parsed chat completion request (only the fields we honour).
+/// A parsed chat request: the message list plus the knobs we honour.
 struct ChatRequest {
-    prompt: String,
+    messages: Vec<ChatMessage>,
     max_tokens: usize,
     temperature: f32,
     stream: bool,
 }
 
-/// Parse an OpenAI chat request body. Extracts the last user message as the
-/// prompt (a faithful-enough flattening for a local single-turn server), plus
-/// `max_tokens`/`max_completion_tokens`, `temperature`, and `stream`.
+/// Parse an OpenAI chat request body into [`ChatMessage`]s for the real
+/// chat-template renderer (Task 1). Roles map to the template's four; an
+/// unknown role falls back to user (old server behaviour). Content part
+/// arrays and the full tools/stop/seed surface land in Task 4 — for now
+/// content must be a plain string and every other field is ignored.
 fn parse_chat_request(body: &[u8]) -> Result<ChatRequest, String> {
     let s = std::str::from_utf8(body).map_err(|_| "body is not valid UTF-8".to_string())?;
     let v = json::parse(s).map_err(|e| e.to_string())?;
 
-    // messages: [{role, content}, ...]. Take the conversation as a flat prompt:
-    // join all message contents with newlines, prefixed by role tags. This is
-    // a minimal but reasonable chat flattening for the local server.
-    let mut prompt = String::new();
+    let mut messages = Vec::new();
     if let Some(arr) = v.get("messages").and_then(|m| m.as_arr()) {
         for m in arr {
             let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
             let content = m.get("content").and_then(|c| c.as_str()).unwrap_or("");
-            prompt.push_str(&format!("<|{role}|>\n{content}\n"));
+            let role = match role {
+                "system" => Role::System,
+                "assistant" => Role::Assistant,
+                "tool" => Role::Tool,
+                _ => Role::User,
+            };
+            messages.push(ChatMessage {
+                role,
+                content: content.to_string(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                reasoning_content: None,
+            });
         }
     }
     // Some clients also send a top-level `prompt` for completions-style chat.
-    if prompt.is_empty() {
-        prompt = v.get("prompt").and_then(|p| p.as_str()).unwrap_or("").to_string();
+    if messages.is_empty() {
+        let prompt = v.get("prompt").and_then(|p| p.as_str()).unwrap_or("");
+        if !prompt.trim().is_empty() {
+            messages.push(ChatMessage {
+                role: Role::User,
+                content: prompt.to_string(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                reasoning_content: None,
+            });
+        }
     }
-    if prompt.trim().is_empty() {
+    if messages.is_empty() {
         return Err("no messages/prompt content".to_string());
     }
 
@@ -256,174 +302,162 @@ fn parse_chat_request(body: &[u8]) -> Result<ChatRequest, String> {
     let temperature = v.get("temperature").and_then(|t| t.as_f64()).unwrap_or(0.0) as f32;
     let stream = v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
 
-    Ok(ChatRequest { prompt, max_tokens, temperature, stream })
+    Ok(ChatRequest {
+        messages,
+        max_tokens,
+        temperature,
+        stream,
+    })
 }
 
-/// Generate text using the CPU decode core. Returns the generated string
-/// (NOT including the prompt echo). This mirrors `gen_cmd`'s loop but returns
-/// the result instead of printing it: the model + vocab are shared via the
-/// `Arc<Engine>`, the trunk streams one block per layer (bounded RAM), and
-/// each request builds a fresh `DecodeState`.
-///
-/// Determinism: same seed/temp as `gen_cmd` — `temperature <= 0` is greedy.
-fn generate(engine: &Engine, prompt: &str, max_tokens: usize, temperature: f32, seed: u64) -> String {
-    let model = &engine.model;
-    let vocab = &engine.vocab;
-
-    // Tokenize the prompt.
-    let prompt_ids = vocab.encode(prompt);
-    if prompt_ids.is_empty() {
-        return String::new();
-    }
-
-    // Fresh per-request decode state; the trunk streams via load_block.
-    let mut state = barellm_core::model::graph::DecodeState::new(&model.config, &model.ple);
-    let ple_rows = match model.ple_rows() {
-        Ok(r) => r,
-        Err(_) => return String::new(),
+/// One SSE chunk line (without the trailing blank line) for a chat
+/// completion stream. `delta` is a raw JSON object body; `finish` is the
+/// `finish_reason` string for the closing chunk (`None` -> JSON null).
+fn sse_chunk(id: &str, created: i64, model: &str, delta: &str, finish: Option<&str>) -> String {
+    let finish_json = match finish {
+        Some(f) => json_string(f),
+        None => "null".to_string(),
     };
-
-    // On-demand block loader (borrows the shared model immutably; each block
-    // is dropped after use so only ~one block stays resident). Route-then-
-    // fetch (task 1.3): blocks stream WITHOUT routed experts — the router
-    // picks top-k and the fetch closure + host-LRU cache below serve the
-    // selected slices (~32× less expert IO per token).
-    let mut load_block = |bid: usize| -> Result<
-        barellm_core::model::loader::BlockWeights,
-        barellm_core::model::graph::GraphError,
-    > {
-        model.load_block_streaming(bid).map_err(|e| {
-            barellm_core::model::graph::GraphError::Other(format!("block {bid} load failed: {e}"))
-        })
-    };
-
-    // On-demand expert reader + per-request host-LRU cache (task 1.3).
-    // Provisional sizing: a conservative slot budget from the config; task
-    // 1.4 replaces it with the budget::plan() output.
-    let mut fetch_expert = |bid: usize, eid: usize| -> Result<
-        barellm_core::model::expert_cache::ExpertSlice,
-        barellm_core::model::graph::GraphError,
-    > {
-        model.read_expert_slice(bid, eid).map_err(|e| {
-            barellm_core::model::graph::GraphError::Other(format!(
-                "expert {bid}.{eid} read failed: {e}"
-            ))
-        })
-    };
-    let mut expert_cache = barellm_core::model::expert_cache::HostExpertCache::host(
-        barellm_core::model::expert_cache::host_expert_cache_slots(&model.config),
-    );
-
-    // Prefill: feed every prompt token except the last to advance state; the
-    // last token's logits seed generation.
-    for &id in prompt_ids.iter().take(prompt_ids.len().saturating_sub(1)) {
-        if id < 0 {
-            continue;
-        }
-        if barellm_core::model::graph::decode_token(
-            &model.config,
-            &model.ple,
-            &model.top,
-            &mut load_block,
-            &mut fetch_expert,
-            &mut expert_cache,
-            &ple_rows,
-            &mut state,
-            id as u32,
-        )
-        .is_err()
-        {
-            return String::new();
-        }
-    }
-
-    // Decode the final prompt token to obtain the next-token logits.
-    let last_id = prompt_ids[prompt_ids.len() - 1].max(0) as u32;
-    let mut last_logits = match barellm_core::model::graph::decode_token(
-        &model.config,
-        &model.ple,
-        &model.top,
-        &mut load_block,
-        &mut fetch_expert,
-        &mut expert_cache,
-        &ple_rows,
-        &mut state,
-        last_id,
-    ) {
-        Ok(l) => l,
-        Err(_) => return String::new(),
-    };
-
-    // Greedy/temperature sample loop; decode each produced token to text.
-    let mut rng = if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed };
-    let mut out = String::new();
-    for _ in 0..max_tokens {
-        let next = crate::sample_next(&last_logits, temperature, &mut rng);
-        out.push_str(&vocab.decode(&[next as i32]));
-        match barellm_core::model::graph::decode_token(
-            &model.config,
-            &model.ple,
-            &model.top,
-            &mut load_block,
-            &mut fetch_expert,
-            &mut expert_cache,
-            &ple_rows,
-            &mut state,
-            next,
-        ) {
-            Ok(l) => last_logits = l,
-            Err(_) => break,
-        }
-    }
-    out
+    format!(
+        r#"data: {{"id":"{id}","object":"chat.completion.chunk","created":{created},"model":"{model}","choices":[{{"index":0,"delta":{delta},"finish_reason":{finish_json}}}]}}"#
+    )
 }
 
 /// Stream a chat completion as Server-Sent Events (OpenAI `stream: true`).
-/// Decodes the full completion then emits it as a single content delta + the
-/// `finish_reason: stop` chunk + `[DONE]` (matches the SSE framing OpenAI
-/// clients expect; true per-token streaming is a later refinement).
-fn stream_chat_sse(stream: &mut TcpStream, engine: &Engine, req: &ChatRequest) -> std::io::Result<()> {
+/// Every [`StreamPiece`] from the shared engine scanner becomes one SSE
+/// chunk: a role chunk first, then reasoning/content/tool-call deltas in
+/// generation order, then the finish chunk + `[DONE]`. Task 4 pins the
+/// exact chunk byte shape (16-hex ids, argument delta splitting); this is
+/// the interim delegation through `Engine::generate_stream`.
+fn stream_chat_sse(stream: &mut TcpStream, engine: &Engine, req: &ApiRequest) -> std::io::Result<()> {
     // Headers for SSE.
     let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
     stream.write_all(headers.as_bytes())?;
     stream.flush()?;
 
-    let text = generate(engine, &req.prompt, req.max_tokens, req.temperature, 0);
-    let created = unix_now();
     let id = "chatcmpl-barellm";
-    let delta = format!(
-        r#"data: {{"id":"{id}","object":"chat.completion.chunk","created":{created},"model":"{}","choices":[{{"index":0,"delta":{{"content":{content}}},"finish_reason":null}}]}}"#,
-        engine.model_id,
-        content = json_string(&text)
-    );
-    stream.write_all(delta.as_bytes())?;
+    let created = unix_now();
+
+    // Role chunk (OpenAI convention: the first delta carries the role).
+    let role_chunk = sse_chunk(id, created, &engine.model_id, r#"{"role":"assistant"}"#, None);
+    stream.write_all(role_chunk.as_bytes())?;
     stream.write_all(b"\n\n")?;
-    let done = format!(
-        r#"data: {{"id":"{id}","object":"chat.completion.chunk","created":{created},"model":"{}","choices":[{{"index":0,"delta":{{}},"finish_reason":"stop"}}]}}"#,
-        engine.model_id
-    );
-    stream.write_all(done.as_bytes())?;
-    stream.write_all(b"\n\ndata: [DONE]\n\n")?;
     stream.flush()?;
+
+    // Current tool-call index: Name/Args pieces don't carry it, Begin does
+    // (the scanner emits Begin/Name/Args/End as four pieces at block close).
+    let mut current_tool: Option<usize> = None;
+    let mut finish: Option<String> = None;
+
+    let mut on_event = |piece: StreamPiece| {
+        let delta = match piece {
+            StreamPiece::ReasoningDelta(s) => {
+                format!(r#"{{"reasoning_content":{}}}"#, json_string(&s))
+            }
+            StreamPiece::ContentDelta(s) => format!(r#"{{"content":{}}}"#, json_string(&s)),
+            StreamPiece::ToolCallBegin(i) => {
+                current_tool = Some(i);
+                format!(
+                    r#"{{"tool_calls":[{{"index":{i},"id":"call_{i}","type":"function","function":{{"name":"","arguments":""}}}}]}}"#
+                )
+            }
+            StreamPiece::ToolCallName(n) => {
+                let i = current_tool.unwrap_or(0);
+                format!(
+                    r#"{{"tool_calls":[{{"index":{i},"function":{{"name":{}}}}}]}}"#,
+                    json_string(&n)
+                )
+            }
+            StreamPiece::ToolCallArgs(a) => {
+                let i = current_tool.unwrap_or(0);
+                format!(
+                    r#"{{"tool_calls":[{{"index":{i},"function":{{"arguments":{}}}}}]}}"#,
+                    json_string(&a)
+                )
+            }
+            // End carries no wire delta (the assembled args already went
+            // out as one piece at block close).
+            StreamPiece::ToolCallEnd(_) => return,
+        };
+        let chunk = sse_chunk(id, created, &engine.model_id, &delta, None);
+        // A client that went away mid-stream cannot be served; the finish
+        // chunk below simply fails silently too.
+        let _ = stream
+            .write_all(chunk.as_bytes())
+            .and_then(|_| stream.write_all(b"\n\n"))
+            .and_then(|_| stream.flush());
+    };
+
+    match engine.generate_stream(req, &mut on_event) {
+        Ok(resp) => finish = Some(resp.finish_reason.as_str().to_string()),
+        Err(e) => {
+            // Headers are already out — the best we can do is log and close
+            // the stream with a null finish_reason.
+            eprintln!("barellm serve: stream generation failed: {e}");
+        }
+    }
+
+    // Finish chunk + [DONE].
+    let fin = sse_chunk(id, created, &engine.model_id, "{}", finish.as_deref());
+    let _ = stream.write_all(fin.as_bytes());
+    let _ = stream.write_all(b"\n\ndata: [DONE]\n\n");
+    let _ = stream.flush();
     Ok(())
 }
 
-/// Build an OpenAI chat.completion JSON response body.
-fn chat_completion_json(model: &str, text: &str) -> String {
+/// Build an OpenAI chat.completion JSON response body from an
+/// [`ApiResponse`]. Interim delegation shape — Task 4 pins the full wire
+/// surface (16-hex ids; `content` is null when tool calls are present and
+/// the text is empty; reasoning omitted when empty).
+fn chat_completion_json(model: &str, resp: &ApiResponse) -> String {
     let created = unix_now();
+    let content_json = if resp.tool_calls.is_empty() || !resp.text.is_empty() {
+        json_string(&resp.text)
+    } else {
+        "null".to_string()
+    };
+    let mut message = format!(r#""role":"assistant","content":{content_json}"#);
+    if !resp.reasoning.is_empty() {
+        message.push_str(&format!(
+            r#","reasoning_content":{}"#,
+            json_string(&resp.reasoning)
+        ));
+    }
+    if !resp.tool_calls.is_empty() {
+        let calls: Vec<String> = resp
+            .tool_calls
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                format!(
+                    r#"{{"id":"call_{i}","type":"function","function":{{"name":{},"arguments":{}}}}}"#,
+                    json_string(&c.name),
+                    json_string(&c.arguments)
+                )
+            })
+            .collect();
+        message.push_str(&format!(r#","tool_calls":[{}]"#, calls.join(",")));
+    }
     format!(
-        r#"{{"id":"chatcmpl-barellm","object":"chat.completion","created":{created},"model":"{model}","choices":[{{"index":0,"message":{{"role":"assistant","content":{content}}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}}}"#,
-        content = json_string(text)
+        r#"{{"id":"chatcmpl-barellm","object":"chat.completion","created":{created},"model":"{model}","choices":[{{"index":0,"message":{{{message}}},"finish_reason":"{}"}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}}}"#,
+        resp.finish_reason.as_str(),
+        resp.prompt_tokens,
+        resp.completion_tokens,
+        resp.prompt_tokens + resp.completion_tokens
     )
 }
 
 /// Build an OpenAI text completion (non-chat) JSON response body.
-fn completion_json(model: &str, text: &str) -> String {
+fn completion_json(model: &str, resp: &ApiResponse) -> String {
     let created = unix_now();
     let model_j = json_string(model);
-    let content = json_string(text);
+    let content = json_string(&resp.text);
     format!(
-        r#"{{"id":"cmpl-barellm","object":"text_completion","created":{created},"model":{model_j},"choices":[{{"index":0,"text":{content},"finish_reason":"stop"}}]}}"#
+        r#"{{"id":"cmpl-barellm","object":"text_completion","created":{created},"model":{model_j},"choices":[{{"index":0,"text":{content},"finish_reason":"{}"}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}}}"#,
+        resp.finish_reason.as_str(),
+        resp.prompt_tokens,
+        resp.completion_tokens,
+        resp.prompt_tokens + resp.completion_tokens
     )
 }
 
@@ -465,6 +499,7 @@ fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body:
         200 => "OK",
         400 => "Bad Request",
         404 => "Not Found",
+        500 => "Internal Server Error",
         _ => "Error",
     };
     let head = format!(
@@ -488,16 +523,29 @@ fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::core::FinishReason;
 
     #[test]
     fn parses_chat_request_with_messages() {
         let body = br#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":8,"temperature":0.7,"stream":false}"#;
         let r = parse_chat_request(body).unwrap();
-        assert!(r.prompt.contains("hi"));
-        assert!(r.prompt.contains("<|user|>"));
+        assert_eq!(r.messages.len(), 1);
+        assert_eq!(r.messages[0].role, Role::User);
+        assert_eq!(r.messages[0].content, "hi");
         assert_eq!(r.max_tokens, 8);
         assert!((r.temperature - 0.7).abs() < 1e-6);
         assert!(!r.stream);
+    }
+
+    #[test]
+    fn parses_chat_request_roles() {
+        let body = br#"{"messages":[{"role":"system","content":"s"},{"role":"assistant","content":"a"},{"role":"tool","content":"t"},{"role":"weird","content":"w"}]}"#;
+        let r = parse_chat_request(body).unwrap();
+        assert_eq!(r.messages[0].role, Role::System);
+        assert_eq!(r.messages[1].role, Role::Assistant);
+        assert_eq!(r.messages[2].role, Role::Tool);
+        // Unknown roles fall back to user (old server behaviour).
+        assert_eq!(r.messages[3].role, Role::User);
     }
 
     #[test]
@@ -529,11 +577,47 @@ mod tests {
 
     #[test]
     fn chat_completion_json_is_valid() {
-        let s = chat_completion_json("qwen4", "hello");
+        let resp = ApiResponse {
+            prompt_tokens: 3,
+            completion_tokens: 2,
+            reasoning: String::new(),
+            text: "hello".to_string(),
+            tool_calls: Vec::new(),
+            finish_reason: FinishReason::Stop,
+        };
+        let s = chat_completion_json("qwen4", &resp);
         // Round-trips through our own parser.
         let v = json::parse(&s).unwrap();
         let choice0 = v.get("choices").and_then(|c| c.as_arr()).and_then(|a| a.get(0));
         assert!(choice0.is_some());
+    }
+
+    #[test]
+    fn chat_completion_json_tool_calls_and_reasoning() {
+        use crate::chat_template::ParsedToolCall;
+        let resp = ApiResponse {
+            prompt_tokens: 1,
+            completion_tokens: 4,
+            reasoning: "hmm".to_string(),
+            text: String::new(),
+            tool_calls: vec![ParsedToolCall {
+                name: "get_weather".to_string(),
+                arguments: "{\"city\": \"Paris\"}".to_string(),
+            }],
+            finish_reason: FinishReason::ToolCalls,
+        };
+        let s = chat_completion_json("qwen4", &resp);
+        let v = json::parse(&s).unwrap();
+        let msg = v
+            .get("choices")
+            .and_then(|c| c.as_arr())
+            .and_then(|a| a.get(0))
+            .and_then(|c| c.get("message"));
+        assert!(msg.is_some());
+        // content is null when tool calls are present and text is empty.
+        assert_eq!(msg.and_then(|m| m.get("content")).and_then(|c| c.as_str()), None);
+        assert!(msg.and_then(|m| m.get("reasoning_content")).is_some());
+        assert!(msg.and_then(|m| m.get("tool_calls")).is_some());
     }
 
     #[test]
