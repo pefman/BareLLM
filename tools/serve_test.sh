@@ -15,7 +15,7 @@
 #   PORT=18000 tools/serve_test.sh # pin the port (default: pick a free one)
 #
 # ENV (defaults)
-#   BIN=target/release/barellm  MODEL=/llms/barellm/qwen4-nvfp4.barellm
+#   BIN=target/release/barellm  MODEL=$REPO_ROOT/model.barellm
 #   FIXTURE=crates/barellm-cli/tests/fixtures/tool_test_cases.json
 #   BUILD=1            run `cargo build --release -p barellm-cli --features gpu`
 #                      first (a plain `cargo build --release` would leave a
@@ -40,7 +40,7 @@ set -u
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${BIN:-$REPO_ROOT/target/release/barellm}"
-MODEL="${MODEL:-/llms/barellm/qwen4-nvfp4.barellm}"
+MODEL="${MODEL:-$REPO_ROOT/model.barellm}"
 FIXTURE="${FIXTURE:-$REPO_ROOT/crates/barellm-cli/tests/fixtures/tool_test_cases.json}"
 HOST="127.0.0.1"
 PORT="${PORT:-}"

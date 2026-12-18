@@ -1,36 +1,69 @@
 # BareLLM Quickstart
 
-## Convert NVIDIA NVFP4 model to .barellm format
+Everything a newcomer needs, in order. Full context: [README.md](README.md).
+
+## 0. Prerequisites
+
+- Rust stable (edition 2024).
+- For GPU decode: an NVIDIA GPU with driver + CUDA toolkit (NVRTC).
+- Disk: ~45 GB (HF source) + ~64 GB (converted `.barellm`).
+
+## 1. Build
 
 ```bash
-# 1. Download the model (44GB, ~15 min on 1Gbps)
+cargo build --release                                  # CPU binary
+cargo build --release -p barellm-cli --features gpu    # GPU decode
+./install.sh                                          # optional: ~/.cargo/bin
+```
+
+## 2. Get the model (~44 GB) and convert
+
+```bash
 huggingface-cli download nvidia/Qwen4-35B-A3B-NVFP4 --local-dir models/nvfp4-official
-
-# 2. Convert to single-file .barellm format
 ./target/release/barellm convert models/nvfp4-official/ model.barellm
-
-# 3. Inspect the converted file
 ls -lh model.barellm
-hexdump -C model.barellm | head -5  # Check BARELLM magic
+hexdump -C model.barellm | head -1   # check the BARELLM magic
 ```
 
-## Build from source
+## 3. Generate
 
 ```bash
-cargo build --release
-cargo test --workspace
-./install.sh  # Install to ~/.cargo/bin
+./target/release/barellm gen model.barellm \
+  "Explain the theory of relativity in simple terms." \
+  --max-tokens 64 --temp 0 --seed 0
 ```
 
-## Test the conversion
+`--temp 0` is greedy/deterministic; `--seed` fixes sampling for reproducibility.
+The GPU binary decodes on GPU when built with `--features gpu` (residency is
+planner-driven; `BARELLM_TRUNK_PLACEMENT` overrides the arm for measurement).
+
+## 4. Serve (OpenAI-compatible HTTP API)
 
 ```bash
-# Verify test.barellm is valid
-cargo run --package barellm-loader --example load_test
+./target/release/barellm serve model.barellm --port 8080
 ```
 
-## Current status
+## 5. Tokenizer tools
 
-✅ **Working**: NVFP4 safetensors → .barellm conversion  
-⚠️ **Partial**: Expert tensor coverage (793/10000 converted)  
-⬜ **TODO**: Full inference with .barellm loader
+```bash
+./target/release/barellm tok encode model.barellm "hello world"
+./target/release/barellm tok decode model.barellm 198 220 17   # token ids
+./target/release/barellm tok vocab model.barellm
+```
+
+## 6. Tests
+
+```bash
+cargo test --workspace                      # the gate — CPU-only, safe anywhere
+cargo check -p barellm-cli --features gpu   # GPU-feature compile check
+```
+
+## Performance expectations
+
+Measured 2026-12-18 on an RTX 5080 16 GB dev box: GPU path ~0.9 tok/s
+steady-state; CPU path ~0.17 tok/s (deliberately memory-bounded). Open issues
+(long-run expert-cache thrash, host-RAM headroom):
+[docs/known-issues.md](docs/known-issues.md).
+
+> Legacy note: `barellm <model.gguf>` inspects GGUF headers — GGUF is a
+> historical format; `.barellm` is the only supported inference format.

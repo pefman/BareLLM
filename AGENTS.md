@@ -22,9 +22,10 @@ wins (it was read from the real shards; the plan was the hypothesis).
   number in a header comment (see `crates/barellm-gguf/src/reader.rs`) — keep
   that convention when porting.
 - **Never launch a BareLLM LLM run on this dev box without asking first.**
-  `barellm gen` on the real shards is such a run — and it re-reads trunk
-  blocks from disk every token, so it is IO-bound and slow, not a quick
-  smoke test. The agent itself runs on a local "basalt" model sharing the
+  `barellm gen` on a real model is such a run — the CPU path re-reads trunk
+  blocks from disk every token (IO-bound and slow, not a quick smoke test) and
+  the GPU path loads the model into VRAM/RAM. Either way: ask first. The agent
+  itself runs on a local "basalt" model sharing the
   dev box GPU with the user's Strata stack. Launching another LLM needs the
   user to turn basalt off. User verbatim: *"we cannot launch th[e] llm here
   before i turn off the basalt im running that is powering you. so you
@@ -44,14 +45,17 @@ wins (it was read from the real shards; the plan was the hypothesis).
 
 ## Commands
 
-- `cargo test --workspace` — the gate. CPU-only and safe with basalt on (the
-  gguf suite streams real-shard headers/tables, ~8 s; no LLM launch). Expected
-  counts at each phase gate are recorded in that gate's commit message —
-  don't trust the README's count. Focus with `cargo test -p <crate> <name>`.
+- `cargo test --workspace` — the gate. CPU-only and safe with basalt on (no
+  model files needed; no LLM launch). Expected counts at each gate are recorded
+  in that gate's commit message — don't trust the README's count. Focus with
+  `cargo test -p <crate> <name>`.
 - `cargo build --release` — must stay zero-warning (every commit message
   records it as gate evidence).
+- `cargo check -p barellm-cli --features gpu` — GPU-feature compile check
+  (required for any change touching the gpu path; running on-device gated
+  tests still falls under the basalt ask-first rule).
 - `./install.sh` — `cargo install --path --locked --force` for each `[[bin]]` crate.
-- There is no CI: the two commands above are the whole verification story.
+- There is no CI: the commands above are the whole verification story.
 
 ## Testing
 
@@ -90,7 +94,7 @@ wins (it was read from the real shards; the plan was the hypothesis).
   the decode paths take a `load_block` closure and keep only what residency
   rules allow (`barellm-cli/src/barellm_loader.rs: BarellmLoadedModel`).
   Streaming one block per token stays the CPU default AND the planner's
-  `Placement::Stream` fallback on the GPU path. The GPU path (todo #67) is
+  `Placement::Stream` fallback on the GPU path. The GPU path is
   planner-driven via `BlockSource` (`barellm-cli/src/barellm_loader.rs`):
   `Placement::Vram`/`::Ram` → `PreloadedBlocks` (trunk read once at startup,
   served by shared `Arc`), within the plan's floor + headroom;
@@ -98,10 +102,10 @@ wins (it was read from the real shards; the plan was the hypothesis).
   preload outside what the plan allows, and never "simplify" the streaming
   path back into a preload. `BARELLM_TRUNK_PLACEMENT`
   (`auto|vram|ram|stream`, default `auto`) overrides the arm for A/B
-  measurement (Task 8).
-- Commit style: `<crate>: <summary> (todo #N)` with the body recording gate
-  evidence (`cargo test --workspace: N passed / 0 failed`, per-crate split,
-  warning count).
+  measurement.
+- Commit style: `<crate(s)>: <summary>` with the body recording gate evidence
+  (`cargo test --workspace: N passed / 0 failed`, per-crate split, warning
+  count).
 
 ## Layout
 
@@ -111,6 +115,11 @@ crates/barellm-core      dtype, tensors, ops (matmul/rmsnorm/rope/topk/softmax +
                          model config (model/qwen4.rs), decode graph
                          (model/graph.rs), weight-loader contract (model/loader.rs),
                          quant codecs, test_helpers
+crates/barellm-cuda      GPU path: device/exec context, NVRTC kernels, GPU decode
+                         graph, fused MoE, expert provider (NVFP4 VRAM cache),
+                         device KV
+crates/barellm-container `.barellm` file format (spec v1.0 implementation)
+crates/barellm-loader    unified format-agnostic weight loading (.gguf + .barellm)
 crates/barellm-gguf      GGUF reader (reader/kvfile/shards/decode), Qwen4Exp name
                          map, weight loaders (loader.rs: LoadedModel + load_block)
 crates/barellm-tok       BPE tokenizer (vocab/unicode/gguf_kv) + generated unicode_data.rs
@@ -119,8 +128,10 @@ crates/barellm-testkit   shared test helpers (re-exports barellm-core::test_help
 crates/barellm-cli       `barellm` binary: convert + tok + gen + serve subcommands,
                          barellm_loader.rs (BarellmLoadedModel — .barellm reader)
 docs/                    verified ground truth (gguf/tokenizer writeups, tensors.tsv,
-                         chat template), specs/BARELLM_FORMAT.md (format spec v1.0)
-tools/                   gguf_header_walk.py, gen_unicode_tables.py, tokenizer_crosscheck.py
+                         chat template), specs/BARELLM_FORMAT.md (format spec v1.0),
+                         known-issues.md (open issues + resolved records)
+tools/                   bench_decode.sh, gguf_header_walk.py, gen_unicode_tables.py,
+                         tokenizer_crosscheck.py, golden generators, download helpers
 qwen4-rust-engine-plan.md  five-stage engine plan (§9 = oracle)
 ```
 
@@ -130,8 +141,12 @@ qwen4-rust-engine-plan.md  five-stage engine plan (§9 = oracle)
   basalt/Strata run). System Python is 3.14; use `uv` for isolated venvs
   (Python 3.10 where needed, see tokenizer cross-check above).
 - GPU: 1× RTX 5080 16 GB, shared — see basalt rule above.
-- The repo root holds the three real model GGUF shards (~113 GB total,
-  gitignored) that the real-shard smoke tests read; watch free disk (~100 GB).
-  It also holds `mtp-Qwen4-35B-A3B-BF16.gguf` (3.7 GB, 32 tensors: the blk.40
-  nextn/MTP head + output head) — a standalone MTP export, NOT part of the
-  3-shard trunk set; `gen` and the loaders expect the `-00001-of-00003` set.
+- Model artifacts were cleaned up 2026-12-18 (user-directed): the converted
+  `.barellm` model (68 GB, was `/llms/barellm/`), the three GGUF shards, the
+  MTP export (`mtp-Qwen4-35B-A3B-BF16.gguf`), and the qwen4-small IQ2_XXS data
+  are ALL GONE from this box. The conversion source is RETAINED:
+  `models/nvfp4-official/` (official NVFP4 safetensors, ~44 GB, gitignored).
+  Rebuild a model with `barellm convert models/nvfp4-official/ <out.barellm>`
+  before any gen/serve run. `gen`/`serve`/`tok` expect a `.barellm` file (GGUF
+  is legacy inspection only). The MTP head export no longer exists here —
+  speculative-decode work would need it re-obtained.

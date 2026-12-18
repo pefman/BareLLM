@@ -1,5 +1,35 @@
 # Known Issues
 
+## Decode Throughput + Expert-Cache Thrash on Long Runs — OPEN (2026-12-18)
+
+**Measured state** (window-A gate, `tools/bench_decode.sh`, RTX 5080 16 GB,
+basalt off, temp 0 / seed 0; steady-state = median per-token rate after a
+32-token warmup):
+
+- GPU path: **0.9005 tok/s** (64-token scenario), **0.8811 tok/s** (144-token)
+  — both verdicts ok. IO invariants exact: trunk constant-once
+  3,608,116,480 B/run, PLE exactly 4,096 B/position, **zero expert file IO**
+  for runs ≤ 144 tokens.
+- The 256-token scenario **died mid-decode at token 167/256** (22:55:54): no
+  Rust panic, no coredump; host MemAvailable hovered 19.88–20.65 GiB around
+  the 20 GiB watchdog floor (gen RSS flat 27.9 GiB; 2 GiB swap in use). Cause
+  unconfirmed — OOM-kill vs harness process-reap both consistent with the
+  evidence; kernel logs were inaccessible from the agent session.
+- **Thrash finding** (independent of the cause of death): the final stderr
+  renders show ACTIVE expert transfers — RAM-tier ~14.6 GB/s + PCIe ~9.9
+  GB/s — where the short runs had zero expert IO. By ~token 165 the 8,495-slot
+  NVFP4 VRAM cache stopped absorbing the working set: the distinct-expert set
+  GROWS with position while the planner's slot math assumes a static set.
+  Serving-length runs will thrash unless fixed (working-set-aware sizing /
+  cache admission control). Provider VRAM display accounting also inflated to
+  23,650 MiB on a 16,303 MiB card near the end (display-only bug).
+
+**Status**: OPEN. Recorded here after the perf-campaign tracking records were
+retired (user-directed cleanup, 2026-12-18): the campaign design docs, plans,
+and SDD ledger are deleted; this section + git history are the durable record.
+
+---
+
 ## Garbled Decode Output — RESOLVED on CPU and GPU (2026-12-18)
 
 **Status**: FIXED. The garbled-output campaign (runs 1–10) turned out NOT to
@@ -58,7 +88,7 @@ episodes during diagnosis killed the OpenCode server. Scripts:
 
 ---
 
-## CPU Reference Decode is the Default Path (2026-12-17, still accurate)
+## CPU Reference Decode is the Default Path (2026-12-17; numbers superseded — see update at section end)
 
 **Status**: `barellm gen` and `barellm serve` use `.barellm` files
 exclusively and decode on CPU by default; GPU decode is feature-gated
@@ -78,3 +108,9 @@ come from cutting per-token disk reads: VRAM weight/expert residency and
 LRU caching (the `--features gpu` expert-provider path; VRAM settled at
 ~12.7 GB during run-12). Tracked as future optimization, not a current
 issue.
+
+**Status update (later, 2026-12-18)**: the "future optimization" shipped — the
+GPU path now has planner-driven residency, NVFP4 packed experts + VRAM cache,
+fused MoE, and launch batching; measured ~0.88–0.90 tok/s on this box (top
+section above). The CPU path remains the memory-bounded default and the
+parity oracle. The numbers in this section are historical.
