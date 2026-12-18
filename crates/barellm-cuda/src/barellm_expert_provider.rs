@@ -214,7 +214,7 @@ impl BarellmExpertProvider {
         disk_mbs: f64,
         ram_mbs: f64,
         pcie_mbs: f64,
-        elapsed_s: f64,
+        _elapsed_s: f64,
         vram_used_mib: usize,
     ) {
         use std::io::Write;
