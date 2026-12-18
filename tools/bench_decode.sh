@@ -15,8 +15,9 @@
 # fixture stderr by `--self-test` (dry-run: no model, no GPU, no launch).
 #
 # Scenarios (Step 6 agreed plan): short 64 / tool-shaped 144 / long 256
-# tokens. The long scenario samples VRAM/RSS every BENCH_SAMPLE_INTERVAL
-# seconds (trajectory for Review Focus 3 / M11 watchdog validation).
+# tokens. The long scenario samples RSS/MemAvailable/VRAM of the real gen
+# process every BENCH_SAMPLE_INTERVAL seconds (trajectory for Review Focus
+# 3 / M11 watchdog validation).
 #
 # USAGE
 #   tools/bench_decode.sh              # run all scenarios (builds gpu bin first)
@@ -31,7 +32,7 @@
 #                       and the baseline would misreport).
 #   BENCH_WARMUP=32     warmup tokens excluded from steady-state t/s
 #   BENCH_TIMEOUT=3600  per-scenario gen timeout (s)
-#   BENCH_SAMPLE_INTERVAL=5  long-run VRAM/RSS sampling period (s)
+#   BENCH_SAMPLE_INTERVAL=5  long-run trajectory sampling period (s)
 #   PROMPT              gen prompt (same for all scenarios; the tool-shaped
 #                       scenario is length-shaped, gen carries no tools)
 #
@@ -75,7 +76,7 @@ cat > "$WORK/parse_verdict.py" <<'PYEOF'
 #!/usr/bin/env python3
 """todo #64 bench harness parser: one gen stderr log -> verdict JSON.
 
-Usage: parse_verdict.py <stderr_log> <scenario> <max_tokens> <warmup> <rc>
+Usage: parse_verdict.py <stderr_log> <scenario> <warmup> <rc>
 
 steady-state t/s = median of per-token deltas (d_tokens / d_elapsed) over
 progress points after the first `warmup` tokens. Verdict: "ok" iff rc==0,
@@ -88,7 +89,7 @@ import re
 import statistics
 import sys
 
-log_path, scenario, max_tokens, warmup, rc = sys.argv[1:6]
+log_path, scenario, warmup, rc = sys.argv[1:5]
 warmup = int(warmup)
 rc = int(rc)
 
@@ -156,9 +157,9 @@ def check(cond, msg):
         fails.append(msg)
 
 
-def run_parser(log_path, scenario, max_tokens, rc):
+def run_parser(log_path, scenario, rc):
     p = subprocess.run(
-        [sys.executable, parser, log_path, scenario, str(max_tokens),
+        [sys.executable, parser, log_path, scenario,
          str(warmup), str(rc)],
         capture_output=True, text=True)
     return p.returncode, json.loads(p.stdout)
@@ -187,7 +188,7 @@ def gen_fixture(path, n_tokens, warmup_rate, steady_rate, io_line):
 ok_log = f"{work}/fixture_ok.stderr"
 gen_fixture(ok_log, 64, 1.0, 0.5,
             "io-accounting: trunk=123456 experts=789 ple=65536")
-rc, v = run_parser(ok_log, "short", 64, 0)
+rc, v = run_parser(ok_log, "short", 0)
 check(rc == 0 and v["verdict"] == "ok", f"case1 verdict not ok (rc={rc}): {v}")
 check(v["tss_steady"] == 2.0, f"case1 tss {v['tss_steady']} != 2.0")
 check(v["tokens"] == 64, f"case1 tokens {v['tokens']} != 64")
@@ -201,7 +202,7 @@ check(set(v) == {"scenario", "tss_steady", "tokens", "io",
 # Case 2 (fail): no io-accounting line -> verdict fail, io zeros.
 noio_log = f"{work}/fixture_no_io.stderr"
 gen_fixture(noio_log, 64, 1.0, 0.5, None)
-rc, v = run_parser(noio_log, "short", 64, 0)
+rc, v = run_parser(noio_log, "short", 0)
 check(rc == 1 and v["verdict"] == "fail", f"case2 verdict not fail: {v}")
 check(v["io"] == {"trunk": 0, "expert": 0, "ple": 0}, f"case2 io wrong: {v['io']}")
 
@@ -209,12 +210,12 @@ check(v["io"] == {"trunk": 0, "expert": 0, "ple": 0}, f"case2 io wrong: {v['io']
 short_log = f"{work}/fixture_short.stderr"
 gen_fixture(short_log, 16, 1.0, 0.5,
             "io-accounting: trunk=1 experts=2 ple=3")
-rc, v = run_parser(short_log, "short", 16, 0)
+rc, v = run_parser(short_log, "short", 0)
 check(rc == 1 and v["verdict"] == "fail", f"case3 verdict not fail: {v}")
 check(v["tss_steady"] is None, f"case3 tss not null: {v['tss_steady']}")
 
 # Case 4 (fail): nonzero gen rc even with a complete log.
-rc, v = run_parser(ok_log, "short", 64, 1)
+rc, v = run_parser(ok_log, "short", 1)
 check(rc == 1 and v["verdict"] == "fail", f"case4 verdict not fail: {v}")
 
 if fails:
@@ -227,15 +228,18 @@ print("SELF-TEST PASS: parser + fixture formats pinned "
 PYEOF
 }
 
+# ---------------------------------------------------------------- pre-flight
+for t in python3 awk timeout pgrep; do
+  command -v "$t" >/dev/null 2>&1 || { log "ERROR: missing required tool: $t"; exit 2; }
+done
+
+# --self-test runs after the tool pre-flight: python3 presence is checked
+# before the fixture dry-run executes (todo #71 ordering fix).
 if [ "${1:-}" = "--self-test" ]; then
   self_test
   exit $?
 fi
 
-# ---------------------------------------------------------------- pre-flight
-for t in python3 awk ps timeout; do
-  command -v "$t" >/dev/null 2>&1 || { log "ERROR: missing required tool: $t"; exit 2; }
-done
 if ! command -v nvidia-smi >/dev/null 2>&1; then
   log "WARNING: nvidia-smi not found — long-run VRAM samples will read n/a"
 fi
@@ -253,37 +257,79 @@ log "model:    $MODEL"
 log "warmup:   $BENCH_WARMUP tokens; timeout: ${BENCH_TIMEOUT}s/scenario"
 
 # ---------------------------------------------------------------- runners
-# VRAM/RSS sampler for the long-run scenario (trajectory log; M11 bounds
-# validation happens off-line from this log, in the epic ledger).
+# Locate the `barellm gen` PID. `$!` after `timeout ... &` is the TIMEOUT
+# WRAPPER's pid, not gen's: the wrapper's /proc/<p>/exe resolves to the
+# timeout binary, and nvidia-smi compute-apps keyed on it never match. The
+# baseline long_samples.log caught this red-handed — rss flat at 2,332 KiB
+# (the wrapper) + vram n/a while the real gen process sat at ~6.6-6.9 GiB
+# (todo #71 sampler fix). pgrep -f gives cmdline candidates (the wrapper
+# matches too — its argv contains the binary path); the real gen process is
+# the candidate whose /proc/<p>/exe resolves to the binary itself.
+find_gen_pid() {
+  local raw="$1" want exe p
+  # pgrep pattern = the path AS LAUNCHED (that is what appears in cmdlines;
+  # canonicalizing it would miss symlinked paths); exe comparison canonical.
+  want=$(readlink -f "$raw" 2>/dev/null) || return 1
+  for p in $(pgrep -f "$raw" 2>/dev/null); do
+    exe=$(readlink -f "/proc/$p/exe" 2>/dev/null) || continue
+    if [ "$exe" = "$want" ]; then
+      echo "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Long-run trajectory sampler for the `long` scenario (trajectory log; M11
+# bounds validation happens off-line from this log, in the epic ledger).
+# Samples the GEN process (located via find_gen_pid — NOT the timeout
+# wrapper) every BENCH_SAMPLE_INTERVAL s: rss_kib = VmRSS from
+# /proc/<pid>/status, avail_kib = MemAvailable from /proc/meminfo,
+# vram_mib = whole-GPU memory.used (nvidia-smi --query-gpu; the old
+# per-compute-apps query keyed on the wrapper PID could never match).
+# While no gen process is running (exec gap at scenario start, tail after
+# gen exit, between scenarios) the sample records pid=none and is skipped
+# by offline analysis. Stops when the timeout wrapper is gone.
 sample_resources() {
-  local pid="$1" log="$2" rss vram
-  while kill -0 "$pid" 2>/dev/null; do
+  local wrapper="$1" bin="$2" log="$3" pid rss avail vram
+  while :; do
+    pid=$(find_gen_pid "$bin") || pid=""
+    if [ -z "$pid" ]; then
+      kill -0 "$wrapper" 2>/dev/null || break  # scenario over
+      echo "t=$(date +%T) pid=none rss_kib=n/a avail_kib=n/a vram_mib=n/a" >> "$log"
+      sleep "$BENCH_SAMPLE_INTERVAL"
+      continue
+    fi
     sleep "$BENCH_SAMPLE_INTERVAL"
-    kill -0 "$pid" 2>/dev/null || break
-    rss=$(ps -o rss= -p "$pid" 2>/dev/null | tr -d ' ')
+    # Re-locate: gen may have exited during the interval.
+    pid=$(find_gen_pid "$bin") || pid=""
+    [ -z "$pid" ] && continue
+    rss=$(awk '/^VmRSS:/{print $2}' "/proc/$pid/status" 2>/dev/null)
+    avail=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo 2>/dev/null)
     vram=""
     if command -v nvidia-smi >/dev/null 2>&1; then
-      vram=$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>/dev/null \
-        | awk -F', ' -v p="$pid" '$1 == p {print $2; exit}')
+      vram=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null \
+        | head -n 1 | tr -d ' ')
     fi
-    echo "t=$(date +%T) pid=$pid rss_kib=${rss:-n/a} vram_mib=${vram:-n/a}" >> "$log"
+    echo "t=$(date +%T) pid=$pid rss_kib=${rss:-n/a} avail_kib=${avail:-n/a} vram_mib=${vram:-n/a}" >> "$log"
   done
 }
 
 run_scenario() {
-  local name="$1" max_tokens="$2" t0 t1 dt gen_pid rc
+  local name="$1" max_tokens="$2" t0 t1 dt wrapper_pid rc
   log "  $name: gen --max-tokens $max_tokens --temp 0 --seed 0"
   t0=$(date +%s)
   timeout "$BENCH_TIMEOUT" "$BIN" gen "$MODEL" "$PROMPT" \
     --max-tokens "$max_tokens" --temp 0 --seed 0 \
     > "$WORK/$name.stdout" 2> "$WORK/$name.stderr" &
-  gen_pid=$!
+  wrapper_pid=$!  # the TIMEOUT wrapper's pid — NOT barellm gen's (see find_gen_pid)
   if [ "$name" = "long" ]; then
-    # Long-run trajectory: VRAM/RSS every BENCH_SAMPLE_INTERVAL s.
-    sample_resources "$gen_pid" "$WORK/long_samples.log" &
+    # Long-run trajectory: RSS/avail/VRAM every BENCH_SAMPLE_INTERVAL s.
+    # The sampler locates the real gen process itself from $BIN.
+    sample_resources "$wrapper_pid" "$BIN" "$WORK/long_samples.log" &
     SAMPLER_PID=$!
   fi
-  wait "$gen_pid"
+  wait "$wrapper_pid"
   rc=$?
   if [ -n "$SAMPLER_PID" ]; then
     wait "$SAMPLER_PID" 2>/dev/null
@@ -293,7 +339,7 @@ run_scenario() {
   log "  $name: gen exit rc=$rc (${dt}s wall)"
   [ "$rc" -eq 124 ] && log "  $name: TIMEOUT after ${BENCH_TIMEOUT}s"
   if python3 "$WORK/parse_verdict.py" "$WORK/$name.stderr" "$name" \
-      "$max_tokens" "$BENCH_WARMUP" "$rc" > "$WORK/$name.verdict.json"; then
+      "$BENCH_WARMUP" "$rc" > "$WORK/$name.verdict.json"; then
     RESULTS+=("$name|ok|${dt}s")
   else
     RESULTS+=("$name|fail|${dt}s")

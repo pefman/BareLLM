@@ -5,8 +5,9 @@
 # crates/barellm-cli/tests/fixtures/tool_test_cases.json against the live
 # server (plus a standalone `gen --chat` smoke), asserts structure with a
 # python verdict harness, and records every response + timing for the SDD
-# ledger. A watchdog kills the server on RSS > 12 GiB or MemAvailable <
-# 20 GiB (3 s poll) or at the hard cap, per the plan's Global Constraints.
+# ledger. A watchdog kills the server on RSS > 40 GiB or MemAvailable <
+# 20 GiB (3 s poll) or at the hard cap, per the plan's Global Constraints
+# (epic M11 bounds — see the WATCHDOG_* defaults below).
 #
 # USAGE
 #   tools/serve_test.sh            # run everything (builds the gpu binary first)
@@ -49,7 +50,9 @@ GEN_TIMEOUT="${GEN_TIMEOUT:-1200}"
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-600}"
 DISCONNECT_HEALTH_TIMEOUT="${DISCONNECT_HEALTH_TIMEOUT:-300}"
 RIG_TIMEOUT="${RIG_TIMEOUT:-10800}"
-WATCHDOG_RSS_KIB="${WATCHDOG_RSS_KIB:-12582912}"      # 12 GiB
+# Watchdog bounds — epic profile (M11, design §10); v1.0's 12 GiB bound
+# predates residency. Avail floor unchanged from v1.0.
+WATCHDOG_RSS_KIB="${WATCHDOG_RSS_KIB:-41943040}"      # 40 GiB
 WATCHDOG_AVAIL_KIB="${WATCHDOG_AVAIL_KIB:-20971520}"  # 20 GiB
 WATCHDOG_POLL="${WATCHDOG_POLL:-3}"
 
