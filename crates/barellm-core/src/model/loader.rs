@@ -354,8 +354,12 @@ impl ModelConfig {
     /// constants and the recurrent-layer pattern.
     fn validate(&self) -> Result<()> {
         let k = "qwen4exp";
-        check_eq(format!("{k}.block_count"), self.block_count, 41)?;
-        check_eq(format!("{k}.nextn_predict_layers"), self.nextn_predict_layers, 1)?;
+        // block_count must be trunk_layers (40) + nextn_predict_layers.
+        let expected_blocks = 40 + self.nextn_predict_layers as usize;
+        check_eq(format!("{k}.block_count"), self.block_count, expected_blocks)?;
+        if self.nextn_predict_layers > 0 {
+            check_eq(format!("{k}.nextn_predict_layers"), self.nextn_predict_layers, 1)?;
+        }
         check_eq(format!("{k}.embedding_length"), self.n_embd, qwen4::HIDDEN)?;
         check_eq(format!("{k}.hyper_connection.count"), self.hc_count, qwen4::HC_COUNT)?;
         check_eq(

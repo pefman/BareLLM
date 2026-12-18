@@ -49,7 +49,10 @@ use std::time::Instant;
 
 use safetensors::{Dtype, SafeTensors};
 use barellm_container::metadata::{BarellmMetadata, ModelInfo, TensorMeta};
-use barellm_core::dtype::f32_to_bf16_bits;
+use barellm_core::dtype::{bf16_bits_to_f32, f32_to_bf16_bits};
+use barellm_core::quant::nvfp4::{
+    fp32_to_ue4m3, quantize_row_nvfp4_fixed_scales, ue4m3_to_fp32, KVALUES_MXFP4,
+};
 
 // ---------------------------------------------------------------------------
 // Name mapping
@@ -179,12 +182,14 @@ impl Nvfp4NameMapper {
 
         // GDN raw params live at linear_attn.{A_log,dt_bias} with no suffix —
         // checked BEFORE the generic `linear_attn.` branch, whose match arm
-        // would otherwise `return None` on these bare names.
+        // would otherwise `return None` on these bare names. Loader pins
+        // (barellm_loader.rs load_block_inner): bare `blk.{bid}.ssm_a` (NO
+        // .weight suffix) and `blk.{bid}.ssm_dt.bias`.
         if rest == "linear_attn.A_log" {
-            return Some(format!("blk.{bid}.ssm_a.weight"));
+            return Some(format!("blk.{bid}.ssm_a{suffix}"));
         }
         if rest == "linear_attn.dt_bias" {
-            return Some(format!("blk.{bid}.ssm_dt.weight"));
+            return Some(format!("blk.{bid}.ssm_dt.bias{suffix}"));
         }
 
         // Linear attention (GDN): linear_attn.{proj} weight-style tensors.
@@ -239,6 +244,104 @@ impl Nvfp4NameMapper {
     }
 }
 
+/// Raw-copy map for the 20 `mtp.*` tensors that land in `blk.40.*`
+/// byte-for-byte (no transform). The other 10 blk.40 tensors need work the
+/// raw copies can't do: 2 hc down+inject merges, an indexer q/k split plus
+/// two layernorm `+1`s, the expert gate/up dim-split (3 tensors), and the
+/// row-interleaved fc join — all handled inline in the MTP section.
+pub const MTP_RAW_COPIES: [(&str, &str); 20] = [
+    ("mtp.layers.0.attn_hyper_connection.hc_norm.weight", "blk.40.hc_attn_norm.weight"),
+    ("mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight", "blk.40.hc_attn_up.weight"),
+    ("mtp.layers.0.mlp_hyper_connection.hc_norm.weight", "blk.40.hc_ffn_norm.weight"),
+    ("mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight", "blk.40.hc_ffn_up.weight"),
+    ("mtp.layers.0.mlp.gate.weight", "blk.40.ffn_gate_inp.weight"),
+    ("mtp.layers.0.mlp.shared_expert_gate.weight", "blk.40.ffn_gate_inp_shexp.weight"),
+    ("mtp.layers.0.mlp.shared_expert.gate_proj.weight", "blk.40.ffn_gate_shexp.weight"),
+    ("mtp.layers.0.mlp.shared_expert.up_proj.weight", "blk.40.ffn_up_shexp.weight"),
+    ("mtp.layers.0.mlp.shared_expert.down_proj.weight", "blk.40.ffn_down_shexp.weight"),
+    ("mtp.layers.0.self_attn.q_proj.weight", "blk.40.attn_q.weight"),
+    ("mtp.layers.0.self_attn.k_proj.weight", "blk.40.attn_k.weight"),
+    ("mtp.layers.0.self_attn.v_proj.weight", "blk.40.attn_v.weight"),
+    ("mtp.layers.0.self_attn.o_proj.weight", "blk.40.attn_output.weight"),
+    ("mtp.layers.0.self_attn.q_norm.weight", "blk.40.attn_q_norm.weight"),
+    ("mtp.layers.0.self_attn.k_norm.weight", "blk.40.attn_k_norm.weight"),
+    ("mtp.hyper_connection_mixer.hc_norm.weight", "blk.40.nextn.hc_head_norm.weight"),
+    ("mtp.hyper_connection_mixer.input_mix_weight_down.weight", "blk.40.nextn.hc_head_down.weight"),
+    ("mtp.hyper_connection_mixer.input_mix_weight_up.weight", "blk.40.nextn.hc_head_up.weight"),
+    ("mtp.pre_fc_norm_embedding.weight", "blk.40.nextn.enorm.weight"),
+    ("mtp.pre_fc_norm_hidden.weight", "blk.40.nextn.hnorm.weight"),
+];
+
+/// Decode one HF NVFP4 expert weight (U8 codes + UE4M3 sub-block scales +
+/// f32 global scale) into flat f32.
+///
+/// HF layout (pinned by correlation 0.9967 vs the BF16 reference):
+/// - `weight`: U8 `[n_ff, n_embd/2]` (or `[n_embd, n_ff/2]`), row-major.
+///   Byte `g*8 + k` of 16-element sub-block `g` covers element `16g + 2k`
+///   (LOW nibble) and `16g + 2k + 1` (HIGH nibble).
+/// - `scale`: one UE4M3/E4M3FN byte per 16-element sub-block; the HF
+///   convention is the RAW decode `mo(byte)` (the core codec's `×0.5`
+///   half-scale convention is undone here).
+/// - `x = T[nib] × mo × s2` with `T = KVALUES_MXFP4 × 0.5` = true E2M1
+///   `[0, 0.5, 1, 1.5, 2, 3, 4, 6]` and `s2` the f32 `weight_scale_2`.
+fn dequant_hf_nvfp4_expert(out: &mut [f32], weight: &[u8], scale: &[u8], s2: f32) {
+    assert_eq!(weight.len() * 2, out.len());
+    assert_eq!(scale.len() * 16, out.len());
+    for (g, &sb) in scale.iter().enumerate() {
+        let sigma = ue4m3_to_fp32(sb) * 2.0 * s2;
+        let base = g * 16;
+        for k in 0..8 {
+            let byte = weight[g * 8 + k];
+            let lo = KVALUES_MXFP4[(byte & 0x0F) as usize] * 0.5 * sigma;
+            let hi = KVALUES_MXFP4[(byte >> 4) as usize] * 0.5 * sigma;
+            out[base + 2 * k] = lo;
+            out[base + 2 * k + 1] = hi;
+        }
+    }
+}
+
+/// `.barellm` dtype label + element size for the direct/MTP write paths.
+fn dtype_label(dtype: Dtype) -> Result<(&'static str, usize), String> {
+    match dtype {
+        Dtype::F32 => Ok(("F32", 4)),
+        Dtype::BF16 => Ok(("BF16", 2)),
+        Dtype::F16 => Ok(("F16", 2)),
+        other => Err(format!("unsupported dtype {other:?}")),
+    }
+}
+
+/// Decode a BF16 or F32 tensor to f32 (used by the norm `+1` path).
+fn decode_to_f32_vec(dtype: Dtype, data: &[u8]) -> Result<Vec<f32>, String> {
+    match dtype {
+        Dtype::F32 => Ok(data
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()),
+        Dtype::BF16 => Ok(data
+            .chunks_exact(2)
+            .map(|c| bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect()),
+        other => Err(format!("norm +1: unsupported dtype {other:?}")),
+    }
+}
+
+/// Write a Gemma-style zero-centered norm with the loader's missing `+1`
+/// folded in: PLE norms (`blk.1.ple_norm_*`) and indexer layernorms are NOT
+/// folded at load time (`block_gamma(..., fold=false)`, barellm_loader.rs),
+/// so the converter pre-adds 1.0 and stores F32 — matching the shipped
+/// GGUF dtype pin (docs/qwen4exp-tensors.tsv).
+fn write_norm_plus_one(
+    writer: &mut StreamingWriter,
+    name: &str,
+    dtype: Dtype,
+    shape: &[usize],
+    data: &[u8],
+) -> Result<u64, String> {
+    let f32s = decode_to_f32_vec(dtype, data)?;
+    let out: Vec<u8> = f32s.iter().flat_map(|f| (f + 1.0).to_le_bytes()).collect();
+    writer.write_tensor(name, "F32", shape.to_vec(), &out)
+}
+
 // ---------------------------------------------------------------------------
 // Index reading
 // ---------------------------------------------------------------------------
@@ -272,8 +375,9 @@ fn extract_config_kv(config: &serde_json::Value) -> Result<serde_json::Value, St
     
     let num_layers = text.get("num_hidden_layers").and_then(|v| v.as_u64())
         .ok_or("missing text_config.num_hidden_layers")?;
-    let num_nextn = text.get("mtp_num_hidden_layers").and_then(|v| v.as_u64())
-        .unwrap_or(0);
+    // MTP tensors are intentionally unmapped for text-only inference.
+    // We keep the variable to preserve the reference but don't use the value.
+    let _num_nextn = text.get("mtp_num_hidden_layers").and_then(|v| v.as_u64());
     let num_experts = text.get("num_experts").and_then(|v| v.as_u64())
         .ok_or("missing text_config.num_experts")?;
     let top_k = text.get("num_experts_per_tok").and_then(|v| v.as_u64())
@@ -349,10 +453,11 @@ fn extract_config_kv(config: &serde_json::Value) -> Result<serde_json::Value, St
         .unwrap_or(0.25);
     let rope_dim = (key_length as f64 * partial_rotary) as u64;
     
-    // Build KV map.
+    // Build KV map. MTP/nextn tensors are intentionally unmapped (not needed
+    // for text-only inference), so set nextn_predict_layers to 0.
     let mut kv = serde_json::Map::new();
     kv.insert("qwen4exp.block_count".to_string(), serde_json::json!(num_layers));
-    kv.insert("qwen4exp.nextn_predict_layers".to_string(), serde_json::json!(num_nextn));
+    kv.insert("qwen4exp.nextn_predict_layers".to_string(), serde_json::json!(0u64));
     kv.insert("qwen4exp.context_length".to_string(), serde_json::json!(context_length));
     kv.insert("qwen4exp.embedding_length".to_string(), serde_json::json!(n_embd));
     kv.insert("qwen4exp.attention.head_count".to_string(), serde_json::json!(n_head));
@@ -959,6 +1064,7 @@ pub fn convert_safetensors_to_barellm(
     // PLE int64 hash constants → metadata keys.
     let mut ple_constants: Vec<(&str, &str)> = Vec::new();
     let mut skipped_visual = 0u64;
+    let mut mtp_count = 0u64;
     let mut skipped_other: Vec<&str> = Vec::new();
 
     for (nvidia_name, shard_file) in &weight_map {
@@ -967,9 +1073,11 @@ pub fn convert_safetensors_to_barellm(
             skipped_visual += 1;
             continue;
         }
-        // MTP head: separate export (mtp-*.gguf); skip for the trunk container.
+        // MTP head: the dedicated blk.40 section below maps these 31
+        // tensors to the loader's 30 blk.40.* names (the 912-name inventory
+        // requires all of them; gen decodes trunk blocks 0..39 only).
         if nvidia_name.starts_with("mtp.") {
-            skipped_other.push(nvidia_name);
+            mtp_count += 1;
             continue;
         }
 
@@ -997,19 +1105,31 @@ pub fn convert_safetensors_to_barellm(
             continue;
         }
 
-        // NVFP4 component?
-        if let Some((base, _suf)) = Nvfp4NameMapper::split_nvfp4_suffix(nvidia_name) {
-            let component = if nvidia_name.ends_with(".weight_scale_2") {
-                "weight_scale_2"
-            } else if nvidia_name.ends_with(".weight_scale") {
-                "weight_scale"
-            } else if nvidia_name.ends_with(".input_scale") {
-                "input_scale"
-            } else {
-                "weight"
-            };
-            // Only group bases that actually map to a BareLLM name.
-            if Nvfp4NameMapper::map_nvidia_to_barellm(nvidia_name).is_some() {
+        // NVFP4 component? ONLY routed-expert bases carry NVFP4 components
+        // (header invariant + full shard-index survey: 30720 expert bases ×
+        // up to 4 components). Every other mapped tensor — including bare
+        // `.weight` names outside `.mlp.experts.` — is a plain BF16/F32
+        // tensor for the direct path. (The old rule grouped every
+        // suffix-split name, which packed ~831 non-expert families as
+        // NVFP4 blobs.)
+        let has_scale_suffix = nvidia_name.ends_with(".weight_scale")
+            || nvidia_name.ends_with(".weight_scale_2")
+            || nvidia_name.ends_with(".input_scale");
+        let is_expert_weight =
+            nvidia_name.ends_with(".weight") && nvidia_name.contains(".mlp.experts.");
+        if (has_scale_suffix || is_expert_weight)
+            && Nvfp4NameMapper::map_nvidia_to_barellm(nvidia_name).is_some()
+        {
+            if let Some((base, _suf)) = Nvfp4NameMapper::split_nvfp4_suffix(nvidia_name) {
+                let component = if nvidia_name.ends_with(".weight_scale_2") {
+                    "weight_scale_2"
+                } else if nvidia_name.ends_with(".weight_scale") {
+                    "weight_scale"
+                } else if nvidia_name.ends_with(".input_scale") {
+                    "input_scale"
+                } else {
+                    "weight"
+                };
                 nvfp4_groups
                     .entry(base)
                     .or_default()
@@ -1025,16 +1145,20 @@ pub fn convert_safetensors_to_barellm(
         }
     }
 
-    let total_work =
-        nvfp4_groups.len() + direct_tensors.len() + usize::from(!ple_shards.is_empty());
+    // Progress counts ITEMS (Progress::tick bumps `done` by 1): direct
+    // writes (+10 extra ticks for the 10 indexer q/k splits) + 140 merges
+    // (40×2 hc down/inject + 30×2 linear qkv_gate/beta_alpha) + 120 fused
+    // expert blobs + 30 MTP tensors + 8 PLE shard ticks.
+    let total_work = direct_tensors.len() + 10 + 140 + 120 + 30 + 8;
     eprintln!(
         "index: {} entries → {} NVFP4 groups + {} direct + {} PLE table \
-         (skipping {} visual, {} other)",
+         (skipping {} visual, {} MTP, {} other)",
         weight_map.len(),
         nvfp4_groups.len(),
         direct_tensors.len(),
         usize::from(!ple_shards.is_empty()),
         skipped_visual,
+        mtp_count,
         skipped_other.len()
     );
     if !skipped_other.is_empty() {
@@ -1079,8 +1203,13 @@ pub fn convert_safetensors_to_barellm(
         writer.extra.insert(key.to_string(), values);
     }
 
-    // NVFP4 groups.
+    // NVFP4 groups (excluding experts — they'll be stacked separately).
     for base in &group_keys {
+        // Skip expert tensors: blk.{bid}.ffn_{proj}_exps.{eid}.*
+        // These will be fused in the expert stacking section below.
+        if base.contains(".mlp.experts.") {
+            continue;
+        }
         let components = &nvfp4_groups[base];
         let barellm_name = Nvfp4NameMapper::map_nvidia_to_barellm(&format!("{base}.weight"))
             .expect("group base verified mapped at classification");
@@ -1089,32 +1218,627 @@ pub fn convert_safetensors_to_barellm(
         progress.tick(written);
     }
 
-    // Direct tensors.
+    // Direct tensors: plain BF16/F32/F16 writes plus four special cases —
+    // hc merge-source suppression, indexer q/k split, Gemma norm `+1`, and
+    // the PLE conv1d squeeze.
+    //
+    // Indexer q rows: n_q = indexer n_heads × head_dim = 4 × 128 = 512
+    // (qwen4exp.py:168). The fused [640, 2048] `index_qk_proj` splits into
+    // q_proj [0, 512) + k_proj [512, 640) at CONVERT time — the loader
+    // expects two separate tensors (name_map.rs:344-348).
+    let indexer_n_q = config_kv
+        .get("qwen4exp.attention.indexer.head_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(4) as usize
+        * config_kv
+            .get("qwen4exp.attention.indexer.key_length")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(128) as usize;
+
     for (nvidia_name, shard_file) in &direct_sorted {
         let barellm_name = Nvfp4NameMapper::map_nvidia_to_barellm(nvidia_name)
             .expect("direct tensor verified mapped at classification");
         let view = cache.tensor(shard_file, nvidia_name)?;
-        let dtype = match view.dtype() {
-            Dtype::F32 => "F32",
-            Dtype::BF16 => "BF16",
-            Dtype::F16 => "F16",
-            other => {
-                eprintln!("warning: skipping {nvidia_name}: unsupported dtype {other:?}");
+
+        // hc merge sources: consumed by the down+inject merges below (and
+        // the MTP section for blk.40) — the merged tensor replaces the
+        // standalone copies, which are not in the loader's expected-name
+        // inventory. (Top-level hyper_connection_mixer.input_mix_weight_*
+        // → output_hc_* ARE inventory names and are NOT skipped.)
+        if nvidia_name.starts_with("model.language_model.layers.")
+            && (nvidia_name.ends_with(".attn_hyper_connection.input_mix_weight_down.weight")
+                || nvidia_name.ends_with(".mlp_hyper_connection.input_mix_weight_down.weight")
+                || nvidia_name.ends_with(".attn_hyper_connection.block_inject_weight.weight")
+                || nvidia_name.ends_with(".mlp_hyper_connection.block_inject_weight.weight"))
+        {
+            progress.tick(0);
+            continue;
+        }
+
+        let (dtype, es) = match dtype_label(view.dtype()) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("warning: skipping {nvidia_name}: {e}");
+                progress.tick(0);
                 continue;
             }
         };
-        let written =
-            writer.write_tensor(&barellm_name, dtype, view.shape().to_vec(), view.data())?;
+
+        // Indexer split: one [n_q + n_k, n_embd] tensor → q_proj + k_proj.
+        if let Some(prefix) = barellm_name.strip_suffix(".indexer.index_qk_proj.weight") {
+            let (rows, cols) = (view.shape()[0], view.shape()[1]);
+            if rows <= indexer_n_q {
+                return Err(format!(
+                    "indexer split {nvidia_name}: rows {rows} <= n_q {indexer_n_q}"
+                ));
+            }
+            let q_bytes = indexer_n_q * cols * es;
+            let q_name = format!("{prefix}.indexer.q_proj.weight");
+            let k_name = format!("{prefix}.indexer.k_proj.weight");
+            let w1 = writer.write_tensor(
+                &q_name,
+                dtype,
+                vec![indexer_n_q, cols],
+                &view.data()[..q_bytes],
+            )?;
+            let w2 = writer.write_tensor(
+                &k_name,
+                dtype,
+                vec![rows - indexer_n_q, cols],
+                &view.data()[q_bytes..],
+            )?;
+            progress.tick(w1);
+            progress.tick(w2);
+            continue;
+        }
+
+        // Gemma zero-centered norms: the loader does NOT fold +1 into PLE
+        // norms or indexer layernorms (block_gamma fold=false) → pre-add
+        // 1.0 and store F32 (GGUF dtype pin).
+        if barellm_name.ends_with(".ple_norm_key.weight")
+            || barellm_name.ends_with(".ple_norm_query.weight")
+            || barellm_name.ends_with(".ple_norm_conv.weight")
+            || barellm_name.ends_with(".indexer.q_norm.weight")
+            || barellm_name.ends_with(".indexer.k_norm.weight")
+        {
+            let written = write_norm_plus_one(
+                &mut writer,
+                &barellm_name,
+                view.dtype(),
+                view.shape(),
+                view.data(),
+            )?;
+            progress.tick(written);
+            continue;
+        }
+
+        // PLE conv1d [8192, 1, 4] → [8192, 4] (TSV pin blk.1.ple_conv1d
+        // "4x8192"; qwen4exp.py squeeze()). Targeted — shared_expert_gate
+        // [1, 2048] keeps its unit dim.
+        let mut shape = view.shape().to_vec();
+        if barellm_name.ends_with(".ple_conv1d.weight") {
+            shape.retain(|&d| d != 1);
+        }
+        let written = writer.write_tensor(&barellm_name, dtype, shape, view.data())?;
         progress.tick(written);
     }
 
-    // PLE n-gram table: concatenate FP8 shards in index order, decode → f32,
-    // apply shared scalar scale, convert to BF16, transpose [rows,128] →
-    // [128,rows] → per_layer_token_embd.weight.
+    // Merged tensors: row-concatenate tensor pairs that the loader expects.
+    if let Some(kv) = config_kv.get("qwen4exp.attention.recurrent_layers").and_then(|v| v.as_array()) {
+        let recurrent_layers: Vec<bool> = kv.iter().filter_map(|v| v.as_bool()).collect();
+        for bid in 0..recurrent_layers.len() {
+            // Merge hc_attn_down_inject
+            let attn_down_name = format!("model.language_model.layers.{bid}.attn_hyper_connection.input_mix_weight_down.weight");
+            let attn_inject_name = format!("model.language_model.layers.{bid}.attn_hyper_connection.block_inject_weight.weight");
+            
+            if let (Some(attn_down_shard), Some(attn_inject_shard)) = (weight_map.get(&attn_down_name), weight_map.get(&attn_inject_name)) {
+                let (down_shape, down_dtype, down_data) = {
+                    let view = cache.tensor(attn_down_shard, &attn_down_name)?;
+                    (view.shape().to_vec(), view.dtype(), view.data().to_vec())
+                };
+                let (inject_shape, inject_dtype, inject_data) = {
+                    let view = cache.tensor(attn_inject_shard, &attn_inject_name)?;
+                    (view.shape().to_vec(), view.dtype(), view.data().to_vec())
+                };
+                
+                if down_dtype != inject_dtype {
+                    return Err(format!("Layer {bid} hc_attn: dtype mismatch {} vs {}", down_dtype, inject_dtype));
+                }
+                
+                let mut merged = vec![0u8; down_data.len() + inject_data.len()];
+                merged[..down_data.len()].copy_from_slice(&down_data);
+                merged[down_data.len()..].copy_from_slice(&inject_data);
+                
+                let mut merged_shape = down_shape;
+                merged_shape[0] += inject_shape[0];
+                
+                let barellm_name = format!("blk.{bid}.hc_attn_down_inject.weight");
+                let dtype = match down_dtype {
+                    Dtype::BF16 => "BF16",
+                    Dtype::F32 => "F32",
+                    Dtype::F16 => "F16",
+                    other => {
+                        eprintln!("warning: skipping {attn_down_name}: unsupported dtype {other:?}");
+                        continue;
+                    }
+                };
+                let written = writer.write_tensor(&barellm_name, dtype, merged_shape, &merged)?;
+                progress.tick(written);
+            }
+            
+            // Merge hc_ffn_down_inject
+            let ffn_down_name = format!("model.language_model.layers.{bid}.mlp_hyper_connection.input_mix_weight_down.weight");
+            let ffn_inject_name = format!("model.language_model.layers.{bid}.mlp_hyper_connection.block_inject_weight.weight");
+            
+            if let (Some(ffn_down_shard), Some(ffn_inject_shard)) = (weight_map.get(&ffn_down_name), weight_map.get(&ffn_inject_name)) {
+                let (down_shape, down_dtype, down_data) = {
+                    let view = cache.tensor(ffn_down_shard, &ffn_down_name)?;
+                    (view.shape().to_vec(), view.dtype(), view.data().to_vec())
+                };
+                let (inject_shape, inject_dtype, inject_data) = {
+                    let view = cache.tensor(ffn_inject_shard, &ffn_inject_name)?;
+                    (view.shape().to_vec(), view.dtype(), view.data().to_vec())
+                };
+                
+                if down_dtype != inject_dtype {
+                    return Err(format!("Layer {bid} hc_ffn: dtype mismatch {} vs {}", down_dtype, inject_dtype));
+                }
+                
+                let mut merged = vec![0u8; down_data.len() + inject_data.len()];
+                merged[..down_data.len()].copy_from_slice(&down_data);
+                merged[down_data.len()..].copy_from_slice(&inject_data);
+                
+                let mut merged_shape = down_shape;
+                merged_shape[0] += inject_shape[0];
+                
+                let barellm_name = format!("blk.{bid}.hc_ffn_down_inject.weight");
+                let dtype = match down_dtype {
+                    Dtype::BF16 => "BF16",
+                    Dtype::F32 => "F32",
+                    Dtype::F16 => "F16",
+                    other => {
+                        eprintln!("warning: skipping {ffn_down_name}: unsupported dtype {other:?}");
+                        continue;
+                    }
+                };
+                let written = writer.write_tensor(&barellm_name, dtype, merged_shape, &merged)?;
+                progress.tick(written);
+            }
+            
+            // Linear-only merges
+            if recurrent_layers[bid] {
+                // Merge attn_qkv_gate
+                let qkv_name = format!("model.language_model.layers.{bid}.linear_attn.in_proj_qkv.weight");
+                let gate_name = format!("model.language_model.layers.{bid}.linear_attn.in_proj_z.weight");
+                
+                if let (Some(qkv_shard), Some(gate_shard)) = (weight_map.get(&qkv_name), weight_map.get(&gate_name)) {
+                    let (qkv_shape, qkv_dtype, qkv_data) = {
+                        let view = cache.tensor(qkv_shard, &qkv_name)?;
+                        (view.shape().to_vec(), view.dtype(), view.data().to_vec())
+                    };
+                    let (gate_shape, gate_dtype, gate_data) = {
+                        let view = cache.tensor(gate_shard, &gate_name)?;
+                        (view.shape().to_vec(), view.dtype(), view.data().to_vec())
+                    };
+                    
+                    if qkv_dtype != gate_dtype {
+                        return Err(format!("Layer {bid} attn_qkv_gate: dtype mismatch {} vs {}", qkv_dtype, gate_dtype));
+                    }
+                    
+                    let mut merged = vec![0u8; qkv_data.len() + gate_data.len()];
+                    merged[..qkv_data.len()].copy_from_slice(&qkv_data);
+                    merged[qkv_data.len()..].copy_from_slice(&gate_data);
+                    
+                    let mut merged_shape = qkv_shape;
+                    merged_shape[0] += gate_shape[0];
+                    
+                    let barellm_name = format!("blk.{bid}.attn_qkv_gate.weight");
+                    let dtype = match qkv_dtype {
+                        Dtype::BF16 => "BF16",
+                        Dtype::F32 => "F32",
+                        Dtype::F16 => "F16",
+                        other => {
+                            eprintln!("warning: skipping {qkv_name}: unsupported dtype {other:?}");
+                            continue;
+                        }
+                    };
+                    let written = writer.write_tensor(&barellm_name, dtype, merged_shape, &merged)?;
+                    progress.tick(written);
+                }
+                
+                // Merge ssm_beta_alpha
+                let beta_name = format!("model.language_model.layers.{bid}.linear_attn.in_proj_b.weight");
+                let alpha_name = format!("model.language_model.layers.{bid}.linear_attn.in_proj_a.weight");
+                
+                if let (Some(beta_shard), Some(alpha_shard)) = (weight_map.get(&beta_name), weight_map.get(&alpha_name)) {
+                    let (beta_shape, beta_dtype, beta_data) = {
+                        let view = cache.tensor(beta_shard, &beta_name)?;
+                        (view.shape().to_vec(), view.dtype(), view.data().to_vec())
+                    };
+                    let (alpha_shape, alpha_dtype, alpha_data) = {
+                        let view = cache.tensor(alpha_shard, &alpha_name)?;
+                        (view.shape().to_vec(), view.dtype(), view.data().to_vec())
+                    };
+                    
+                    if beta_dtype != alpha_dtype {
+                        return Err(format!("Layer {bid} ssm_beta_alpha: dtype mismatch {} vs {}", beta_dtype, alpha_dtype));
+                    }
+                    
+                    let mut merged = vec![0u8; beta_data.len() + alpha_data.len()];
+                    merged[..beta_data.len()].copy_from_slice(&beta_data);
+                    merged[beta_data.len()..].copy_from_slice(&alpha_data);
+                    
+                    let mut merged_shape = beta_shape;
+                    merged_shape[0] += alpha_shape[0];
+                    
+                    let barellm_name = format!("blk.{bid}.ssm_beta_alpha.weight");
+                    let dtype = match beta_dtype {
+                        Dtype::BF16 => "BF16",
+                        Dtype::F32 => "F32",
+                        Dtype::F16 => "F16",
+                        other => {
+                            eprintln!("warning: skipping {beta_name}: unsupported dtype {other:?}");
+                            continue;
+                        }
+                    };
+                    let written = writer.write_tensor(&barellm_name, dtype, merged_shape, &merged)?;
+                    progress.tick(written);
+                }
+            }
+        }
+    }
+
+    // Stack expert tensors: fuse all 256 experts per (bid, proj) into single
+    // blobs. The loader expects blk.{bid}.ffn_{gate,up,down}_exps.weight as
+    // contiguous arrays of GGUF-layout 36-byte NVFP4 blocks (decoder:
+    // dequantize_row_nvfp4 on pure blocks, no sidecar scales). Stack in
+    // expert-id order (0..256); each expert is DEQUANTIZED from the HF v1
+    // layout, then REQUANTIZED into GGUF blocks preserving the HF
+    // per-sub-block sigma (strategy C, rel-RMS ≈ 0.10 vs BF16 reference).
+    
+    // Get config for expert count and feed-forward dimensions.
+    let n_experts = config_kv.get("qwen4exp.expert_count").and_then(|v| v.as_u64()).unwrap_or(256) as usize;
+    let n_ff_expert = config_kv.get("qwen4exp.expert_feed_forward_length").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
+    let n_embd = config_kv.get("qwen4exp.hidden_size").and_then(|v| v.as_u64()).unwrap_or(2048) as usize;
+    let num_layers = config_kv.get("qwen4exp.num_hidden_layers").and_then(|v| v.as_u64()).unwrap_or(40) as usize;
+    
+    // Per-expert gate/up: [n_ff_expert, n_embd] = 512×2048 = 1048576 f32 elems
+    // Per-expert down: [n_embd, n_ff_expert] = 2048×512 = 1048576 f32 elems (same)
+    // NVFP4: 64 elements per block → 1048576 / 64 = 16384 blocks × 36 bytes = 589824 bytes/expert
+    
+    const NVFP4_BLOCK_ELEMS: usize = 64;
+    const NVFP4_BLOCK_BYTES: usize = 36;
+    
+    let per_expert_f32_elems = n_ff_expert * n_embd; // 512*2048 or 2048*512 = 1048576
+    if per_expert_f32_elems % NVFP4_BLOCK_ELEMS != 0 {
+        return Err(format!(
+            "expert stacking: per-expert elements {} not divisible by NVFP4 block size {}",
+            per_expert_f32_elems, NVFP4_BLOCK_ELEMS
+        ));
+    }
+    let blocks_per_expert = per_expert_f32_elems / NVFP4_BLOCK_ELEMS;
+    let bytes_per_expert = blocks_per_expert * NVFP4_BLOCK_BYTES;
+    
+    // Stack each projection family per layer.
+    for bid in 0..num_layers {
+        for proj in &["gate", "up", "down"] {
+            // For each expert, read its packed NVFP4 weight bytes only.
+            // Expert e lives at blk.{bid}.ffn_{proj}_exps.{e}.weight in the nvfp4_groups HashMap.
+            let mut stacked = Vec::with_capacity(n_experts * bytes_per_expert);
+            
+            for eid in 0..n_experts {
+                let base_name = format!("model.language_model.layers.{bid}.mlp.experts.{eid}.{proj}_proj");
+                let group_key = base_name.as_str();
+                
+                // Read the components from the classified group.
+                let components = nvfp4_groups.get(group_key)
+                    .ok_or_else(|| format!("expert {bid}.{proj}.{eid}: missing from nvfp4_groups"))?;
+                
+                // Read the three components the requant needs (input_scale
+                // arrives too but is unused: activation-side, not weights).
+                let (wname, wshard) = components.get("weight")
+                    .ok_or_else(|| format!("expert {bid}.{proj}.{eid}: missing .weight component"))?;
+                let (sname, sshard) = components.get("weight_scale")
+                    .ok_or_else(|| format!("expert {bid}.{proj}.{eid}: missing .weight_scale component"))?;
+                let (n2name, n2shard) = components.get("weight_scale_2")
+                    .ok_or_else(|| format!("expert {bid}.{proj}.{eid}: missing .weight_scale_2 component"))?;
+                // Copy the components out of the mmap'd views up front:
+                // ShardCache::tensor takes &mut self (lazy open), so only
+                // one view may be live at a time.
+                let wdata = {
+                    let v = cache.tensor(wshard, wname)?;
+                    v.data().to_vec()
+                };
+                let sdata = {
+                    let v = cache.tensor(sshard, sname)?;
+                    v.data().to_vec()
+                };
+
+                // Validate sizes: U8 codes = elems/2, UE4M3 sub-scales =
+                // elems/16 (one per 16 elements), scale_2 = 4-byte f32.
+                let expected_w = per_expert_f32_elems / 2;
+                let expected_s = per_expert_f32_elems / 16;
+                if wdata.len() != expected_w {
+                    return Err(format!(
+                        "expert {bid}.{proj}.{eid}: weight size {} != expected {}",
+                        wdata.len(), expected_w
+                    ));
+                }
+                if sdata.len() != expected_s {
+                    return Err(format!(
+                        "expert {bid}.{proj}.{eid}: weight_scale size {} != expected {}",
+                        sdata.len(), expected_s
+                    ));
+                }
+                let s2 = {
+                    let v = cache.tensor(n2shard, n2name)?;
+                    if v.data().len() != 4 {
+                        return Err(format!(
+                            "expert {bid}.{proj}.{eid}: weight_scale_2 size {} != 4",
+                            v.data().len()
+                        ));
+                    }
+                    f32::from_le_bytes([v.data()[0], v.data()[1], v.data()[2], v.data()[3]])
+                };
+
+                // Strategy C requant: dequantize the HF v1 layout → flat f32
+                // (x = T[nib] × mo(scale) × s2), rebuild the per-sub-block
+                // UE4M3 scale from the HF sigma (ue = encode(mo×s2)), then
+                // quantize at that FIXED scale into GGUF 36-byte blocks.
+                // Validated: rel-RMS ≈ 0.096/0.097/0.102 (gate/up/down) vs
+                // the BF16 reference, corr ≈ 0.995 — beats amax/6 (0.112).
+                let mut x = vec![0.0f32; per_expert_f32_elems];
+                dequant_hf_nvfp4_expert(&mut x, &wdata, &sdata, s2);
+                let mut sub_ue = vec![0u8; per_expert_f32_elems / 16];
+                for g in 0..sub_ue.len() {
+                    let sigma = ue4m3_to_fp32(sdata[g]) * 2.0 * s2;
+                    sub_ue[g] = fp32_to_ue4m3(sigma);
+                }
+                let mut blocks = vec![0u8; bytes_per_expert];
+                quantize_row_nvfp4_fixed_scales(&mut blocks, &x, &sub_ue);
+                stacked.extend_from_slice(&blocks);
+            }
+            
+            // Write the fused tensor under the BareLLM loader's expected name.
+            // Shape: flat f32 count = n_experts * per_expert_f32_elems (for decoder num_elems).
+            let barellm_name = format!("blk.{bid}.ffn_{proj}_exps.weight");
+            let flat_f32_elems = n_experts * per_expert_f32_elems;
+            let written = writer.write_tensor(&barellm_name, "NVFP4", vec![flat_f32_elems], &stacked)?;
+            progress.tick(written);
+        }
+    }
+
+    // ---- MTP / blk.40 nextn head -----------------------------------------
+    // The 31 `mtp.*` HF tensors (all in model-00004, all BF16) map to the
+    // loader's 30 `blk.40.*` names. Oracle: qwen.py _QwenMtpMixin
+    // (mtp.layers.{i}.* → model.layers.{40+i}.*, pre_fc_norm_embedding →
+    // enorm, pre_fc_norm_hidden → hnorm) + qwen4exp.py _MTP_EXTRA (fc
+    // join, hc mixer → nextn_hc_head); shapes pinned in
+    // docs/qwen4exp-tensors.tsv (blk.40.* rows). Inventory-only: gen
+    // decodes trunk blocks 0..39, but the loader's 912-name check requires
+    // all 30 to exist.
+    let mut copy_mtp = |src: &str, dst: &str| -> Result<u64, String> {
+        let shard = weight_map
+            .get(src)
+            .ok_or_else(|| format!("MTP tensor {src} missing from index"))?;
+        let view = cache.tensor(shard, src)?;
+        let (dtype, _es) = dtype_label(view.dtype())?;
+        let written = writer.write_tensor(dst, dtype, view.shape().to_vec(), view.data())?;
+        progress.tick(written);
+        Ok(written)
+    };
+    for (src, dst) in MTP_RAW_COPIES {
+        copy_mtp(src, dst)?;
+    }
+
+    // hc down+inject merges (same convention as trunk): down ++ inject rows.
+    for (prefix, gguf) in [
+        ("attn_hyper_connection", "hc_attn"),
+        ("mlp_hyper_connection", "hc_ffn"),
+    ] {
+        let down_n = format!("mtp.layers.0.{prefix}.input_mix_weight_down.weight");
+        let inj_n = format!("mtp.layers.0.{prefix}.block_inject_weight.weight");
+        // Copy both operands out: ShardCache::tensor takes &mut self, so
+        // only one mmap view may be live at a time.
+        let (dshape, ddata, ddt) = {
+            let v = cache.tensor(
+                weight_map.get(&down_n).ok_or_else(|| format!("MTP tensor {down_n} missing"))?,
+                &down_n,
+            )?;
+            (v.shape().to_vec(), v.data().to_vec(), v.dtype())
+        };
+        let (ishape, idata, idt) = {
+            let v = cache.tensor(
+                weight_map.get(&inj_n).ok_or_else(|| format!("MTP tensor {inj_n} missing"))?,
+                &inj_n,
+            )?;
+            (v.shape().to_vec(), v.data().to_vec(), v.dtype())
+        };
+        if dshape.len() != 2 || ishape.len() != 2 || dshape[1] != ishape[1] || ddt != idt {
+            return Err(format!(
+                "MTP {gguf} merge: shape/dtype mismatch between {down_n} {dshape:?} and {inj_n} {ishape:?}"
+            ));
+        }
+        let mut merged = Vec::with_capacity(ddata.len() + idata.len());
+        merged.extend_from_slice(&ddata);
+        merged.extend_from_slice(&idata);
+        let (dtype, _es) = dtype_label(ddt)?;
+        let written = writer.write_tensor(
+            &format!("blk.40.{gguf}_down_inject.weight"),
+            dtype,
+            vec![dshape[0] + ishape[0], dshape[1]],
+            &merged,
+        )?;
+        progress.tick(written);
+    }
+
+    // Indexer split + layernorm +1 (same conventions as the trunk path).
+    {
+        let src = "mtp.layers.0.self_attn.indexer.index_qk_proj.weight";
+        let view = cache.tensor(
+            weight_map.get(src).ok_or_else(|| format!("MTP tensor {src} missing"))?,
+            src,
+        )?;
+        let (dtype, es) = dtype_label(view.dtype())?;
+        let (rows, cols) = (view.shape()[0], view.shape()[1]);
+        if rows <= indexer_n_q {
+            return Err(format!(
+                "MTP indexer split {src}: rows {rows} <= n_q {indexer_n_q}"
+            ));
+        }
+        let q_bytes = indexer_n_q * cols * es;
+        let w1 = writer.write_tensor(
+            "blk.40.indexer.q_proj.weight",
+            dtype,
+            vec![indexer_n_q, cols],
+            &view.data()[..q_bytes],
+        )?;
+        let w2 = writer.write_tensor(
+            "blk.40.indexer.k_proj.weight",
+            dtype,
+            vec![rows - indexer_n_q, cols],
+            &view.data()[q_bytes..],
+        )?;
+        progress.tick(w1);
+        progress.tick(w2);
+        for (ln, dst) in [
+            (
+                "mtp.layers.0.self_attn.indexer.q_layernorm.weight",
+                "blk.40.indexer.q_norm.weight",
+            ),
+            (
+                "mtp.layers.0.self_attn.indexer.k_layernorm.weight",
+                "blk.40.indexer.k_norm.weight",
+            ),
+        ] {
+            let lv = cache.tensor(
+                weight_map.get(ln).ok_or_else(|| format!("MTP tensor {ln} missing"))?,
+                ln,
+            )?;
+            let written =
+                write_norm_plus_one(&mut writer, dst, lv.dtype(), lv.shape(), lv.data())?;
+            progress.tick(written);
+        }
+    }
+
+    // Routed experts (BF16, NO .weight suffix in HF):
+    //   gate_up_proj [256, 1024, 2048] → per-expert dim=-2 block split
+    //   (qwen.py:118-131: gate = rows [0,512), up = rows [512,1024)) →
+    //   blk.40.ffn_{gate,up}_exps [256, 512, 2048]
+    //   down_proj [256, 2048, 512] → blk.40.ffn_down_exps (raw copy)
+    {
+        let gu_n = "mtp.layers.0.mlp.experts.gate_up_proj";
+        let dn_n = "mtp.layers.0.mlp.experts.down_proj";
+        let gshape = {
+            let v = cache.tensor(
+                weight_map.get(gu_n).ok_or_else(|| format!("MTP tensor {gu_n} missing"))?,
+                gu_n,
+            )?;
+            v.shape().to_vec()
+        };
+        if gshape.len() != 3
+            || gshape[0] != n_experts
+            || gshape[1] != 2 * n_ff_expert
+            || gshape[2] != n_embd
+        {
+            return Err(format!(
+                "MTP gate_up_proj shape {gshape:?} != [{n_experts}, {}, {n_embd}]",
+                2 * n_ff_expert
+            ));
+        }
+        let per_expert_bytes = gshape[1] * n_embd * 2; // BF16
+        let half_bytes = n_ff_expert * n_embd * 2;
+        // gate/up: one mmap view per expert (ShardCache::tensor takes
+        // &mut self — only one view may be live at a time; the shard open
+        // is cached, so the repeated lookup is cheap).
+        let mut gate = Vec::with_capacity(n_experts * half_bytes);
+        let mut up = Vec::with_capacity(n_experts * half_bytes);
+        for e in 0..n_experts {
+            let v = cache.tensor(
+                weight_map.get(gu_n).ok_or_else(|| format!("MTP tensor {gu_n} missing"))?,
+                gu_n,
+            )?;
+            let base = e * per_expert_bytes;
+            gate.extend_from_slice(&v.data()[base..base + half_bytes]);
+            up.extend_from_slice(&v.data()[base + half_bytes..base + per_expert_bytes]);
+        }
+        let eshape = vec![n_experts, n_ff_expert, n_embd];
+        let w1 =
+            writer.write_tensor("blk.40.ffn_gate_exps.weight", "BF16", eshape.clone(), &gate)?;
+        let w2 = writer.write_tensor("blk.40.ffn_up_exps.weight", "BF16", eshape, &up)?;
+        progress.tick(w1);
+        progress.tick(w2);
+        // down: raw copy straight from the mmap (no intermediate buffer).
+        let w3 = {
+            let v = cache.tensor(
+                weight_map.get(dn_n).ok_or_else(|| format!("MTP tensor {dn_n} missing"))?,
+                dn_n,
+            )?;
+            let dshape = v.shape();
+            if dshape.len() != 3
+                || dshape[0] != n_experts
+                || dshape[1] != n_embd
+                || dshape[2] != n_ff_expert
+            {
+                return Err(format!(
+                    "MTP down_proj shape {dshape:?} != [{n_experts}, {n_embd}, {n_ff_expert}]"
+                ));
+            }
+            writer.write_tensor(
+                "blk.40.ffn_down_exps.weight",
+                "BF16",
+                dshape.to_vec(),
+                v.data(),
+            )?
+        };
+        progress.tick(w3);
+    }
+
+    // nextn.eh_proj: torch.cat([fc_embedding, fc_hidden], dim=1) →
+    // [2048, 4096], row-interleaved: per row r the embedding row then the
+    // hidden row (qwen4exp.py:33-34 fc renames + _MTP_EXTRA fc join).
+    {
+        let emb_n = "mtp.fc_embedding.weight";
+        let hid_n = "mtp.fc_hidden.weight";
+        // Copy both fc tensors out: ShardCache::tensor takes &mut self.
+        let (er, ec, edata) = {
+            let v = cache.tensor(
+                weight_map.get(emb_n).ok_or_else(|| format!("MTP tensor {emb_n} missing"))?,
+                emb_n,
+            )?;
+            (v.shape()[0], v.shape()[1], v.data().to_vec())
+        };
+        let (hr, hc, hdata) = {
+            let v = cache.tensor(
+                weight_map.get(hid_n).ok_or_else(|| format!("MTP tensor {hid_n} missing"))?,
+                hid_n,
+            )?;
+            (v.shape()[0], v.shape()[1], v.data().to_vec())
+        };
+        if hr != er || hc != ec {
+            return Err(format!(
+                "MTP fc join: {emb_n} [{er},{ec}] vs {hid_n} [{hr},{hc}]"
+            ));
+        }
+        let row_bytes = ec * 2; // BF16
+        let mut eh = Vec::with_capacity(er * 2 * row_bytes);
+        for row in 0..er {
+            eh.extend_from_slice(&edata[row * row_bytes..(row + 1) * row_bytes]);
+            eh.extend_from_slice(&hdata[row * row_bytes..(row + 1) * row_bytes]);
+        }
+        let written =
+            writer.write_tensor("blk.40.nextn.eh_proj.weight", "BF16", vec![er, ec * 2], &eh)?;
+        progress.tick(written);
+    }
+
+    // PLE n-gram table: concatenate FP8 shards in index order (row order =
+    // sorted shard index, qwen4exp.py _place_ple_shard), decode FP8 → f32 →
+    // BF16 with the shared scalar scale, and write ROW-MAJOR
+    // [total_rows][row_dim] → per_layer_token_embd.weight.
     //
-    // Memory-efficient: process one shard at a time (160 MB FP8 → 320 MB BF16
-    // transposed), decode FP8→f32→BF16, transpose, and write each shard's
-    // contribution into the output file at the correct row-offset.
+    // Memory-efficient: process one shard at a time (~320 MB BF16 peak),
+    // decode and write each shard's contribution contiguously into the
+    // output file at the correct row-offset.
     if !ple_shards.is_empty() {
         // Read the shared FP8 scale scalar.
         let scale_name = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale";
@@ -1195,9 +1919,9 @@ pub fn convert_safetensors_to_barellm(
         writer.file.set_len(ple_offset + ple_size)
             .map_err(|e| format!("PLE file set_len: {e}"))?;
 
-        // Process one shard at a time: decode FP8→f32→BF16, transpose
-        // [rows_i, 128] → [128, rows_i], write into output at the correct
-        // row-offset. Each shard is ~160 MB FP8 → ~320 MB BF16 transposed.
+        // Process one shard at a time: decode FP8→f32→BF16 row-major and
+        // write contiguously at the shard's row-offset. Each shard is
+        // ~160 MB FP8 → ~320 MB BF16.
         let mut shard_bf16: Vec<u8> = Vec::new();
         let mut bytes_written: u64 = 0;
         for idx in 0..ple_shards.len() {
@@ -1210,36 +1934,30 @@ pub fn convert_safetensors_to_barellm(
             let rows_i = shard_rows[idx];
             let row_off = shard_offsets[idx];
 
-            // Decode FP8 → f32 → BF16, transpose [rows_i, row_dim] → [row_dim, rows_i].
-            // Output: for col in 0..row_dim, for row in 0..rows_i: BF16 at [col * rows_i + row]
+            // Decode FP8 → f32 → BF16 in SHARD-NATIVE ROW-MAJOR order and
+            // write contiguously: the loader's BarellmPleRows::gather reads
+            // row r as 256 contiguous bytes at file_offset + r*256
+            // (barellm_loader.rs) — i.e. [total_rows][row_dim], NOT
+            // transposed. The shape label stays [row_dim, total_rows]
+            // (GGUF convention, ne0 fastest; the loader checks
+            // shape.first() == embed_dim == 128).
             shard_bf16.clear();
             shard_bf16.reserve(rows_i * row_dim * 2);
-            for col in 0..row_dim {
-                for row in 0..rows_i {
-                    let byte = data[row * row_dim + col];
-                    let f = fp8_e4m3_to_f32(byte) * ple_scale;
+            for row in 0..rows_i {
+                let row_start = row * row_dim;
+                for col in 0..row_dim {
+                    let f = fp8_e4m3_to_f32(data[row_start + col]) * ple_scale;
                     let bits = f32_to_bf16_bits(f);
                     shard_bf16.extend_from_slice(&bits.to_le_bytes());
                 }
             }
 
-            // Write this shard's transposed data into the output.
-            // Output layout: [row_dim, total_rows] row-major.
-            // Shard idx contributes rows [row_off, row_off + rows_i) for each column.
-            // For column c: output offset = ple_offset + c * total_rows * 2 + row_off * 2
-            // But shard_bf16 is laid out as [row_dim, rows_i] contiguous, so we need to
-            // scatter each column's rows_i values into the output.
-            for col in 0..row_dim {
-                let src_start = col * rows_i * 2;
-                let src_end = src_start + rows_i * 2;
-                let dst_offset = ple_offset
-                    + (col as u64) * (total_rows as u64) * 2
-                    + (row_off as u64) * 2;
-                writer.file.seek(SeekFrom::Start(dst_offset))
-                    .map_err(|e| format!("PLE file seek: {e}"))?;
-                writer.file.write_all(&shard_bf16[src_start..src_end])
-                    .map_err(|e| format!("PLE file write: {e}"))?;
-            }
+            // Contiguous append at the shard's row offset.
+            let dst_offset = ple_offset + (row_off as u64) * (row_dim as u64) * 2;
+            writer.file.seek(SeekFrom::Start(dst_offset))
+                .map_err(|e| format!("PLE file seek: {e}"))?;
+            writer.file.write_all(&shard_bf16)
+                .map_err(|e| format!("PLE file write: {e}"))?;
 
             bytes_written += shard_bf16.len() as u64;
             if idx % 16 == 15 {
@@ -1354,18 +2072,20 @@ mod tests {
             ),
             Some("blk.0.ssm_conv1d.weight".to_string())
         );
-        // Raw GDN params (no .weight suffix in the checkpoint).
+        // Raw GDN params (no .weight suffix in the checkpoint). Loader pins
+        // (barellm_loader.rs): bare `blk.0.ssm_a` (no .weight) + the
+        // `.ssm_dt.bias` suffix.
         assert_eq!(
             Nvfp4NameMapper::map_nvidia_to_barellm(
                 "model.language_model.layers.0.linear_attn.A_log"
             ),
-            Some("blk.0.ssm_a.weight".to_string())
+            Some("blk.0.ssm_a".to_string())
         );
         assert_eq!(
             Nvfp4NameMapper::map_nvidia_to_barellm(
                 "model.language_model.layers.0.linear_attn.dt_bias"
             ),
-            Some("blk.0.ssm_dt.weight".to_string())
+            Some("blk.0.ssm_dt.bias".to_string())
         );
     }
 
@@ -1505,5 +2225,62 @@ mod tests {
         assert!(fp8_e4m3_to_f32(0x7F).is_nan());
         // 0xFF = -NaN
         assert!(fp8_e4m3_to_f32(0xFF).is_nan());
+    }
+
+    #[test]
+    fn test_dequant_hf_nvfp4_expert() {
+        // One full 16-element sub-block. Scale byte 0x38 → mo =
+        // ue4m3_to_fp32(0x38)×2 = 0.5×2 = 1.0; s2 = 1.0 → sigma = 1.0.
+        // Weight byte k covers elements 2k (LOW nibble) / 2k+1 (HIGH).
+        // Byte 0x23: low 3 → KVALUES[3]×0.5 = 1.5 → out[0]; high 2 →
+        // KVALUES[2]×0.5 = 1.0 → out[1]. Byte 0x10: low 0 → out[2];
+        // high 1 → KVALUES[1]×0.5 = 0.5 → out[3].
+        let scale = [0x38u8];
+        let weight = [0x23, 0x10, 0, 0, 0, 0, 0, 0];
+        let mut out = [0.0f32; 16];
+        dequant_hf_nvfp4_expert(&mut out, &weight, &scale, 1.0);
+        assert_eq!(out[0], 1.5);
+        assert_eq!(out[1], 1.0);
+        assert_eq!(out[2], 0.0);
+        assert_eq!(out[3], 0.5);
+        assert!(out[4..].iter().all(|&v| v == 0.0));
+        // s2 = 2.0 doubles everything.
+        let mut out2 = [0.0f32; 16];
+        dequant_hf_nvfp4_expert(&mut out2, &weight, &scale, 2.0);
+        assert_eq!(out2[0], 3.0);
+        assert_eq!(out2[1], 2.0);
+        assert_eq!(out2[3], 1.0);
+    }
+
+    #[test]
+    fn test_mtp_raw_copies_table() {
+        // 20 raw-copy pairs + 2 hc merges + 4 indexer + 3 experts + 1 fc
+        // join = 30 blk.40 tensors total.
+        assert_eq!(MTP_RAW_COPIES.len(), 20);
+        assert!(MTP_RAW_COPIES.contains(&(
+            "mtp.layers.0.self_attn.q_proj.weight",
+            "blk.40.attn_q.weight",
+        )));
+        assert!(MTP_RAW_COPIES.contains(&(
+            "mtp.pre_fc_norm_embedding.weight",
+            "blk.40.nextn.enorm.weight",
+        )));
+        // No duplicate destinations.
+        let mut dsts: Vec<&str> = MTP_RAW_COPIES.iter().map(|(_, d)| *d).collect();
+        dsts.sort_unstable();
+        let n = dsts.len();
+        dsts.dedup();
+        assert_eq!(dsts.len(), n);
+    }
+
+    #[test]
+    fn test_decode_to_f32_vec() {
+        // BF16 1.0 = 0x3F80.
+        let bits = 0x3F80u16.to_le_bytes();
+        assert_eq!(&decode_to_f32_vec(Dtype::BF16, &bits).unwrap()[..], &[1.0]);
+        let f = 2.5f32.to_le_bytes();
+        assert_eq!(&decode_to_f32_vec(Dtype::F32, &f).unwrap()[..], &[2.5]);
+        // F16 is not a norm dtype in this checkpoint → error.
+        assert!(decode_to_f32_vec(Dtype::F16, &[0, 0]).is_err());
     }
 }

@@ -166,6 +166,48 @@ pub fn quantize_row_nvfp4(bits: &mut [u8], x: &[f32]) -> usize {
     n_blocks
 }
 
+/// Quantize `x` into packed NVFP4 blocks using CALLER-PROVIDED UE4M3
+/// sub-block scales (one byte per 16-element sub-block) instead of
+/// amax/6.
+///
+/// Same block/nibble layout as [`quantize_row_nvfp4`] (scale byte `s` at
+/// `dst[s]`, low nibble = element `s*16 + j`, high nibble = `s*16 + 8 + j`),
+/// but the decode scale is `ue4m3_to_fp32(sub_scales[i*4 + s])` — used by
+/// the HF-NVFP4 → GGUF requant path (strategy C: preserve the source
+/// per-sub-block sigma, pick codes at that fixed scale). `bits` must be at
+/// least `n_blocks * 36` bytes; `sub_scales` at least `n_blocks * 4` bytes.
+pub fn quantize_row_nvfp4_fixed_scales(bits: &mut [u8], x: &[f32], sub_scales: &[u8]) -> usize {
+    let n_blocks = x.len() / NVFP4_BLOCK_ELEMS;
+    assert!(
+        bits.len() >= n_blocks * NVFP4_BLOCK_BYTES,
+        "quantize_row_nvfp4_fixed_scales: bits buffer too small ({} < {})",
+        bits.len(),
+        n_blocks * NVFP4_BLOCK_BYTES
+    );
+    assert!(
+        sub_scales.len() >= n_blocks * NVFP4_N_SUB,
+        "quantize_row_nvfp4_fixed_scales: sub_scales too small ({} < {})",
+        sub_scales.len(),
+        n_blocks * NVFP4_N_SUB
+    );
+    for i in 0..n_blocks {
+        let block = &x[i * NVFP4_BLOCK_ELEMS..(i + 1) * NVFP4_BLOCK_ELEMS];
+        let dst = &mut bits[i * NVFP4_BLOCK_BYTES..(i + 1) * NVFP4_BLOCK_BYTES];
+        for s in 0..NVFP4_N_SUB {
+            let xb = &block[s * NVFP4_SUB_ELEMS..(s + 1) * NVFP4_SUB_ELEMS];
+            let ue = sub_scales[i * NVFP4_N_SUB + s];
+            dst[s] = ue;
+            let d = ue4m3_to_fp32(ue);
+            for j in 0..8 {
+                let x0 = best_index_mxfp4(xb[j], d);
+                let x1 = best_index_mxfp4(xb[8 + j], d);
+                dst[4 + s * 8 + j] = x0 | (x1 << 4);
+            }
+        }
+    }
+    n_blocks
+}
+
 /// Dequantize `n` elements from packed NVFP4 blocks.
 ///
 /// The final block may be partial (`n % 64 != 0`): elements past `n` are not
@@ -220,6 +262,59 @@ mod tests {
         let n = quantize_row_nvfp4(&mut bits, x);
         assert_eq!(n, 1);
         bits
+    }
+
+    /// Quantize one 64-element block with caller-provided sub-block scales.
+    fn quant_fixed_one_block(x: &[f32], sub_scales: &[u8]) -> Vec<u8> {
+        let mut bits = vec![0u8; NVFP4_BLOCK_BYTES];
+        let n = quantize_row_nvfp4_fixed_scales(&mut bits, x, sub_scales);
+        assert_eq!(n, 1);
+        bits
+    }
+
+    #[test]
+    fn fixed_scales_bytes_pass_through_and_zero_scale_gives_zeros() {
+        // Scale bytes are copied verbatim into the block header.
+        let x = vec![0.0f32; 64];
+        let ss = [0x00u8, 0x38, 0x48, 0x7E];
+        let bits = quant_fixed_one_block(&x, &ss);
+        assert_eq!(&bits[0..4], &ss);
+        // Zero decode scale → every candidate code is 0 → all nibbles zero.
+        let bits = quant_fixed_one_block(&x, &[0x38, 0x38, 0x38, 0x38]);
+        assert!(bits[4..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn fixed_scales_round_trip_preserves_codes() {
+        // d = ue4m3_to_fp32(0x38) = 0.5 → KVALUES×0.5 grid: x = 1.0 is
+        // exactly KVALUES[2]×0.5 (code 2); x = -1.0 is KVALUES[10]×0.5
+        // (code 10). Byte j pairs element j (low) with element 8+j (high).
+        let mut x = vec![0.0f32; 64];
+        x[0] = 1.0; // code 2
+        x[8] = -1.0; // code 10
+        let bits = quant_fixed_one_block(&x, &[0x38, 0x00, 0x00, 0x00]);
+        assert_eq!(bits[4], 2 | (10 << 4));
+        let mut out = vec![0.0f32; 64];
+        dequantize_row_nvfp4(&mut out, &bits, 64);
+        let d = ue4m3_to_fp32(0x38);
+        assert_eq!(out[0], KVALUES_MXFP4[2] * d);
+        assert_eq!(out[8], KVALUES_MXFP4[10] * d);
+        assert_eq!(out[1], 0.0);
+        assert_eq!(out[9], 0.0);
+    }
+
+    #[test]
+    fn fixed_scales_matches_amax_quantize_when_scales_agree() {
+        // When the fixed scales equal what the amax/6 path picks, both
+        // quantizers see the same decode scale `d` and the same strict-<
+        // best_index scan → byte-identical blocks.
+        let x: Vec<f32> = (0..64).map(|i| ((i as f32) - 32.0) * 0.1).collect();
+        let mut amax_bits = vec![0u8; NVFP4_BLOCK_BYTES];
+        quantize_row_nvfp4(&mut amax_bits, &x);
+        let ss = [amax_bits[0], amax_bits[1], amax_bits[2], amax_bits[3]];
+        let mut fixed_bits = vec![0u8; NVFP4_BLOCK_BYTES];
+        quantize_row_nvfp4_fixed_scales(&mut fixed_bits, &x, &ss);
+        assert_eq!(&amax_bits[..], &fixed_bits[..]);
     }
 
     #[test]
