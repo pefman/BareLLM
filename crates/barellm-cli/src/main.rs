@@ -12,6 +12,11 @@
 //! builds on this entrypoint in a later phase.
 
 mod barellm_loader;
+// Test-only in this bin crate until `gen --chat` (todo #56) and `serve`
+// (todo #57) consume the renderer/parsers; dead_code lints are scoped here
+// meanwhile — remove this attribute once every item is wired.
+#[allow(dead_code)]
+mod chat_template;
 mod convert;
 mod json;
 mod quantize;
