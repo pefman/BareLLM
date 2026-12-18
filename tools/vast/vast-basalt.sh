@@ -13,12 +13,19 @@
 #   LOCAL_PORT    local port to forward        (default: 5555; falls back to 8081 if busy)
 #   REMOTE_PORT   port basalt serves on box    (default: 8081)
 #   NO_WAIT=1     don't wait for the server; just open the tunnel and exit
+#   FORCE_REBOOT=1  attach + reboot even if basalt is already running
 #
 # Notes:
 #   * The ssh endpoint (direct IP:port from `vastai ssh-url`) changes across reboots,
 #     so it is re-queried after reboot — a hardcoded IP:port like 85.195.201.222:40113 goes stale.
 #   * Local 5555 is occupied by your local basalt (the one powering this assistant);
 #     the script detects that and falls back to 8081 unless you free 5555 first.
+#   * If basalt is already running on the instance (GET /v1/models on
+#     REMOTE_PORT answers 200), the script skips attach+reboot and just opens
+#     the tunnel; interactively it asks first (default: skip). FORCE_REBOOT=1
+#     forces the full flow. A process-list scan is not used: `basalt serve`
+#     re-execs into `python -m serve.server` + the engine, so no surviving
+#     command line says "basalt serve".
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -98,32 +105,73 @@ log "ssh endpoint: root@$SSH_HOST -p $SSH_PORT"
 
 SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=10)
 
-# --- 2. attach the start script (/root/onstart.sh runs on container start) ---
-log "uploading start script to /root/onstart.sh ..."
-ssh "${SSH_OPTS[@]}" -p "$SSH_PORT" "root@$SSH_HOST" \
-  'cat > /root/onstart.sh && chmod +x /root/onstart.sh' < "$ONSTART" \
-  || die "failed to write /root/onstart.sh over ssh (key auth? is the instance up?)"
-log "start script attached."
+# --- 1b. don't reboot a running basalt by accident ---
+# Ask the instance's basalt directly: GET /v1/models on REMOTE_PORT (the
+# server binds the port at once, even while the model is still loading, so
+# this answers during start-up too). 200 = up and serving: skip attach+reboot
+# and just tunnel. Any other answer means something holds the port and a
+# reboot would not free it for basalt — leave it alone and say so.
+SKIP_REBOOT=0
+if [ "${FORCE_REBOOT:-0}" = 1 ]; then
+  log "FORCE_REBOOT=1: running the full attach+reboot flow"
+else
+  code=$(ssh "${SSH_OPTS[@]}" -p "$SSH_PORT" "root@$SSH_HOST" \
+    "curl -s -o /dev/null -m 3 -w '%{http_code}' 'http://localhost:$REMOTE_PORT/v1/models'" \
+    2>/dev/null || true)
+  case "$code" in
+    200)
+      log "basalt is up on the instance (HTTP 200 from :$REMOTE_PORT/v1/models)."
+      if [ -t 0 ]; then
+        read -r -p "  Attach the start script + reboot anyway? [y/N] " ANS || ANS=''
+        case "$ANS" in
+          y|Y) : ;;                    # full flow
+          *)   SKIP_REBOOT=1 ;;        # default (incl. EOF): leave it alone
+        esac
+      else
+        SKIP_REBOOT=1
+        log "  non-interactive: opening the tunnel only (FORCE_REBOOT=1 for the full flow)"
+      fi
+      ;;
+    000|"")
+      : ;;                             # nothing serving (or ssh failed): full flow
+    *)
+      log "something is answering on :$REMOTE_PORT (HTTP $code), but not basalt's /v1/models."
+      SKIP_REBOOT=1
+      log "  not rebooting a port basalt could not rebind; FORCE_REBOOT=1 to force the full flow."
+      ;;
+  esac
+fi
 
-# --- 3. reboot so it runs on next boot ---
-log "rebooting instance $INSTANCE_ID ..."
-vastai reboot instance "$INSTANCE_ID" >/dev/null || die "reboot failed"
+if [ "$SKIP_REBOOT" = 0 ]; then
+  # --- 2. attach the start script (/root/onstart.sh runs on container start) ---
+  log "uploading start script to /root/onstart.sh ..."
+  ssh "${SSH_OPTS[@]}" -p "$SSH_PORT" "root@$SSH_HOST" \
+    'cat > /root/onstart.sh && chmod +x /root/onstart.sh' < "$ONSTART" \
+    || die "failed to write /root/onstart.sh over ssh (key auth? is the instance up?)"
+  log "start script attached."
 
-# --- 4. wait for it to come back running ---
-log "waiting for instance to reach 'running' ..."
-sleep 10  # let the stop register so we don't read a stale 'running'
-for i in $(seq 1 60); do
-  st=$(vastai show instance "$INSTANCE_ID" --raw 2>/dev/null | jq -r '.actual_status // empty')
-  if [ "$st" = "running" ]; then log "instance is running."; break; fi
-  [ "$i" -lt 60 ] || die "instance did not reach 'running' in time (last status: ${st:-?})"
-  sleep 5
-done
-sleep 3  # let sshd settle
+  # --- 3. reboot so it runs on next boot ---
+  log "rebooting instance $INSTANCE_ID ..."
+  vastai reboot instance "$INSTANCE_ID" >/dev/null || die "reboot failed"
 
-# --- 5. re-fetch ssh endpoint (host/port change across reboots!) ---
-EP=$(ssh_endpoint)
-SSH_HOST=${EP%% *}; SSH_PORT=${EP##* }
-log "ssh endpoint after reboot: root@$SSH_HOST -p $SSH_PORT"
+  # --- 4. wait for it to come back running ---
+  log "waiting for instance to reach 'running' ..."
+  sleep 10  # let the stop register so we don't read a stale 'running'
+  for i in $(seq 1 60); do
+    st=$(vastai show instance "$INSTANCE_ID" --raw 2>/dev/null | jq -r '.actual_status // empty')
+    if [ "$st" = "running" ]; then log "instance is running."; break; fi
+    [ "$i" -lt 60 ] || die "instance did not reach 'running' in time (last status: ${st:-?})"
+    sleep 5
+  done
+  sleep 3  # let sshd settle
+
+  # --- 5. re-fetch ssh endpoint (host/port change across reboots!) ---
+  EP=$(ssh_endpoint)
+  SSH_HOST=${EP%% *}; SSH_PORT=${EP##* }
+  log "ssh endpoint after reboot: root@$SSH_HOST -p $SSH_PORT"
+else
+  log "skipping attach+reboot — the endpoint stays: root@$SSH_HOST -p $SSH_PORT"
+fi
 
 # --- 6. pick a free local port (5555 is taken by local basalt) ---
 port_in_use() { ss -ltn 2>/dev/null | grep -qE ":$1([^0-9]|$)"; }

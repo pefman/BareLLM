@@ -131,8 +131,11 @@ else
 fi
 
 # --- serve (background so onstart exits cleanly; log separately) ---
-if pgrep -f 'bin/basalt serve' >/dev/null 2>&1; then
-  note "basalt serve already running"
+# Ask the server itself, not the process list: `basalt serve` re-execs into
+# the python server + engine, so no cmdline says "basalt serve", and the port
+# binds at once (even while the model is still loading).
+if [ "$(curl -s -o /dev/null -m 3 -w '%{http_code}' http://localhost:8081/v1/models)" = 200 ]; then
+  note "basalt is already serving on :8081"
 else
   note "launching basalt serve on :8081 (log: /root/basalt-serve.log)"
   cd "$RELEASE_DIR"
