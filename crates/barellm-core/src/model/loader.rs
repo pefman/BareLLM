@@ -757,11 +757,21 @@ pub struct BlockWeights {
     /// tap-fastest, as-is (`ssm_conv_decode_step`).
     pub ssm_conv1d: Option<Vec<f32>>,
     /// `ssm_a.weight` [32] bare (decay rank; `gate = softplus(alpha + dt)·a`,
-    /// qwen4exp.cpp:1141 — C wins over plan §9.3).
+    /// qwen4exp.cpp:1141 — C wins over plan §9.3). Semantics differ by
+    /// format: GGUF shards ship the CONVERTER-FOLDED `−exp(A_log)` (the
+    /// runtime multiplies as-is); `.barellm` stores raw HF A_log and the
+    /// cli loader folds `−exp` at load (barellm_loader.rs `fold_a_log`;
+    /// qwen.py:426-427). Either way the graph consumes the folded value.
     pub ssm_a: Option<Vec<f32>>,
     /// `ssm_dt.bias` [32] bare.
     pub ssm_dt_bias: Option<Vec<f32>>,
-    /// `ssm_norm.weight` [128] RAW as-is (`rmsnorm_gated` folds `1+w`).
+    /// `ssm_norm.weight` [128] standard-form gamma, applied AS-IS
+    /// (`rmsnorm_plain`): the reference converter excludes
+    /// `linear_attn.norm.weight` from the +1 fold (qwen.py:431) and
+    /// llama.cpp multiplies gammas as-is (qwen4exp.cpp:366-367). HF
+    /// weights are tightly ≈1.0 (measured mean +0.95, range [0.859,
+    /// 1.039]); a runtime +1 fold here would double the gain (todo #49
+    /// bug #2).
     pub ssm_norm: Option<Vec<f32>>,
     /// `ssm_out.weight` `[4096, 2048]` → `[n_embd][ssm_inner]` as-is.
     pub ssm_out: Option<Vec<f32>>,

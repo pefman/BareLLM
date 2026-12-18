@@ -71,10 +71,13 @@ pub fn rmsnorm_gated(out: &mut [f32], x: &[f32], w: &[f32], gate: &[f32], eps: f
 
 /// Plain-gamma RMSNorm over the whole vector: `y_i = x_i ·
 /// rsqrt(mean(x²)+eps) · w_i`. Unlike `rmsnorm_1pw`, gamma is applied
-/// as-is — callers pass the pre-folded `1 + w` the GGUF converter produces
-/// (plan §9.2; llama.cpp `rms_norm` reduces over ne[0] then plain
-/// `mul(cur, mw)`). Serves the QSA index_q / index_k norms `[128]`
-/// (`build_norm_qk`).
+/// as-is — callers pass whatever the reference multiplies as-is: the
+/// pre-folded `1 + w` the GGUF converter produces for the QSA index_q /
+/// index_k norms `[128]` (`build_norm_qk`; plan §9.2), and the raw
+/// standard-form `ssm_norm` gamma for the GDN z-gate path (the converter
+/// excludes `linear_attn.norm.weight` from the +1 fold, qwen.py:431;
+/// todo #49). (llama.cpp `rms_norm` reduces over ne[0] then plain
+/// `mul(cur, mw)`.)
 pub fn rmsnorm_plain(out: &mut [f32], x: &[f32], w: &[f32], eps: f32) {
     assert_eq!(x.len(), w.len(), "rmsnorm_plain: x/w length");
     assert_eq!(out.len(), x.len(), "rmsnorm_plain: out length");

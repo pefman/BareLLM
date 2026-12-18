@@ -606,8 +606,12 @@ fn gdn_block(
     );
 
     // RMS norm per v-head, then the gated normalization (qwen4exp.cpp:709-720):
-    // `attn_out_norm = rmsnorm(attn_out) * sigmoid(z)`. The reference comment is
-    // explicit: this is a *sigmoid* output gate, not the Qwen3.5 GDN *silu*.
+    // `attn_out_norm = rmsnorm(attn_out) * ssm_norm * sigmoid(z)`. The reference
+    // comment is explicit: this is a *sigmoid* output gate, not the Qwen3.5 GDN
+    // *silu*. ssm_norm is the as-is standard-form gamma family — the converter
+    // excludes `linear_attn.norm.weight` from the +1 fold (qwen.py:431) — so
+    // the gamma goes through rmsnorm_plain (todo #49: a 1pw fold here would
+    // double the effective gain, ≈1.95 vs ≈0.95, across all 30 GDN layers).
     let mut normed = vec![0.0; 4096];
     for h in 0..32 {
         // T1.8 (A5): plain bounds instead of a cloned `Range` per iteration
@@ -615,7 +619,7 @@ fn gdn_block(
         // values — bookkeeping only.
         let lo = h * 128;
         let hi = lo + 128;
-        rmsnorm_1pw(
+        rmsnorm_plain(
             &mut normed[lo..hi],
             &attn_out[lo..hi],
             blk.ssm_norm.as_ref().unwrap(),
@@ -973,11 +977,16 @@ mod tests {
         assert_eq!(st.ple_window, vec![200, 300]);
     }
 
-    /// Known-answer check for the GDN gated normalization introduced by the
-    /// z-gate fix (qwen4exp.cpp:709-720): per v-head, the SSM output is
-    /// `rmsnorm(x) · sigmoid(z)`, where the rmsnorm is the `1+w` single-per-head
-    /// form (`rmsnorm_1pw`). This pins that the gate is a *sigmoid* (not the
-    /// Qwen3.5 GDN *silu*) and that the elementwise multiply aligns.
+    /// Known-answer check for the GDN gated normalization (qwen4exp.cpp:709-720):
+    /// per v-head, the SSM output is `rmsnorm(x) · w · sigmoid(z)`, where
+    /// `ssm_norm` is the model's ONLY as-is standard-form gamma family — the
+    /// reference converter excludes `linear_attn.norm.weight` from the +1 fold
+    /// (qwen.py:431) and the runtime multiplies gammas as-is
+    /// (qwen4exp.cpp:366-367). Hence `rmsnorm_plain`, NOT `rmsnorm_1pw`: a +1
+    /// fold here would double the effective gain (≈1.95 vs ≈0.95 on the real
+    /// weights) across all 30 GDN layers (todo #49 root cause). This pins the
+    /// gamma form, that the gate is a *sigmoid* (not the Qwen3.5 GDN *silu*),
+    /// and that the elementwise multiply aligns.
     #[test]
     fn gdn_z_gated_norm_known_answer() {
         let cfg = test_cfg();
@@ -987,21 +996,22 @@ mod tests {
         let n = 128;
         let x: Vec<f32> = (0..n).map(|i| (i as f32) * 0.5 - 2.0).collect();
         let z: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.37).sin() * 2.0).collect();
-        // The ssm_norm gamma ships RAW as-is (rmsnorm folds 1+w).
-        let w = vec![0.0f32; n];
+        // Non-zero gamma in the measured real ssm_norm band (HF weights:
+        // mean ≈ 0.95, range [0.859, 1.039]) — a zero gamma cannot
+        // distinguish the as-is form from a 1+w fold.
+        let w: Vec<f32> = (0..n).map(|i| 0.86 + ((i * 37) % 18) as f32 * 0.01).collect();
 
         let mut normed = vec![0.0; n];
-        rmsnorm_1pw(&mut normed, &x, &w, eps);
+        rmsnorm_plain(&mut normed, &x, &w, eps);
         for j in 0..n {
             normed[j] *= sigmoid(z[j]);
         }
 
-        // Hand reference: rmsnorm(x) with zero gamma == x / sqrt(mean(x^2)+eps),
-        // then · sigmoid(z).
+        // Hand reference: y = x · rsqrt(mean(x²)+eps) · w, then · sigmoid(z).
         let ms = x.iter().map(|v| v * v).sum::<f32>() / n as f32;
         let inv = 1.0 / ((ms + eps).sqrt());
         for j in 0..n {
-            let expect = x[j] * inv * sigmoid(z[j]);
+            let expect = x[j] * inv * w[j] * sigmoid(z[j]);
             assert!(
                 (normed[j] - expect).abs() < 1e-5,
                 "head elem {j}: got {}, want {expect}",
@@ -1014,13 +1024,41 @@ mod tests {
         let mut z_zero = vec![0.0; n];
         z_zero[7] = 0.0;
         let mut normed_zero = vec![0.0; n];
-        rmsnorm_1pw(&mut normed_zero, &x, &w, eps);
+        rmsnorm_plain(&mut normed_zero, &x, &w, eps);
         for j in 0..n {
             normed_zero[j] *= sigmoid(z_zero[j]);
         }
         let lane = 7;
-        let plain = x[lane] / ((ms + eps).sqrt());
+        let plain = x[lane] * inv * w[lane];
         assert!((normed_zero[lane] - plain * 0.5).abs() < 1e-6);
+    }
+
+    /// Site-level guard for the ssm_norm gamma form: the GDN per-v-head norm
+    /// block must call `rmsnorm_plain` (as-is gamma) and never `rmsnorm_1pw`
+    /// (+1 fold). Text-level and CPU-side — same pattern as
+    /// `moe_accumulate_kernel_source_is_j_serial` — because the op-level
+    /// known-answer test above cannot see WHICH op the graph site picks. A
+    /// 1pw regression doubles the effective gain across all 30 GDN layers —
+    /// the exact bug class the France-run root-cause analysis found (todo #49).
+    #[test]
+    fn gdn_ssm_norm_site_applies_gamma_as_is() {
+        let src = include_str!("graph.rs");
+        let start = src
+            .find("let mut normed = vec![0.0; 4096];")
+            .expect("GDN norm buffer marker missing");
+        let end = src[start..]
+            .find("// Output projection.")
+            .map(|p| start + p)
+            .expect("output-projection marker missing");
+        let site = &src[start..end];
+        assert!(
+            site.contains("rmsnorm_plain("),
+            "GDN ssm_norm site must use rmsnorm_plain (as-is gamma)"
+        );
+        assert!(
+            !site.contains("rmsnorm_1pw("),
+            "GDN ssm_norm site must NOT use rmsnorm_1pw (+1 fold doubles gain)"
+        );
     }
 
     /// The gate must be sigmoid, NOT silu: for a large positive z, silu would
@@ -1232,17 +1270,20 @@ mod tests {
     /// Golden logit bit patterns for the single-block parity decode (token 3,
     /// vocab 64) — captured by RUNNING the eager path (2026-12-18, pre-
     /// reorder), bit-identical across repeat runs; never hand-written.
+    /// RE-CAPTURED 2026-12-18 after the todo #49 ssm_norm gamma fix (the
+    /// as-is gamma changes GDN decode output; new values taken by RUNNING
+    /// the code, never hand-written).
     const PARITY_GOLDEN: [u32; 64] = [
-        0xbfd43963, 0x3cfa7399, 0xbf9f2979, 0xc0156327, 0xbfbb15e1, 0xbf945d9d, 0xbfa1f25a,
-        0x3e9c81a9, 0x3e132a54, 0x3e756537, 0x3e0fec5e, 0xbef1aeba, 0xbd1c2d47, 0x3e4d7224,
-        0x3ec9cd25, 0xbf0ad659, 0x3fd9704e, 0x3fc2d680, 0x3f61b2e1, 0x3ed86306, 0x3ff18686,
-        0x401d9e53, 0xbdf93260, 0x3f0611dc, 0xbeb861da, 0xbd46d0dd, 0xbfac00d8, 0x3f809934,
-        0x3f324ad2, 0xbfee2571, 0xbf823e6a, 0x3f7e50a2, 0x3fb2490e, 0x4029764d, 0xbd6a7596,
-        0xbf87c847, 0xbfc63d33, 0xbe81418b, 0xbee294ca, 0xbeecbead, 0xbf02ab8d, 0xbf8b1f7e,
-        0xbe15748c, 0x3e4a201d, 0xbf931229, 0xbd4aa744, 0x3f304924, 0xc004c449, 0xbda9c3d8,
-        0x3f9a6903, 0x3f023e6c, 0x3f19532f, 0xbfa35a0d, 0xbf927272, 0x3f7734cb, 0xbf6805dc,
-        0xbf5f9220, 0x3f4240de, 0x3f856e8d, 0xbfffdf97, 0xbf9c9b8e, 0x3f627372, 0x3f84e43e,
-        0xbe7ec3d3,
+        0xbef65f63, 0xbf819127, 0xbea8eaef, 0xbf0a9166, 0x3fb12153, 0xbf41bf79, 0x3db202dd,
+        0x3f3204ca, 0x3f311130, 0x3f197b23, 0x3ed75a1e, 0xbfa4c611, 0xbfc06f84, 0x3e8366b0,
+        0x3f1d3375, 0x3f8462fa, 0x3dc98b40, 0xbf08aa95, 0xbf93cf8f, 0x3f37ca67, 0xbe02c1c6,
+        0x3fc5dcbe, 0x3f137500, 0x3e705089, 0xbf223ebe, 0x3f91ee47, 0x3ecf3b12, 0xbfbec9bb,
+        0x3f3c14f8, 0xbf8b9799, 0xbe6d1006, 0x3f99b4a2, 0xc0035826, 0x3f5782fe, 0xbd8d1e00,
+        0xbe9a1f77, 0xbf65e6f7, 0xbf6b613f, 0xbe18fdc2, 0xc009e8cf, 0x402f87d4, 0xbf128ab1,
+        0xbe61a3b4, 0xbf94af76, 0xbf10f01d, 0x3f0330dd, 0xbcfc573f, 0x3f174545, 0xc0394cb9,
+        0xbd85c0c0, 0x3d993cb9, 0xbf79a7dc, 0x401d4b82, 0x3f6660a4, 0x3f685f78, 0xbfc9e673,
+        0xbf7fc1b4, 0xbf2313c2, 0xbf017bcb, 0xbfb53619, 0xbf1c4b7b, 0x3fb82a5b, 0xbec26101,
+        0xbf9ce6a6,
     ];
 
     /// One block's worth of synthesized expert bank: the 8 slots the zero
@@ -1274,8 +1315,10 @@ mod tests {
 
     /// Route-then-fetch parity guard: the reordered decode must reproduce
     /// the eager path's logits BIT-FOR-BIT (T1). The golden was captured by
-    /// running the pre-reorder eager code; this test must keep passing
-    /// unchanged across every refactor of the expert path.
+    /// running the pre-reorder eager code and RE-CAPTURED after todo #49
+    /// (the GDN gamma-semantics fix changes decode output); the property
+    /// this test guards — expert-path refactors must not move bits — is
+    /// unchanged.
     #[test]
     fn route_then_fetch_parity() {
         const VOCAB: usize = 64;
