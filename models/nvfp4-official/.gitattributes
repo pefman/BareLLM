@@ -47,6 +47,6 @@ saved_model/**/* filter=lfs diff=lfs merge=lfs -text
 *tfevents* filter=lfs diff=lfs merge=lfs -text
 "/tokenizer-compat/merges.txt" filter=lfs diff=lfs merge=lfs -text
 "/tokenizer-compat/tokenizer.json" filter=lfs diff=lfs merge=lfs -text
-"/tokenizer-compat/vocab.json" filter=lfs diff=lfs merge=lfs -texttokenizer-compat/tokenizer.json filter=lfs diff=lfs merge=lfs -text
+"/tokenizer-compat/vocab.json" filter=lfs diff=lfs merge=lfs -text
 model.safetensors.index.json filter=lfs diff=lfs merge=lfs -text
 tokenizer-compat/tokenizer.json filter=lfs diff=lfs merge=lfs -text
