@@ -7,15 +7,31 @@
 //! per-card profile and no low-memory mode: a 32 GB card and a 16 GB card go
 //! through this function with different measurements and nothing else.
 //!
+//! [`Consumer`] picks whose placement semantics apply (M1). The RAM-first
+//! preference below is the CPU loop's semantics — the CPU decode loop reads
+//! trunk weights as host slices. The GPU consumer is VRAM-first for
+//! kernel-consumed groups, within the same floor + headroom discipline: the
+//! GPU-resident subset (`Workload::trunk_vram_bytes`) takes VRAM when it fits
+//! after the reserve; otherwise the host arm pins the full block slices plus
+//! the eager top in RAM; otherwise the trunk streams from disk. The eager top
+//! (`Workload::top_host_bytes`) is host-resident under every arm, and
+//! `trunk_bytes` is charged to host RAM in both resident arms — the host-side
+//! shared-FFN/norm slices stay host regardless of where the GPU-consumed
+//! subset lives (M9 accountings table).
+//!
 //! The expert cache is sized in **slots**. `expert_bytes` is whatever one
 //! resident expert costs in the storage format the cache actually holds
 //! (f32 gate/up/down today; a later NVFP4 resident format passes a smaller
-//! number and receives more slots). This module never hardcodes that size.
+//! number and receives more slots). The RAM tier's storage format can differ
+//! from the VRAM cache's: `Workload::ram_expert_bytes` (0 → the tier uses
+//! `expert_bytes`) sizes the tier charge, `ram_expert_slots × ram_expert_bytes`.
+//! This module never hardcodes those sizes.
 //!
 //! Allocation order, after the hardware floor and the fixed headrooms:
-//! 1. Trunk weights, preferring host RAM (the decode loop reads them as host
-//!    slices), then VRAM, otherwise streamed from disk.
-//! 2. The n-gram table, same preference.
+//! 1. Trunk weights. CPU consumer: host RAM first (the decode loop reads them
+//!    as host slices), then VRAM, otherwise streamed from disk. GPU consumer:
+//!    the VRAM-first rule above.
+//! 2. The n-gram table, same preference (RAM → VRAM → stream) for both.
 //! 3. Expert slots. Leftover VRAM becomes VRAM slots. Leftover RAM is split
 //!    between the RAM expert tier and the KV cache; a slower measured NVMe
 //!    read keeps more experts in RAM, a faster read keeps one token's working
@@ -33,7 +49,8 @@ use std::io::Read;
 use std::path::Path;
 use std::time::Instant;
 
-use super::loader::ModelConfig;
+use super::loader::{ModelConfig, TopWeights};
+use super::qwen4::{GDN_CONV_DIM, GDN_VALUE_DIM};
 
 /// About 16 GB of VRAM, compared against `cudaMemGetInfo`'s total. That total
 /// sits a little under the marketed figure, so the cutoff is 15×10⁹ bytes
@@ -66,6 +83,17 @@ pub enum Placement {
     Stream,
 }
 
+/// Which executor consumes the placed groups (M1). The CPU decode loop reads
+/// trunk weights as host slices, so host RAM is its preferred residence; the
+/// GPU kernel path consumes weights through kernels, so kernel-consumed
+/// groups are VRAM-first. One [`plan`] function, one set of measurements —
+/// only the consumer changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Consumer {
+    Cpu,
+    Gpu,
+}
+
 /// Bytes the planner can see without opening a device or a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MachineSample {
@@ -84,11 +112,28 @@ pub struct MachineSample {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Workload {
     /// Non-expert trunk weights, resident f32 bytes (0 → nothing to place).
+    /// M9 set (i): blocks + in-trunk PLE tensors — [`estimate_trunk_bytes`].
+    /// Charged to host RAM in both resident arms of the GPU rule (the
+    /// host-side shared-FFN/norm slices are part of this set).
     pub trunk_bytes: u64,
+    /// Eager top weights held in host RAM under every placement (M9: the
+    /// eager part of the host-side set — the `TopWeights` buffers at 4 B
+    /// each). Charged to RAM in all arms of the GPU rule; ignored by the
+    /// CPU rule.
+    pub top_host_bytes: u64,
+    /// GPU-consumed trunk subset + top logits/hc mixes, resident f32 (M9 set
+    /// (ii): the arithmetic moved verbatim from weights.rs as
+    /// [`resident_vram_bytes`]). The GPU rule charges it to VRAM when it
+    /// fits; 0 → nothing to place in VRAM.
+    pub trunk_vram_bytes: u64,
     /// N-gram table in the resident representation (BF16 file bytes today).
     pub ngram_bytes: u64,
     /// One expert in the cache's storage format. Must be non-zero.
     pub expert_bytes: u64,
+    /// One expert in the RAM tier's storage format (NVFP4 today — smaller
+    /// than the f32 VRAM cache format). 0 → the tier uses `expert_bytes`.
+    /// Sizes the tier charge: `ram_expert_slots × this`.
+    pub ram_expert_bytes: u64,
     /// Experts in the model. Slot counts are capped here.
     pub expert_count: u64,
     /// Experts one token touches (`layers × top_k`). The fast-disk RAM tier
@@ -104,6 +149,9 @@ pub struct Workload {
 /// select a different code path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlanInput<'a> {
+    /// Whose placement semantics apply (M1): CPU-loop RAM-first, or GPU
+    /// VRAM-first for kernel-consumed groups.
+    pub consumer: Consumer,
     pub machine: &'a MachineSample,
     pub workload: &'a Workload,
     /// Free VRAM held back for activations and the driver (`--reserve-vram`).
@@ -279,6 +327,34 @@ fn place(need: u64, ram: &mut u64, vram: &mut u64) -> Placement {
     }
 }
 
+/// GPU trunk rule (M1/M9): the kernel-consumed set takes VRAM first when it
+/// fits after the reserve; otherwise the host arm (full block slices + eager
+/// top pinned in RAM) when that fits; otherwise the trunk streams from disk.
+/// Host charges per the accountings table: `top_host_bytes` in every arm,
+/// `trunk_bytes` in both resident arms (the host-side shared-FFN/norm slices
+/// stay host regardless of where the GPU-consumed subset lives). The Vram
+/// arm's host charge is unconditional — a RAM-tight machine degrades the
+/// expert tier and context there, not the trunk's residency.
+fn place_trunk_gpu(w: &Workload, ram: &mut u64, vram: &mut u64) -> Placement {
+    if w.trunk_vram_bytes > 0 {
+        let vram_cost = padded(w.trunk_vram_bytes);
+        if vram_cost <= *vram {
+            *vram -= vram_cost;
+            let host_cost = padded(w.trunk_bytes.saturating_add(w.top_host_bytes));
+            *ram = ram.saturating_sub(host_cost);
+            return Placement::Vram;
+        }
+    }
+    let host_cost = padded(w.trunk_bytes.saturating_add(w.top_host_bytes));
+    if host_cost <= *ram {
+        *ram -= host_cost;
+        return Placement::Ram;
+    }
+    // Stream: the blocks stay on disk; only the eager top is host-resident.
+    *ram = ram.saturating_sub(padded(w.top_host_bytes));
+    Placement::Stream
+}
+
 /// Build the plan. Same function for every card; only `input` changes.
 pub fn plan(input: &PlanInput<'_>) -> Result<MemoryPlan, BudgetError> {
     if let Some(msg) = floor_error(input.machine) {
@@ -300,12 +376,23 @@ pub fn plan(input: &PlanInput<'_>) -> Result<MemoryPlan, BudgetError> {
     let mut ram = usable_ram;
     let mut vram = usable_vram;
     let w = input.workload;
-    let trunk = place(w.trunk_bytes, &mut ram, &mut vram);
+    let trunk = match input.consumer {
+        Consumer::Cpu => place(w.trunk_bytes, &mut ram, &mut vram),
+        Consumer::Gpu => place_trunk_gpu(w, &mut ram, &mut vram),
+    };
     let ngram = place(w.ngram_bytes, &mut ram, &mut vram);
     let ram_after_weights = ram;
 
+    // The RAM tier's storage format can differ from the VRAM cache's; 0 →
+    // the same bytes per slot, which keeps the CPU consumer's arithmetic
+    // byte-for-byte the historical one.
+    let tier_bytes = if w.ram_expert_bytes > 0 {
+        w.ram_expert_bytes
+    } else {
+        w.expert_bytes
+    };
     let vram_expert_slots = (vram / w.expert_bytes).min(w.expert_count);
-    let max_by_ram = ram / w.expert_bytes;
+    let max_by_ram = ram / tier_bytes;
     let fast_slots = w.experts_per_token.min(max_by_ram);
     let slow_slots = (max_by_ram / 2).max(fast_slots);
     let millis = disk_reliance_millis(input.machine.nvme_bytes_per_sec);
@@ -314,7 +401,7 @@ pub fn plan(input: &PlanInput<'_>) -> Result<MemoryPlan, BudgetError> {
         ram_expert_slots = over.min(w.expert_count);
     }
 
-    let expert_ram_bytes = ram_expert_slots.saturating_mul(w.expert_bytes);
+    let expert_ram_bytes = ram_expert_slots.saturating_mul(tier_bytes);
     let context_bytes = ram.saturating_sub(expert_ram_bytes);
     let max_context_tokens = if w.bytes_per_context_token == 0 {
         w.context_limit
@@ -431,6 +518,53 @@ pub fn estimate_trunk_bytes(
     elems.saturating_mul(4)
 }
 
+/// Bytes the full GPU resident weight set (top logits/hc mixes + the
+/// kernel-consumed trunk-block subset) would occupy for this model — the M9
+/// VRAM-side trunk accounting ([`Workload::trunk_vram_bytes`]), and pre-epic
+/// the Ruling-4 free-VRAM sizing input in `barellm-cuda`'s weights module.
+///
+/// The arithmetic moved verbatim from `crates/barellm-cuda/src/weights.rs`
+/// (pre-move lines 406-441, todo #65) so the planner's VRAM charge and the
+/// residency module's sizing can never drift; `weights.rs::resident_bytes`
+/// now delegates here. Mirrors the per-tensor shapes the `ResidentTop` /
+/// `ResidentBlock` uploads assert. Top counts as the GPU-consumed part only
+/// (logits output + head-mix up/down): `token_embd` never reaches the device
+/// and the norm gammas stay host-side.
+pub fn resident_vram_bytes(cfg: &ModelConfig, top: &TopWeights) -> u64 {
+    let dim = cfg.n_embd;
+    let hc_dim = cfg.hc_dim();
+    let hc = cfg.hc_count;
+    let lr = cfg.hc_lowrank;
+    let mut bytes = 0usize;
+    // Top: logits output + head-mix up/down.
+    bytes += top.output.len() * 4;
+    bytes += top.out_hc_up.len() * 4;
+    bytes += top.out_hc_down.len() * 4;
+    // Per block: both hc mixes (up ×2, down_inject ×2) + router.
+    let common = (hc_dim * lr * 2 + (lr + hc) * hc_dim * 2 + cfg.n_experts * dim) * 4;
+    // GDN extras: qkv+z gate, beta+alpha, output projection.
+    let gdn = ((GDN_CONV_DIM + GDN_VALUE_DIM) * dim
+        + 2 * cfg.ssm_dt_rank * dim
+        + dim * cfg.ssm_inner)
+        * 4;
+    // QSA extras: q, k, v, output, indexer q, indexer k.
+    let qsa = ((cfg.n_head * 2 * cfg.key_length) * dim
+        + 2 * (cfg.n_head_kv * cfg.key_length) * dim
+        + dim * (cfg.n_head * cfg.key_length)
+        + (cfg.indexer_heads * cfg.indexer_key_dim) * dim
+        + cfg.indexer_key_dim * dim)
+        * 4;
+    for bid in 0..cfg.trunk_layers {
+        bytes += common;
+        if cfg.layer_is_linear(bid) {
+            bytes += gdn;
+        } else if cfg.layer_is_full_attention(bid) {
+            bytes += qsa;
+        }
+    }
+    bytes as u64
+}
+
 /// Host bytes added per token by the QSA caches (K, V, indexer key, and the
 /// amortized pooled key / pool index). GDN state is fixed-size and is not
 /// included. Charged entirely to host RAM: the decode state lives on the host.
@@ -537,8 +671,11 @@ mod tests {
     fn workload() -> Workload {
         Workload {
             trunk_bytes: 0,
+            top_host_bytes: 0,
+            trunk_vram_bytes: 0,
             ngram_bytes: 0,
             expert_bytes: 1 << 30,
+            ram_expert_bytes: 0,
             expert_count: 10_000,
             experts_per_token: 8,
             bytes_per_context_token: 10,
@@ -547,7 +684,22 @@ mod tests {
     }
 
     fn run(m: &MachineSample, w: &Workload, reserve: u64, over: Option<u64>) -> MemoryPlan {
+        plan_with(m, w, Consumer::Cpu, reserve, over)
+    }
+
+    fn run_gpu(m: &MachineSample, w: &Workload, reserve: u64, over: Option<u64>) -> MemoryPlan {
+        plan_with(m, w, Consumer::Gpu, reserve, over)
+    }
+
+    fn plan_with(
+        m: &MachineSample,
+        w: &Workload,
+        consumer: Consumer,
+        reserve: u64,
+        over: Option<u64>,
+    ) -> MemoryPlan {
         plan(&PlanInput {
+            consumer,
             machine: m,
             workload: w,
             reserve_vram_bytes: reserve,
@@ -560,6 +712,7 @@ mod tests {
     fn floor_rejects_small_vram_and_small_ram() {
         let vram = machine(8 << 30, 7 << 30, 64 << 30, 48 << 30, 0);
         let err = plan(&PlanInput {
+            consumer: Consumer::Cpu,
             machine: &vram,
             workload: &workload(),
             reserve_vram_bytes: 0,
@@ -575,6 +728,7 @@ mod tests {
 
         let ram = machine(16 << 30, 14 << 30, 32 << 30, 28 << 30, 0);
         let BudgetError::BelowFloor(msg) = plan(&PlanInput {
+            consumer: Consumer::Cpu,
             machine: &ram,
             workload: &workload(),
             reserve_vram_bytes: 0,
@@ -617,6 +771,7 @@ mod tests {
         w.expert_bytes = 0;
         assert_eq!(
             plan(&PlanInput {
+                consumer: Consumer::Cpu,
                 machine: &m,
                 workload: &w,
                 reserve_vram_bytes: 0,
@@ -751,6 +906,129 @@ mod tests {
     }
 
     #[test]
+    fn gpu_consumer_places_trunk_in_vram_when_it_fits() {
+        // usable vram 1700 − 700 = 1000 ≥ padded(trunk_vram_bytes) 900 →
+        // Vram, 900 charged to VRAM (100 left → 10 expert slots at 10 B).
+        // The host still pays the accountings-table sets: padded(500 + 200)
+        // = 787 of the 7000 usable RAM.
+        let m = machine(16 << 30, 1_700, 64 << 30, 8_000, NVME_SLOW_BPS);
+        let mut w = workload();
+        w.trunk_bytes = 500;
+        w.trunk_vram_bytes = 800;
+        w.top_host_bytes = 200;
+        w.expert_bytes = 10;
+        w.experts_per_token = 2;
+        w.bytes_per_context_token = 1;
+        let p = run_gpu(&m, &w, 700, None);
+        assert_eq!(p.trunk, Placement::Vram, "{p}");
+        assert_eq!(p.vram_expert_slots, 10, "{p}");
+        assert_eq!(p.ram_after_weights, 7_000 - 787, "{p}");
+        // Slow disk tier: max 621, working set 2, half 310 → 310 slots;
+        // context = (6213 − 310 × 10) / 1.
+        assert_eq!(p.ram_expert_slots, 310, "{p}");
+        assert_eq!(p.max_context_tokens, 3_113, "{p}");
+    }
+
+    #[test]
+    fn gpu_consumer_falls_back_to_ram_then_stream() {
+        let mut w = workload();
+        w.trunk_bytes = 500;
+        w.trunk_vram_bytes = 800; // padded 900
+        w.top_host_bytes = 200;
+        w.expert_bytes = 10;
+        w.experts_per_token = 2;
+
+        // Sub-case 1: usable vram 1000 − 700 = 300 < 900 → not Vram. The
+        // host charge padded(700) = 787 ≤ usable ram 7000 → Ram, charged.
+        let m = machine(16 << 30, 1_000, 64 << 30, 8_000, NVME_SLOW_BPS);
+        let in_ram = run_gpu(&m, &w, 700, None);
+        assert_eq!(in_ram.trunk, Placement::Ram, "{in_ram}");
+        assert_eq!(in_ram.ram_after_weights, 7_000 - 787, "{in_ram}");
+        assert_eq!(in_ram.vram_expert_slots, 30, "{in_ram}"); // 300 / 10, nothing charged
+
+        // Sub-case 2: usable ram 800 − 100 = 700 < 787 → Stream. Only the
+        // eager top is charged: padded(200) = 225.
+        let tight = machine(16 << 30, 1_000, 64 << 30, 800, NVME_SLOW_BPS);
+        let stream = run_gpu(&tight, &w, 700, None);
+        assert_eq!(stream.trunk, Placement::Stream, "{stream}");
+        assert_eq!(stream.ram_after_weights, 700 - 225, "{stream}");
+    }
+
+    #[test]
+    fn gpu_consumer_survives_tight_free_vram() {
+        // Review Focus 1: free VRAM barely above the reserve → usable vram
+        // is 1 byte. Nothing fits in VRAM; the trunk degrades to Ram or
+        // Stream, VRAM expert slots floor at 0, nothing panics or underflows.
+        let m = machine(16 << 30, 1_537, 64 << 30, 8_000, NVME_SLOW_BPS);
+        let mut w = workload();
+        w.trunk_bytes = 500;
+        w.trunk_vram_bytes = 800;
+        w.top_host_bytes = 200;
+        w.expert_bytes = 10;
+
+        // The host charge 787 fits the RAM → Ram arm; 1 VRAM byte holds 0 slots.
+        let p = run_gpu(&m, &w, 1_536, None);
+        assert_eq!(p.usable_vram_bytes, 1);
+        assert_eq!(p.trunk, Placement::Ram, "{p}");
+        assert_eq!(p.vram_expert_slots, 0, "{p}");
+
+        // The host charge does not fit either → Stream arm; still no panic.
+        let mut big = workload();
+        big.trunk_bytes = 100_000; // padded(100_200) = 112_725 > 7_000
+        big.trunk_vram_bytes = 800;
+        big.top_host_bytes = 200;
+        big.expert_bytes = 10;
+        let s = run_gpu(&m, &big, 1_536, None);
+        assert_eq!(s.trunk, Placement::Stream, "{s}");
+        assert_eq!(s.vram_expert_slots, 0, "{s}");
+        assert_eq!(s.ram_after_weights, 7_000 - 225, "{s}");
+    }
+
+    #[test]
+    fn gpu_tier_is_probe_independent_when_guard_passes() {
+        // Review Focus 2 / M10: with the override guard passed (the consumer
+        // hands `expert_count` once a computed fit-check confirms it), the
+        // tier is expert_count slots whatever the disk probe says, and its
+        // charge uses ram_expert_bytes (the tier's storage format), not the
+        // f32 expert_bytes.
+        let mut w = workload();
+        w.expert_bytes = 100; // VRAM cache format (f32 today)
+        w.ram_expert_bytes = 10; // RAM tier format (NVFP4 today)
+        w.expert_count = 50;
+        w.experts_per_token = 8;
+
+        for bps in [0u64, NVME_SLOW_BPS, NVME_FAST_BPS] {
+            let m = machine(16 << 30, 2_000, 64 << 30, 8_000, bps);
+            let p = run_gpu(&m, &w, 1_000, Some(w.expert_count));
+            // Override wins over the lerp: 50 slots at every probe rate.
+            assert_eq!(p.ram_expert_slots, 50, "bps {bps}: {p}");
+            // Charge at the tier format: 50 × 10 = 500 of the 7_000 leftover.
+            // (Charging expert_bytes instead would leave 2_000 → 200 tokens.)
+            assert_eq!(p.max_context_tokens, 650, "bps {bps}: {p}");
+        }
+
+        // Without the override the lerp still sizes the tier — in the tier
+        // format. Expert count is raised so the cap does not bind: slow disk
+        // keeps half of 7_000/10 = 700 → 350 slots (the f32 format would
+        // give 35); fast keeps the working set of 8.
+        w.expert_count = 10_000;
+        let slow = run_gpu(
+            &machine(16 << 30, 2_000, 64 << 30, 8_000, NVME_SLOW_BPS),
+            &w,
+            1_000,
+            None,
+        );
+        assert_eq!(slow.ram_expert_slots, 350, "{slow}");
+        let fast = run_gpu(
+            &machine(16 << 30, 2_000, 64 << 30, 8_000, NVME_FAST_BPS),
+            &w,
+            1_000,
+            None,
+        );
+        assert_eq!(fast.ram_expert_slots, 8, "{fast}");
+    }
+
+    #[test]
     fn ram_slots_follow_the_budget_past_both_old_clamps() {
         // available/8 ≥ 2 GiB (available ≥ 16 GiB) so the headroom is the
         // full 2 GiB cap. Slow disk, 1 MiB experts → well above 512 slots.
@@ -867,6 +1145,33 @@ Buffers:          100000 kB\n";
                 .is_none()
         );
         std::fs::remove_file(&path).ok();
+    }
+
+    /// A top-weights stub with the given element counts (lengths only — the
+    /// sizing math reads `.len()`, never the values; no multi-GB alloc).
+    /// Mirrors the stub in `barellm-cuda`'s weights.rs tests.
+    fn top_stub(vocab_rows: usize, dim: usize, up: usize, down: usize) -> TopWeights {
+        TopWeights {
+            vocab_size: vocab_rows,
+            token_embd: vec![0.0; vocab_rows * dim],
+            output: vec![0.0; vocab_rows * dim],
+            out_hc_norm: vec![0.0; dim * 4],
+            out_hc_up: vec![0.0; up],
+            out_hc_down: vec![0.0; down],
+        }
+    }
+
+    /// The moved arithmetic (todo #65): `resident_vram_bytes` on the verified
+    /// shape equals the pre-move `weights.rs::resident_bytes` result on the
+    /// same inputs. The expected value was GENERATED by running that function
+    /// before the move on exactly (this cfg, this stub) — task-2 report, TDD
+    /// evidence; never hand-written. The weights.rs delegation test and its
+    /// hand-computation pin close the loop from the other side.
+    #[test]
+    fn resident_vram_bytes_matches_weights_arithmetic() {
+        let cfg = qwen_cfg();
+        let top = top_stub(2, 2048, 16, 16);
+        assert_eq!(resident_vram_bytes(&cfg, &top), 6_621_773_952);
     }
 
     fn qwen_cfg() -> ModelConfig {

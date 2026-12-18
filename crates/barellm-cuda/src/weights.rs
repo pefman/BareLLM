@@ -52,6 +52,7 @@
 
 use std::collections::HashMap;
 
+use barellm_core::model::budget;
 use barellm_core::model::loader::{BlockWeights, ModelConfig, TopWeights};
 use barellm_core::model::qwen4::{GDN_CONV_DIM, GDN_VALUE_DIM};
 
@@ -406,39 +407,11 @@ impl WeightResidency {
 /// Bytes the full resident set (top + every trunk block) would occupy for
 /// this model — the sizing input for the Ruling 4 free-VRAM check. Mirrors
 /// the per-tensor shapes the `ResidentTop`/`ResidentBlock` uploads assert.
+/// Delegates to [`barellm_core::model::budget::resident_vram_bytes`]: the
+/// arithmetic moved there verbatim in todo #65 so the planner's VRAM charge
+/// and this module's sizing can never drift.
 fn resident_bytes(cfg: &ModelConfig, top: &TopWeights) -> usize {
-    let dim = cfg.n_embd;
-    let hc_dim = cfg.hc_dim();
-    let hc = cfg.hc_count;
-    let lr = cfg.hc_lowrank;
-    let mut bytes = 0usize;
-    // Top: logits output + head-mix up/down.
-    bytes += top.output.len() * 4;
-    bytes += top.out_hc_up.len() * 4;
-    bytes += top.out_hc_down.len() * 4;
-    // Per block: both hc mixes (up ×2, down_inject ×2) + router.
-    let common = (hc_dim * lr * 2 + (lr + hc) * hc_dim * 2 + cfg.n_experts * dim) * 4;
-    // GDN extras: qkv+z gate, beta+alpha, output projection.
-    let gdn = ((GDN_CONV_DIM + GDN_VALUE_DIM) * dim
-        + 2 * cfg.ssm_dt_rank * dim
-        + dim * cfg.ssm_inner)
-        * 4;
-    // QSA extras: q, k, v, output, indexer q, indexer k.
-    let qsa = ((cfg.n_head * 2 * cfg.key_length) * dim
-        + 2 * (cfg.n_head_kv * cfg.key_length) * dim
-        + dim * (cfg.n_head * cfg.key_length)
-        + (cfg.indexer_heads * cfg.indexer_key_dim) * dim
-        + cfg.indexer_key_dim * dim)
-        * 4;
-    for bid in 0..cfg.trunk_layers {
-        bytes += common;
-        if cfg.layer_is_linear(bid) {
-            bytes += gdn;
-        } else if cfg.layer_is_full_attention(bid) {
-            bytes += qsa;
-        }
-    }
-    bytes
+    budget::resident_vram_bytes(cfg, top) as usize
 }
 
 /// Free device VRAM bytes, or `None` if the query fails (no device / driver
@@ -675,6 +648,20 @@ mod tests {
             resident_bytes(&cfg2, &top),
             base + (30 * 170_655_744 + 10 * 150_208_512),
             "doubling the trunk must add one more trunk's worth of block bytes"
+        );
+    }
+
+    /// todo #65 delegation: the Ruling-4 sizing input moved verbatim to
+    /// `budget::resident_vram_bytes`; this module's `resident_bytes` must
+    /// stay byte-identical to it. The hand-computation test above pins the
+    /// absolute value; this pins the contract at the call site.
+    #[test]
+    fn resident_bytes_delegates_to_budget() {
+        let cfg = verified_cfg();
+        let top = top_stub(2, 2048, 16, 16);
+        assert_eq!(
+            resident_bytes(&cfg, &top),
+            budget::resident_vram_bytes(&cfg, &top) as usize
         );
     }
 
