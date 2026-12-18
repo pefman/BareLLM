@@ -180,6 +180,9 @@ pub struct MoeKernels {
     /// the in-register-dequant matvec over NVFP4-packed weights (todo #73/
     /// #74 — the fused core runs it for packed VRAM-cache slots).
     pub matvec_packed: Kernel,
+    /// Compiled `matvec_packed_nvfp4_batch`: the same per-row loop as
+    /// `matvec_packed`, over several independent problems in one launch.
+    pub matvec_packed_batch: Kernel,
     /// Compiled `swiglu_split` (from [`SWIGLU_KERNEL_SRC`](crate::kernels::SWIGLU_KERNEL_SRC)).
     pub swiglu: Kernel,
     /// Compiled `moe_accumulate` (from
@@ -200,11 +203,17 @@ impl MoeKernels {
             "matvec_packed_nvfp4",
             arch,
         )?;
+        let matvec_packed_batch = Kernel::load(
+            crate::kernels::MATVEC_PACKED_NVFP4_KERNEL_SRC,
+            "matvec_packed_nvfp4_batch",
+            arch,
+        )?;
         let swiglu = Kernel::load(crate::kernels::SWIGLU_KERNEL_SRC, "swiglu_split", arch)?;
         let accum = Kernel::load(crate::kernels::MOE_ACCUM_KERNEL_SRC, "moe_accumulate", arch)?;
         Ok(Self {
             matvec,
             matvec_packed,
+            matvec_packed_batch,
             swiglu,
             accum,
             block_dim,
@@ -298,6 +307,81 @@ fn launch_matvec(
         &mut ak as *mut i32 as *mut _,
     ];
     launch_checked(kern, grid_x, block_dim, &arg_ptrs, ctx, op)
+}
+
+/// One packed matvec inside a batch. Every pointer is already device-resident.
+/// `m` and `k` are the problem shape (rows, cols). The row body is the
+/// single-launch kernel, so a batch matches those launches bit for bit.
+pub(crate) struct PackedMatvecItem {
+    pub bits: CUdeviceptr,
+    pub x: CUdeviceptr,
+    pub y: CUdeviceptr,
+    pub m: usize,
+    pub k: usize,
+}
+
+/// Host mirror of the kernel's `PackedProb` (32 bytes, 8-aligned).
+#[repr(C)]
+struct PackedProb {
+    bits: u64,
+    x: u64,
+    y: u64,
+    m: i32,
+    k: i32,
+}
+
+const _: () = assert!(std::mem::size_of::<PackedProb>() == 32);
+const _: () = assert!(std::mem::align_of::<PackedProb>() == 8);
+
+/// Launch every packed matvec in `items` as one grid. No D2H: the caller
+/// syncs later (the fused op's single download). Descriptor bytes are
+/// pushed onto `keep_scratch` / `keep_pinned` and must outlive the kernel.
+fn launch_packed_matvec_batch(
+    kern: &Kernel,
+    items: &[PackedMatvecItem],
+    block_dim: u32,
+    ctx: &ExecCtx,
+    keep_scratch: &mut Vec<Scratch>,
+    keep_pinned: &mut Vec<Pinned>,
+    op: &'static str,
+) -> Result<(), CudaError> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let mut total_rows: usize = 0;
+    let mut probs: Vec<PackedProb> = Vec::with_capacity(items.len());
+    for it in items {
+        assert!(it.m <= i32::MAX as usize, "packed batch: m exceeds i32");
+        assert!(it.k <= i32::MAX as usize, "packed batch: k exceeds i32");
+        total_rows = total_rows.checked_add(it.m).expect("packed batch: row count overflow");
+        probs.push(PackedProb {
+            bits: it.bits as u64,
+            x: it.x as u64,
+            y: it.y as u64,
+            m: it.m as i32,
+            k: it.k as i32,
+        });
+    }
+    if total_rows == 0 {
+        return Ok(());
+    }
+    assert!(total_rows <= i32::MAX as usize, "packed batch: total rows exceed i32");
+    let nbytes = probs.len() * std::mem::size_of::<PackedProb>();
+    let dprobs = ctx.scratch(nbytes)?;
+    let mut sprobs = ctx.stage(nbytes)?;
+    sprobs.fill(&probs);
+    ctx.h2d_async(&dprobs, &sprobs)?;
+    let mut aprobs: CUdeviceptr = dprobs.ptr();
+    let mut an: i32 = probs.len() as i32;
+    let arg_ptrs: [*mut std::ffi::c_void; 2] = [
+        &mut aprobs as *mut CUdeviceptr as *mut _,
+        &mut an as *mut i32 as *mut _,
+    ];
+    let grid_x = ((total_rows as u32) + block_dim - 1) / block_dim;
+    launch_checked(kern, grid_x, block_dim, &arg_ptrs, ctx, op)?;
+    keep_scratch.push(dprobs);
+    keep_pinned.push(sprobs);
+    Ok(())
 }
 
 /// Launch `swiglu_split` with all operands already device-resident (todo #36
@@ -435,42 +519,111 @@ fn moe_forward_fused(
     let de = ctx.scratch(k * ne4)?; // packed E: [k][n_embd], slot j at row j
     let de_ptr = de.ptr();
     keep_scratch.push(de);
-    for (j, sw) in slots.iter().enumerate() {
+    // Scratch for every slot first. Packed slots then share two matvec
+    // launches (all gates+ups, then all downs) instead of 3*k tiny grids.
+    // The row loop is unchanged, so the bits match the per-slot launches.
+    struct SlotBuf {
+        dg_ptr: CUdeviceptr,
+        du_ptr: CUdeviceptr,
+        dh_ptr: CUdeviceptr,
+        n_ff: usize,
+        gate: CUdeviceptr,
+        up: CUdeviceptr,
+        down: CUdeviceptr,
+        format: SlotFormat,
+    }
+    let mut bufs: Vec<SlotBuf> = Vec::with_capacity(k);
+    for sw in slots {
         let nff4 = sw.n_ff * nf4;
         let dg = ctx.scratch(nff4)?;
         let du = ctx.scratch(nff4)?;
         let dh = ctx.scratch(nff4)?;
-        let (dg_ptr, du_ptr, dh_ptr) = (dg.ptr(), du.ptr(), dh.ptr());
+        let buf = SlotBuf {
+            dg_ptr: dg.ptr(),
+            du_ptr: du.ptr(),
+            dh_ptr: dh.ptr(),
+            n_ff: sw.n_ff,
+            gate: sw.gate,
+            up: sw.up,
+            down: sw.down,
+            format: sw.format,
+        };
         keep_scratch.push(dg);
         keep_scratch.push(du);
         keep_scratch.push(dh);
-        // Kernel selection per slot format (todo #74): f32 slots run
-        // `matvec_f32`, packed slots run `matvec_packed_nvfp4` (in-register
-        // dequant). The two kernels share the launch shape and argument
-        // marshalling exactly (ptr, ptr, ptr, i32 m, i32 k — the packed one
-        // derives its row stride from k internally), so `launch_matvec`
-        // serves both; only the kernel object differs.
-        let mk = match sw.format {
-            SlotFormat::F32 => &kern.matvec,
-            SlotFormat::Packed => &kern.matvec_packed,
-        };
-        // g = gate·x, u = up·x  (both `[n_ff]`), weights read in place.
-        launch_matvec(mk, sw.gate, sw.n_ff, n_embd, dx_ptr, dg_ptr, bd, ctx, op)?;
-        launch_matvec(mk, sw.up, sw.n_ff, n_embd, dx_ptr, du_ptr, bd, ctx, op)?;
-        // h = silu(g)·u  (`[n_ff]`).
-        launch_swiglu(&kern.swiglu, dg_ptr, du_ptr, dh_ptr, sw.n_ff, bd, ctx, op)?;
-        // e = down·h  (`[n_embd]`), into the packed E slot j.
-        launch_matvec(
-            mk,
-            sw.down,
-            n_embd,
-            sw.n_ff,
-            dh_ptr,
-            de_ptr + j * ne4,
+        bufs.push(buf);
+    }
+    let all_packed = bufs.iter().all(|b| b.format == SlotFormat::Packed);
+    if all_packed {
+        let mut gate_up: Vec<PackedMatvecItem> = Vec::with_capacity(bufs.len() * 2);
+        for b in &bufs {
+            gate_up.push(PackedMatvecItem {
+                bits: b.gate,
+                x: dx_ptr,
+                y: b.dg_ptr,
+                m: b.n_ff,
+                k: n_embd,
+            });
+            gate_up.push(PackedMatvecItem {
+                bits: b.up,
+                x: dx_ptr,
+                y: b.du_ptr,
+                m: b.n_ff,
+                k: n_embd,
+            });
+        }
+        launch_packed_matvec_batch(
+            &kern.matvec_packed_batch,
+            &gate_up,
             bd,
             ctx,
+            &mut keep_scratch,
+            &mut keep_pinned,
             op,
         )?;
+        for b in &bufs {
+            launch_swiglu(&kern.swiglu, b.dg_ptr, b.du_ptr, b.dh_ptr, b.n_ff, bd, ctx, op)?;
+        }
+        let mut downs: Vec<PackedMatvecItem> = Vec::with_capacity(bufs.len());
+        for (j, b) in bufs.iter().enumerate() {
+            downs.push(PackedMatvecItem {
+                bits: b.down,
+                x: b.dh_ptr,
+                y: de_ptr + j * ne4,
+                m: n_embd,
+                k: b.n_ff,
+            });
+        }
+        launch_packed_matvec_batch(
+            &kern.matvec_packed_batch,
+            &downs,
+            bd,
+            ctx,
+            &mut keep_scratch,
+            &mut keep_pinned,
+            op,
+        )?;
+    } else {
+        for (j, b) in bufs.iter().enumerate() {
+            let mk = match b.format {
+                SlotFormat::F32 => &kern.matvec,
+                SlotFormat::Packed => &kern.matvec_packed,
+            };
+            launch_matvec(mk, b.gate, b.n_ff, n_embd, dx_ptr, b.dg_ptr, bd, ctx, op)?;
+            launch_matvec(mk, b.up, b.n_ff, n_embd, dx_ptr, b.du_ptr, bd, ctx, op)?;
+            launch_swiglu(&kern.swiglu, b.dg_ptr, b.du_ptr, b.dh_ptr, b.n_ff, bd, ctx, op)?;
+            launch_matvec(
+                mk,
+                b.down,
+                n_embd,
+                b.n_ff,
+                b.dh_ptr,
+                de_ptr + j * ne4,
+                bd,
+                ctx,
+                op,
+            )?;
+        }
     }
 
     // 3. Stage the slot weights (k floats).
@@ -1526,10 +1679,16 @@ mod tests {
             "matvec_packed_nvfp4: high-nibble dequant multiply missing"
         );
         // Separate mul-then-add accumulate (two roundings under -fmad=false).
+        // Twice in the single-row kernel and twice again in the batch
+        // kernel (same two statements, same order).
         assert_eq!(
             src.matches("acc += v * x[").count(),
-            2,
+            4,
             "matvec_packed_nvfp4: mul-then-add accumulate missing"
+        );
+        assert!(
+            src.contains("matvec_packed_nvfp4_batch"),
+            "matvec_packed_nvfp4: batch kernel missing"
         );
         // T3-forbidden constructs: none may appear.
         for bad in ["atomic", "__syncthreads", "__shared__", "shfl"] {
@@ -1822,5 +1981,111 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Batched packed matvec == one `gpu_matvec_packed_nvfp4` launch per
+    /// problem, bit-exact. The batch kernel is the same per-row ascending-k
+    /// loop; only the grid covers several problems so the fused MoE can
+    /// issue gate+up (and later down) as one launch. Two shapes in one
+    /// batch: the real gate/up projection and the real down projection.
+    #[test]
+    fn packed_matvec_batch_matches_single_launch() {
+        if crate::Cuda::init().is_err() {
+            eprintln!("packed batch test skipped (no usable CUDA device)");
+            return;
+        }
+        let single = match Kernel::load(
+            crate::kernels::MATVEC_PACKED_NVFP4_KERNEL_SRC,
+            "matvec_packed_nvfp4",
+            crate::kernels::ARCH_BLACKWELL_5080,
+        ) {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("packed batch test skipped (compile failed): {e}");
+                return;
+            }
+        };
+        let batch = match Kernel::load(
+            crate::kernels::MATVEC_PACKED_NVFP4_KERNEL_SRC,
+            "matvec_packed_nvfp4_batch",
+            crate::kernels::ARCH_BLACKWELL_5080,
+        ) {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("packed batch test skipped (compile failed): {e}");
+                return;
+            }
+        };
+        use barellm_core::quant::nvfp4::{quantize_row_nvfp4, NVFP4_BLOCK_BYTES, NVFP4_BLOCK_ELEMS};
+
+        let ctx = ExecCtx::new().expect("exec ctx");
+        let specs = [(512usize, 2048usize, 0x4e56_4241_5443_0001u64), (2048, 512, 0x4e56_4241_5443_0002)];
+        let mut items: Vec<PackedMatvecItem> = Vec::new();
+        let mut ys: Vec<crate::device::DeviceBuf<f32>> = Vec::new();
+        let mut xs: Vec<crate::device::DeviceBuf<f32>> = Vec::new();
+        let mut bits_keep: Vec<crate::device::DeviceBuf<u8>> = Vec::new();
+        let mut expect: Vec<Vec<f32>> = Vec::new();
+        let mut x_host: Vec<Vec<f32>> = Vec::new();
+        for &(m, k, seed) in &specs {
+            let mut state = seed;
+            let mut nextf = || {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((state >> 33) as f32) / (u32::MAX as f32) * 2.0 - 1.0
+            };
+            let row_stride = k.div_ceil(NVFP4_BLOCK_ELEMS) * NVFP4_BLOCK_BYTES;
+            let mut bits = vec![0u8; m * row_stride];
+            for i in 0..m {
+                let w: Vec<f32> = (0..k).map(|_| nextf()).collect();
+                let nq = quantize_row_nvfp4(&mut bits[i * row_stride..(i + 1) * row_stride], &w);
+                assert_eq!(nq, k / NVFP4_BLOCK_ELEMS);
+            }
+            let x: Vec<f32> = (0..k).map(|_| nextf()).collect();
+            let dbits = crate::device::DeviceBuf::<u8>::new(bits.len()).expect("bits");
+            dbits.upload(&bits).expect("upload bits");
+            let one = gpu_matvec_packed_nvfp4(&single, dbits.as_ptr(), m, k, &x, 256, &ctx)
+                .expect("single");
+            let dx = crate::device::DeviceBuf::<f32>::new(k).expect("x");
+            dx.upload(&x).expect("upload x");
+            let dy = crate::device::DeviceBuf::<f32>::new(m).expect("y");
+            items.push(PackedMatvecItem {
+                bits: dbits.as_ptr(),
+                x: dx.as_ptr(),
+                y: dy.as_ptr(),
+                m,
+                k,
+            });
+            expect.push(one);
+            x_host.push(x);
+            bits_keep.push(dbits);
+            xs.push(dx);
+            ys.push(dy);
+        }
+        let mut keep_scratch = Vec::new();
+        let mut keep_pinned = Vec::new();
+        launch_packed_matvec_batch(
+            &batch,
+            &items,
+            256,
+            &ctx,
+            &mut keep_scratch,
+            &mut keep_pinned,
+            "test",
+        )
+        .expect("batch");
+        // Hold the descriptor until the downloads below have synced the kernel.
+        for (i, ybuf) in ys.iter().enumerate() {
+            let mut got = vec![0.0f32; expect[i].len()];
+            ybuf.download(&mut got).expect("download");
+            for (row, (&g, &e)) in got.iter().zip(expect[i].iter()).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    e.to_bits(),
+                    "batch problem {i} row {row}: batch={g} single={e}"
+                );
+            }
+        }
+        drop(keep_scratch);
+        drop(keep_pinned);
+        let _ = (x_host, bits_keep, xs);
     }
 }

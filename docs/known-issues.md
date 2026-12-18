@@ -28,6 +28,45 @@ basalt off, temp 0 / seed 0; steady-state = median per-token rate after a
 retired (user-directed cleanup, 2026-12-18): the campaign design docs, plans,
 and SDD ledger are deleted; this section + git history are the durable record.
 
+**Update (same day, direct `barellm gen`, not `tools/bench_decode.sh`)** —
+RTX 5080, basalt off, prompt *"Explain the theory of relativity in simple
+terms."*, temp 0 / seed 0. The change under test batches packed NVFP4
+matvecs (chosen row: "MoE, with expert bytes still 0"). When every routed
+slot is packed, one launch covers that layer's gate and up matvecs and a
+second covers the downs. The per-row ascending-k loop is the same one the
+single-problem kernel uses. An f32 or mixed slot still launches per slot.
+
+- 8 tokens, before → after, stdout byte-identical (*The theory of
+  relativity, developed*): **1.090 tok/s** (7.341 s) → **2.654 tok/s**
+  (3.015 s). MoE on generated-token buckets 2–8: median **0.611 s** →
+  **0.064 s** (mean 0.616 → 0.065; range 0.604–0.640 → 0.051–0.077).
+  Progress steps after the change are 0.36–0.39 s (median 0.379 s), so
+  ~0.31 s/token is still outside MoE. The first progress bucket includes
+  prompt prefill (7.633 s → 1.113 s) and is not a decode-token sample.
+- 64 tokens, after the change, `BARELLM_DEBUG` off: **2.316 tok/s**
+  (64/64, 27.638 s of decode). Tokens 33–64 took 13.927 s (**2.298
+  tok/s**). Exit 0. Text starts *The theory of relativity, developed by
+  Albert Einstein…*
+- IO on both after-runs: trunk **3,608,116,480** bytes once, expert file
+  IO **0**, PLE 4,096 B/position (77,824 B = 19 positions on 8 tokens;
+  307,200 B = 75 positions on 64 tokens). Prompt is 11 tokens.
+- RSS flat at 28,604–28,642 MiB through decode on both after-runs.
+  MemAvailable bottomed at 22,165–22,373 MiB during the one-time 16.9 GiB
+  expert RAM-tier load (22.5 s on the 64-token run) and did not trend
+  down while tokens were produced. The 20 GiB watchdog did not fire.
+  That floor is under the ~30 GiB line this pass used as the comfort
+  bar for a longer run; the dip is the preload.
+- Planner on these runs: trunk in VRAM, **2085** VRAM expert slots
+  (1.7 MiB), 10240 RAM slots, usable VRAM 12.52 GiB, usable RAM
+  43.34 GiB. Not a measurement to retune the 8,495-slot figure from.
+  The progress bar's `M` field climbed through the 64 tokens (~1730M at
+  token 1 to ~8567M at token 64) while expert file bytes stayed 0.
+
+Left on purpose: shared-expert re-upload, GDN/QSA host syncs, the logits
+matvec, and the long-run expert-cache thrash below. This pass stopped at
+64 tokens. `tools/bench_decode.sh` was not re-run, and the 0.9005 /
+0.8811 bench numbers above are still the last `bench_decode.sh` results.
+
 ---
 
 ## Garbled Decode Output — RESOLVED on CPU and GPU (2026-12-18)
@@ -111,6 +150,7 @@ issue.
 
 **Status update (later, 2026-12-18)**: the "future optimization" shipped — the
 GPU path now has planner-driven residency, NVFP4 packed experts + VRAM cache,
-fused MoE, and launch batching; measured ~0.88–0.90 tok/s on this box (top
-section above). The CPU path remains the memory-bounded default and the
-parity oracle. The numbers in this section are historical.
+fused MoE, launch batching, and (later the same day) batched packed MoE
+matvecs. The direct-gen measurement in the top section is 2.65 tok/s at 8
+tokens and 2.32 tok/s at 64. The CPU path remains the memory-bounded
+default and the parity oracle. The numbers in this section are historical.

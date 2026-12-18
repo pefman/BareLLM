@@ -3208,6 +3208,63 @@ extern "C" __global__ void matvec_packed_nvfp4(
     }
     y[i] = acc;
 }
+
+// Several independent packed matvecs in one launch. Each problem is the
+// single-row kernel above (same ascending-k loop, same per-element op);
+// the thread id walks problems in order and owns one output row. No
+// cross-row reduction: rows do not interact, so the bits match one
+// matvec_packed_nvfp4 launch per problem.
+struct PackedProb {
+    unsigned long long bits;
+    unsigned long long x;
+    unsigned long long y;
+    int m;
+    int k;
+};
+
+extern "C" __global__ void matvec_packed_nvfp4_batch(
+    const PackedProb* probs,
+    int nprob)
+{
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int base = 0;
+    int p = 0;
+    for (; p < nprob; ++p) {
+        int m = probs[p].m;
+        if (tid < base + m) break;
+        base += m;
+    }
+    if (p >= nprob) return;
+    int i = tid - base;
+    int k = probs[p].k;
+    const unsigned char* bits = (const unsigned char*)probs[p].bits;
+    const float* x = (const float*)probs[p].x;
+    float* y = (float*)probs[p].y;
+    const long long nblk = ((long long) k + 63) / 64;
+    const unsigned char* row = bits + (size_t) i * (size_t) nblk * 36;
+    float acc = 0.0f;
+    for (long long b = 0; b < nblk; ++b) {
+        const unsigned char* src = row + (size_t) b * 36;
+        long long count = (long long) k - b * 64;
+        if (count > 64) count = 64;
+        for (int s = 0; s < 4; ++s) {
+            const float d = ue4m3_to_fp32(src[s]);
+            for (int j = 0; j < 8; ++j) {
+                const unsigned char q = src[4 + s * 8 + j];
+                const int e = s * 16 + j;
+                const float v = kvalue_mxfp4(q & 0x0F) * d;
+                if (e < count) acc += v * x[b * 64 + e];
+            }
+            for (int j = 0; j < 8; ++j) {
+                const unsigned char q = src[4 + s * 8 + j];
+                const int e = s * 16 + 8 + j;
+                const float v = kvalue_mxfp4(q >> 4) * d;
+                if (e < count) acc += v * x[b * 64 + e];
+            }
+        }
+    }
+    y[i] = acc;
+}
 "#;
 
 // ---------------------------------------------------------------------------
