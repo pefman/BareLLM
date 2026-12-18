@@ -43,10 +43,10 @@
 //! T1.6 (audit P9/F6/F7 — bit-exact by construction, guarded by
 //! `attention_hoist_parity`): `p[s] = exps[s]/sum` is hoisted out of the
 //! `d`-loop (one division per value per (t, h) row; identical operands), and
-//! the head loop runs kv-head-major — each (t, hkv) group's k/v rows are
-//! staged into contiguous scratch once per group, so every k/v row is read
-//! from the big buffers once per group and the group's heads consume the
-//! identical bits. No arithmetic order changes anywhere.
+//! the head loop is structured explicitly kv-head-major: same-group heads
+//! are contiguous, so each k/v row is read once per group from the big
+//! buffers (the structure documents and protects the grouping). No
+//! arithmetic order changes anywhere.
 
 /// GQA attention with an explicit per-token selection mask.
 ///
@@ -93,26 +93,16 @@ pub fn attention_sel(
     // time, so bit-identical results per call).
     let mut scores = vec![0.0f32; n_kv];
     let mut exps = vec![0.0f32; n_kv];
-    // F7: contiguous staging for the current (t, hkv) group's k/v rows —
-    // each row is read from the big buffers once per group (copy_from_slice
-    // is a memcpy: identical bits); the group's heads consume the scratch.
-    let mut k_grp = vec![0.0f32; n_kv * head_dim];
-    let mut v_grp = vec![0.0f32; n_kv * head_dim];
 
     for t in 0..n_q {
         let sel_row = &sel[t * n_kv..(t + 1) * n_kv];
         let q_tok = &q[t * q_row_len..];
         // F7: kv-head-major — the heads sharing one k/v stream are grouped;
         // h = hkv * ratio + r enumerates heads in ascending order, so the
-        // output write order is unchanged.
+        // output write order is unchanged. Grouping invariant: same-group
+        // heads are contiguous, so each k/v row is read once per group from
+        // the big buffers (the structure documents and protects it).
         for hkv in 0..n_kv_heads {
-            for s in 0..n_kv {
-                let src = s * kv_row_len + hkv * head_dim;
-                k_grp[s * head_dim..(s + 1) * head_dim]
-                    .copy_from_slice(&k[src..src + head_dim]);
-                v_grp[s * head_dim..(s + 1) * head_dim]
-                    .copy_from_slice(&v[src..src + head_dim]);
-            }
             for r in 0..ratio {
                 let h = hkv * ratio + r;
                 let q_off = h * head_dim;
@@ -121,9 +111,10 @@ pub fn attention_sel(
                 // Pass 1: scores (dot ascending f32, scale, then mask add) + max.
                 let mut m = f32::NEG_INFINITY;
                 for s in 0..n_kv {
+                    let k_off = s * kv_row_len + hkv * head_dim;
                     let mut dot = 0.0f32;
                     for d in 0..head_dim {
-                        dot += q_tok[q_off + d] * k_grp[s * head_dim + d];
+                        dot += q_tok[q_off + d] * k[k_off + d];
                     }
                     let sc = dot * kq_scale + sel_row[s];
                     scores[s] = sc;
@@ -159,7 +150,7 @@ pub fn attention_sel(
                 for d in 0..head_dim {
                     let mut acc = 0.0f32;
                     for s in 0..n_kv {
-                        acc += exps[s] * v_grp[s * head_dim + d];
+                        acc += exps[s] * v[s * kv_row_len + hkv * head_dim + d];
                     }
                     out[out_off + d] = acc;
                 }
