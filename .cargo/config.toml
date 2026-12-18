@@ -1,0 +1,5 @@
+# Workspace-wide rustflags: enable the build machine's native ISA.
+# Exactly one flag — no fast-math / +fp-contract / reassociation (T3):
+# FP semantics must stay bit-identical; ISA enablement alone is allowed.
+[build]
+rustflags = ["-C", "target-cpu=native"]
