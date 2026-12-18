@@ -147,11 +147,21 @@ pub struct DecodeGpu {
     pub hc_mix: HcMixKernels,
     pub block_dim: u32,
     /// GPU weight residency (todo #32): the resident top/block weight set, or
-    /// the streaming fallback (todo #32 / Ruling 4). `RefCell` because
-    /// `decode_token_gpu` takes `&DecodeGpu` and initializes/uploads lazily
-    /// (decode is single-threaded; the kernel fields above are already
-    /// non-`Send`/`Sync` raw-pointer wrappers).
+    /// the streaming fallback. `RefCell` because `decode_token_gpu` takes
+    /// `&DecodeGpu` and initializes/uploads lazily (decode is single-threaded;
+    /// the kernel fields above are already non-`Send`/`Sync` raw-pointer
+    /// wrappers).
     pub weights: RefCell<ResidencyState>,
+    /// Planner-driven residency policy (todo #68): set by the caller
+    /// (barellm-cli's `GpuCtx::new`) from the SAME derivation that picks the
+    /// trunk block-source arm — explicit `BARELLM_TRUNK_PLACEMENT` knob value
+    /// if set, else the planner's trunk placement (`Vram` ⇒ true;
+    /// `Ram`/`Stream` ⇒ false). `decode_token_gpu` feeds it to
+    /// [`ResidencyState::sync_model`]: the resident set engages only when the
+    /// planner says so (the Ruling-4 half-of-free heuristic is removed).
+    /// Default `false` (streaming) — a context built without the policy never
+    /// uploads weights to VRAM.
+    pub want_vram: bool,
     /// Execution context (todo #33): one explicit exec stream + scratch arena
     /// + pinned staging pools, shared by every op of every token. Built once
     /// with the kernel set (the CUDA context must already exist — callers
@@ -198,6 +208,9 @@ impl DecodeGpu {
             // Residency initializes lazily on the first decode token
             // (`decode_token_gpu` → `ResidencyState::sync_model`).
             weights: RefCell::new(ResidencyState::Idle),
+            // todo #68: the caller sets the residency policy from the
+            // planner/knob derivation; default streaming.
+            want_vram: false,
             // KV cache initializes lazily on the first QSA append
             // (`qsa_block_gpu` → `KvCacheManager::sync`).
             kv: RefCell::new(KvCacheManager::new()),
@@ -278,11 +291,14 @@ where
 
     // ---- Weight residency (todo #32) ----
     // Sync the resident weight set to this model: the first call uploads the
-    // top weights (subject to the Ruling 4 free-VRAM sizing check), a model
-    // change re-initializes. On the streaming fallback every resident lookup
-    // below is `None` and the wrappers upload per call (the pre-todo-#32
-    // path). Residency never fails the decode — it degrades instead.
-    gpu.weights.borrow_mut().sync_model(cfg, top);
+    // top weights iff the planner wants VRAM residency (`gpu.want_vram`,
+    // todo #68 — the same knob/plan derivation as the trunk block source;
+    // the Ruling-4 free-VRAM heuristic is removed), a model change
+    // re-initializes. On the streaming path every resident lookup below is
+    // `None` and the wrappers upload per call (the pre-todo-#32 path).
+    // Residency never fails the decode — it degrades instead.
+    let want_vram = gpu.want_vram;
+    gpu.weights.borrow_mut().sync_model(cfg, top, want_vram);
 
     // Token embedding.
     let emb_start = token as usize * dim;
@@ -1258,7 +1274,12 @@ mod tests {
             eprintln!("decode parity skipped (no usable CUDA device)");
             return;
         }
-        let gpu = DecodeGpu::new(crate::kernels::ARCH_BLACKWELL_5080, 256).expect("kernels");
+        let mut gpu = DecodeGpu::new(crate::kernels::ARCH_BLACKWELL_5080, 256).expect("kernels");
+        // todo #68: keep parity coverage on the resident path — the small
+        // model engages residency on any GPU (the pre-todo-#68 heuristic
+        // did too); the gate decides, the arithmetic is untouched either
+        // way (T1, pinned in `kernels.rs` / `moe_forward.rs`).
+        gpu.want_vram = true;
 
         let cfg = small_cfg();
         let ple = no_ple();

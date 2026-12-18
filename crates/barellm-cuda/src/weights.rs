@@ -17,21 +17,23 @@
 //! residence does not perturb the arithmetic; the dev-matvec parity test at
 //! `kernels.rs` pins it byte-for-byte).
 //!
-//! ## Sizing / fallback (Ruling 4)
+//! ## Sizing / fallback (plan-driven, todo #68 — supersedes Ruling 4)
 //!
-//! The dev box is an RTX 5080 16 GB; the target is a 5090 32 GB. The resident
-//! set (~8.1 GiB for the verified Qwen4-35B-A3B shape; see
-//! `resident_bytes`) is sized against the runtime free VRAM
-//! (`cudaMemGetInfo`): residency engages only when the set fits in *half* the
-//! free VRAM, leaving the other half for the expert cache (which grows toward
-//! the capacity `main.rs` sized from startup-free VRAM), activations, and
-//! fragmentation. When it does not fit — or the free-VRAM query or any
-//! allocation/upload fails — the state degrades to `Streaming` (per-call
+//! The planner owns sizing: `budget::plan` charges the resident set
+//! ([`budget::resident_vram_bytes`] — the accounting source of truth, mirrored
+//! here by [`resident_bytes`] for the test pins), and the caller derives
+//! `want_vram` from the SAME knob/placement source that picks the trunk
+//! block-source arm (barellm-cli: `GpuCtx::new` + `want_residency`).
+//! [`ResidencyState::sync_model`] engages residency iff `want_vram` and the
+//! free-VRAM query succeeds ([`residency_gate`]) — the Ruling-4
+//! "resident set × 2 ≤ free VRAM" heuristic is REMOVED. A declined plan is
+//! policy, not a failure: the caller logs one line ("trunk placement:
+//! {placement} — per-token upload from {source}") and the state goes to
+//! `Streaming` quietly. The kept degradations: a failed free-VRAM query or
+//! any allocation/upload failure still lands on `Streaming` (per-call
 //! uploads, the pre-todo-#32 behavior) with a one-line notice, and never
-//! fails the decode. The half-free rule keeps the 16 GB dev card on the
-//! streaming path under default expert sizing (there the expert cache alone
-//! can grow to ~14 GiB); the parity test's small model engages residency on
-//! any GPU.
+//! fails the decode. The gate decides WHEN residency engages, never HOW
+//! weights upload — the Resident/Streaming modes themselves are untouched.
 //!
 //! ## Determinism (T1)
 //!
@@ -405,11 +407,18 @@ impl WeightResidency {
 }
 
 /// Bytes the full resident set (top + every trunk block) would occupy for
-/// this model — the sizing input for the Ruling 4 free-VRAM check. Mirrors
-/// the per-tensor shapes the `ResidentTop`/`ResidentBlock` uploads assert.
-/// Delegates to [`barellm_core::model::budget::resident_vram_bytes`]: the
-/// arithmetic moved there verbatim in todo #65 so the planner's VRAM charge
-/// and this module's sizing can never drift.
+/// this model. Mirrors the per-tensor shapes the `ResidentTop`/`ResidentBlock`
+/// uploads assert. Delegates to [`barellm_core::model::budget::resident_vram_bytes`]:
+/// the arithmetic moved there verbatim in todo #65 so the planner's VRAM
+/// charge and this module can never drift. todo #68 REMOVED the Ruling-4
+/// sizing use (the plan owns sizing now — `budget::plan` charges this
+/// arithmetic); the helper stays as the module's arithmetic pin: the tests
+/// below + `budget.rs`'s `resident_vram_bytes_matches_weights_arithmetic`
+/// close the loop from both sides.
+#[allow(
+    dead_code,
+    reason = "todo #68 removed the Ruling-4 sizing check (the plan owns sizing); the fn is the module's arithmetic pin — kept for the tests below, which budget.rs's resident_vram_bytes_matches_weights_arithmetic mirrors from the other side"
+)]
 fn resident_bytes(cfg: &ModelConfig, top: &TopWeights) -> usize {
     budget::resident_vram_bytes(cfg, top) as usize
 }
@@ -425,6 +434,16 @@ pub(crate) fn free_vram() -> Option<usize> {
         .map(|(free, _total)| free)
 }
 
+/// The residency gate decision (todo #68): engage the resident set iff the
+/// planner wants VRAM residency AND the free-VRAM query succeeded. PURE — no
+/// device — so the decision branches are testable without CUDA. The
+/// Ruling-4 sizing comparison is gone from the gate: `want_vram` IS the
+/// plan's decision (derived by the caller from the same knob/placement
+/// source as the trunk block-source arm), and the plan owns sizing.
+fn residency_gate(want_vram: bool, query_ok: bool) -> bool {
+    want_vram && query_ok
+}
+
 /// Residency mode for the decode mirror's weights (todo #32). Owned by
 /// [`DecodeGpu`](crate::decode::DecodeGpu) behind a `RefCell` (the decode
 /// entry point takes `&DecodeGpu` and initializes/uploads lazily). No
@@ -433,8 +452,10 @@ pub(crate) fn free_vram() -> Option<usize> {
 pub enum ResidencyState {
     /// Not yet initialized (the first decode token syncs).
     Idle,
-    /// Streaming fallback: weights upload per call (Ruling 4). Sticky — the
-    /// mode is decided once per model and never re-evaluated.
+    /// Streaming: weights upload per call. Reached either by the planner
+    /// declining residency (todo #68 — policy; the caller logs the reason)
+    /// or by a degrade (query/upload failure). Sticky — the mode is decided
+    /// once per model and never re-evaluated.
     Streaming,
     /// Resident: top + per-block weight buffers, uploaded once each.
     Resident(WeightResidency),
@@ -444,9 +465,14 @@ impl ResidencyState {
     /// Per-token entry point: sync the resident set to the current model.
     /// Initializes on the first call, re-initializes when the model key
     /// changes (a different model on the same `DecodeGpu` drops the old set),
-    /// and is a no-op while [`ResidencyState::Streaming`]. Never fails: any
-    /// problem degrades to streaming with a one-line notice (Ruling 4).
-    pub fn sync_model(&mut self, cfg: &ModelConfig, top: &TopWeights) {
+    /// and is a no-op while [`ResidencyState::Streaming`]. `want_vram` (todo
+    /// #68) is the caller's planner-driven decision — the same knob/plan
+    /// derivation that picks the trunk block-source arm; residency engages
+    /// only when it is true ([`residency_gate`]). Never fails: a declined
+    /// plan goes to `Streaming` quietly (the caller logs one line — it owns
+    /// the placement + source strings), while a failed free-VRAM query or a
+    /// failed upload degrades with a notice.
+    pub fn sync_model(&mut self, cfg: &ModelConfig, top: &TopWeights, want_vram: bool) {
         let key = ModelKey::of(cfg, top);
         let needs_init = match self {
             ResidencyState::Streaming => return,
@@ -457,29 +483,28 @@ impl ResidencyState {
             // (Re-)initialize. A key change drops the old set first (RAII
             // frees its buffers); assigning over `Idle` is a no-op drop.
             *self = ResidencyState::Idle;
-            self.try_init(cfg, top, key);
+            self.try_init(cfg, top, key, want_vram);
         }
     }
 
-    /// Build the resident set for this model, or degrade to streaming. Never
-    /// fails: the free-VRAM query, the sizing check, and the top-weight
-    /// upload each land on [`ResidencyState::Streaming`] with a notice.
-    fn try_init(&mut self, cfg: &ModelConfig, top: &TopWeights, key: ModelKey) {
-        let required = resident_bytes(cfg, top);
-        let free = match free_vram() {
-            Some(f) => f,
-            None => return self.degrade("cannot query free VRAM"),
-        };
-        // Ruling 4 sizing: engage only when the set fits in half the free
-        // VRAM. The other half stays available to the expert cache (which
-        // grows toward the capacity main.rs sized from startup-free VRAM),
-        // activations, and fragmentation. This keeps the 16 GB dev card on
-        // the streaming path under default expert sizing, where the expert
-        // cache alone can grow to ~14 GiB.
-        if required.saturating_mul(2) > free {
-            return self.degrade(&format!(
-                "resident set {required} B does not fit in half of {free} B free VRAM"
-            ));
+    /// Build the resident set for this model, or go/degrade to streaming.
+    /// Never fails. todo #68: the planner's decision gates engagement — see
+    /// [`residency_gate`]; the Ruling-4 half-of-free sizing check is REMOVED
+    /// (the plan owns sizing; [`resident_bytes`]'s arithmetic lives in
+    /// `budget::resident_vram_bytes`, the accounting source of truth). A
+    /// declined plan (`want_vram=false`) is policy, not a failure: the
+    /// caller (barellm-cli `GpuCtx::new` — the one place the placement +
+    /// source strings exist) logs one line, so go to `Streaming` quietly
+    /// here. The kept degradations: a failed free-VRAM query or a failed
+    /// top-weight upload each land on [`ResidencyState::Streaming`] with a
+    /// notice.
+    fn try_init(&mut self, cfg: &ModelConfig, top: &TopWeights, key: ModelKey, want_vram: bool) {
+        if !want_vram {
+            *self = ResidencyState::Streaming;
+            return;
+        }
+        if !residency_gate(want_vram, free_vram().is_some()) {
+            return self.degrade("cannot query free VRAM");
         }
         match WeightResidency::new(cfg, top, key) {
             Ok(w) => *self = ResidencyState::Resident(w),
@@ -682,7 +707,9 @@ mod tests {
     /// every resident accessor returns `None` so the decode mirror falls
     /// back to its per-call upload path. Runs under the gate's
     /// `CUDA_VISIBLE_DEVICES=""`; skips (without initializing a context) if
-    /// a device IS visible.
+    /// a device IS visible. todo #68: `want_vram=true` — the plan wants
+    /// residency, but the free-VRAM query failure still degrades (the kept
+    /// `residency_gate` query arm).
     #[test]
     fn sync_model_without_cuda_degrades_to_streaming() {
         if crate::Cuda::init().is_ok() {
@@ -692,13 +719,47 @@ mod tests {
         let cfg = verified_cfg();
         let top = top_stub(8, 2048, 16, 16);
         let mut state = ResidencyState::Idle;
-        state.sync_model(&cfg, &top);
+        state.sync_model(&cfg, &top, true);
         assert!(matches!(state, ResidencyState::Streaming));
         // Sticky: a second sync stays streaming.
-        state.sync_model(&cfg, &top);
+        state.sync_model(&cfg, &top, true);
         assert!(matches!(state, ResidencyState::Streaming));
         assert!(state.top().is_none());
         // ensure_block needs a block; Streaming returns None without one.
+        let blk = BlockWeights::default();
+        assert!(state.ensure_block(0, &blk, &cfg).is_none());
+    }
+
+    /// todo #68: the gate decision — PURE (no device): engage iff the
+    /// planner wants VRAM residency AND the free-VRAM query succeeded. The
+    /// Ruling-4 "resident set × 2 ≤ free VRAM" comparison is gone from the
+    /// gate (the plan owns sizing now). The engage branch itself
+    /// (`true, true` → `Resident`) needs a device to upload against — this
+    /// pins the decision it feeds; the upload path is unchanged behavior.
+    #[test]
+    fn residency_gate_truth_table() {
+        assert!(residency_gate(true, true), "want + query ok → engage");
+        assert!(!residency_gate(false, true), "declined plan → Streaming");
+        assert!(!residency_gate(true, false), "query failure → Streaming");
+        assert!(!residency_gate(false, false), "declined wins; query moot");
+    }
+
+    /// todo #68: a declined plan goes to Streaming WITHOUT touching the
+    /// device — the gate's `want_vram=false` branch short-circuits before
+    /// the free-VRAM query — so this runs with OR without a visible GPU.
+    /// Sticky like every degrade: a second sync stays streaming, and the
+    /// accessors hand `None` (the decode mirror's per-call path).
+    #[test]
+    fn sync_model_declined_plan_goes_streaming_device_free() {
+        let cfg = verified_cfg();
+        let top = top_stub(8, 2048, 16, 16);
+        let mut state = ResidencyState::Idle;
+        state.sync_model(&cfg, &top, false);
+        assert!(matches!(state, ResidencyState::Streaming));
+        // Sticky: a second sync stays streaming.
+        state.sync_model(&cfg, &top, false);
+        assert!(matches!(state, ResidencyState::Streaming));
+        assert!(state.top().is_none());
         let blk = BlockWeights::default();
         assert!(state.ensure_block(0, &blk, &cfg).is_none());
     }

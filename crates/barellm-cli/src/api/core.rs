@@ -685,6 +685,36 @@ pub(crate) fn trunk_source_arm(
     }
 }
 
+/// Map the `BARELLM_TRUNK_PLACEMENT` knob + the planner's trunk placement
+/// to the weight-residency decision (todo #68) — the SAME derivation as
+/// [`trunk_source_arm`], so the resident set and the block source never
+/// disagree (Task 8's A/B measures the arms on one machine):
+/// - `None`/empty/whitespace/`auto` → plan-driven (`Vram` ⇒ true;
+///   `Ram`/`Stream` ⇒ false);
+/// - exact lowercase `vram` → true (force preload + residency); `ram` →
+///   false (preload, but per-token uploads from RAM — NO VRAM residency);
+///   `stream` → false (disk);
+/// - anything else → false (unreachable in practice: [`trunk_source_arm`]
+///   runs first and hard-fails the invalid value; false is the safe arm).
+///
+/// PURE (no device, no env read here — the caller passes the knob value),
+/// like [`trunk_source_arm`].
+#[allow(
+    dead_code,
+    reason = "only GpuCtx::new (cfg feature = gpu) calls this; the default build keeps the pure knob tests runnable"
+)]
+pub(crate) fn want_residency(knob: Option<&str>, placement: Placement) -> bool {
+    let value = knob.unwrap_or("").trim();
+    if value.is_empty() || value == "auto" {
+        return placement == Placement::Vram;
+    }
+    match value {
+        "vram" => true,
+        "ram" | "stream" => false,
+        _ => false,
+    }
+}
+
 #[cfg(feature = "gpu")]
 impl GpuCtx {
     /// Build the GPU decode context: planner-sized expert slots
@@ -794,6 +824,27 @@ impl GpuCtx {
             }
         );
 
+        // todo #68: weight-residency policy — mirrors [`trunk_source_arm`]'s
+        // derivation exactly (explicit knob value if set, else the plan's
+        // trunk placement), so the resident set and the block source never
+        // disagree: `vram` ⇒ preload + residency; `ram` ⇒ preload, NO
+        // residency (per-token uploads from RAM); `stream` ⇒ disk, no
+        // residency; `auto` ⇒ the plan decides. The declined log lives HERE
+        // — the one constructor gen and serve share, and the one place the
+        // placement + source strings exist.
+        let want_vram = want_residency(knob.as_deref(), plan_out.trunk);
+        if !want_vram {
+            let placement = match explicit {
+                Some(k) => k.to_string(),
+                None => plan_out.trunk.to_string(),
+            };
+            let from = match arm {
+                TrunkArm::Preload => "preload",
+                TrunkArm::Stream => "disk",
+            };
+            eprintln!("barellm gpu: trunk placement: {placement} — per-token upload from {from}");
+        }
+
         // Open file for expert provider (needs direct file access).
         let expert_file = std::fs::File::open(model_path)
             .map_err(|e| format!("failed to open model for GPU experts: {e}"))?;
@@ -810,8 +861,11 @@ impl GpuCtx {
         );
 
         // Initialize GPU kernels. RTX 5080 has compute capability 12.0 (sm_120).
-        let gpu =
+        let mut gpu =
             barellm_cuda::DecodeGpu::new("sm_120", 256).map_err(|e| format!("GPU initialization failed: {e}"))?;
+        // todo #68: the residency policy the decode mirror gates on — same
+        // knob/plan derivation as the trunk-source arm above.
+        gpu.want_vram = want_vram;
 
         Ok(Self {
             gpu,
@@ -1505,6 +1559,69 @@ mod tests {
         );
     }
 
+    // -- todo #68: residency policy — mirrors the arm derivation -------
+    //
+    // PURE (default build, no device): `want_residency` maps the SAME
+    // knob + plan inputs as [`trunk_source_arm`] to the weight-residency
+    // decision, so the resident set and the block source never disagree.
+
+    #[test]
+    fn want_residency_auto_follows_the_plan() {
+        // auto (default; empty/unset knob too): only the plan's `Vram`
+        // engages residency — `Ram` preloads WITHOUT residency, `Stream`
+        // stays on disk.
+        assert!(want_residency(None, Placement::Vram));
+        assert!(!want_residency(None, Placement::Ram));
+        assert!(!want_residency(None, Placement::Stream));
+        assert!(want_residency(Some("auto"), Placement::Vram));
+        assert!(!want_residency(Some("auto"), Placement::Ram));
+        assert!(!want_residency(Some("auto"), Placement::Stream));
+        // Empty/whitespace knob == unset == auto.
+        assert!(want_residency(Some(""), Placement::Vram));
+        assert!(!want_residency(Some("   "), Placement::Stream));
+    }
+
+    #[test]
+    fn want_residency_explicit_values() {
+        // Task 8's A/B: `vram` forces preload + residency even when the
+        // plan would not; `ram` forces preload WITHOUT residency (per-token
+        // uploads from RAM); `stream` forces disk without residency.
+        for plan in [Placement::Vram, Placement::Ram, Placement::Stream] {
+            assert!(want_residency(Some("vram"), plan), "plan {plan}");
+            assert!(!want_residency(Some("ram"), plan), "plan {plan}");
+            assert!(!want_residency(Some("stream"), plan), "plan {plan}");
+        }
+        // Surrounding whitespace is trimmed before matching (as in
+        // [`trunk_source_arm`]).
+        assert!(want_residency(Some("  vram  "), Placement::Stream));
+    }
+
+    #[test]
+    fn want_residency_never_engages_on_the_stream_arm() {
+        // The invariant Task 8's A/B depends on: residency engages ONLY on
+        // the preload arm — a stream-arm run never uploads weights to VRAM.
+        let knobs: [Option<&str>; 6] = [
+            None,
+            Some("auto"),
+            Some(""),
+            Some("vram"),
+            Some("ram"),
+            Some("stream"),
+        ];
+        for knob in knobs {
+            for plan in [Placement::Vram, Placement::Ram, Placement::Stream] {
+                let arm = trunk_source_arm(knob, plan).expect("valid knob");
+                if want_residency(knob, plan) {
+                    assert_eq!(
+                        arm,
+                        TrunkArm::Preload,
+                        "residency engaged on a non-preload arm (knob {knob:?}, plan {plan})"
+                    );
+                }
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
     // todo #67 — GPU-gated: Arc block-source parity (TWO-PHASE PROTOCOL:
     // written, NOT run until the controller's GO — nothing here may
@@ -1765,7 +1882,12 @@ mod tests {
                 cfg.n_ff_expert,
             ));
 
-            let gpu = barellm_cuda::DecodeGpu::new("sm_120", 256).expect("kernels");
+            let mut gpu = barellm_cuda::DecodeGpu::new("sm_120", 256).expect("kernels");
+            // todo #68: keep parity coverage on the resident path (the small
+            // model engages residency on any GPU — the pre-todo-#68 heuristic
+            // did too); both runs share this one context, so residency cannot
+            // bias the A/B (bit-identical either way — T1).
+            gpu.want_vram = true;
             let ple_rows = T4NoPleRows;
             let token = 7u32;
 
