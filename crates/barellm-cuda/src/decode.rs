@@ -21,9 +21,9 @@
 use crate::composites::{HcMixKernels, HcMlpGpu, WeightSrc, gpu_hc_combine, gpu_hc_mix};
 use crate::device::ExecCtx;
 use crate::kernels::{
-    Kernel, gpu_apply_rotary, gpu_attention_sel, gpu_gdn_decode_step, gpu_gdn_l2_norm,
-    gpu_matvec_f32, gpu_matvec_f32_dev, gpu_rmsnorm_1pw, gpu_rmsnorm_plain, gpu_sigmoid, gpu_silu,
-    gpu_softplus, gpu_ssm_conv_decode_step,
+    Kernel, gpu_attention_sel, gpu_gdn_decode_step, gpu_gdn_l2_norm, gpu_gdn_ssm_gate_batched,
+    gpu_idx_norm_rope_batched, gpu_matvec_f32, gpu_matvec_f32_dev, gpu_qk_norm_rope_batched,
+    gpu_sigmoid, gpu_silu, gpu_softplus, gpu_ssm_conv_decode_step,
 };
 use crate::moe_forward::{Expert, MoeKernels, moe_forward_gpu, moe_forward_gpu_dev};
 use crate::weights::{ResidencyState, ResolvedMat, ResidentBlockRefs};
@@ -132,6 +132,13 @@ pub struct DecodeGpu {
     pub silu: Kernel,
     pub softplus: Kernel,
     pub ssm_conv: Kernel,
+    /// Batched per-head kernels (todo #34): one launch per head loop instead
+    /// of the per-head norm/gate/rope launches. Heads are independent, so
+    /// each kernel reproduces the per-head arithmetic verbatim (T1 for the
+    /// batching) — see the `crate::kernels` batched-kernel section.
+    pub gdn_ssm_gate: Kernel,
+    pub qk_norm_rope: Kernel,
+    pub idx_norm_rope: Kernel,
     pub moe: MoeKernels,
     pub hc_mix: HcMixKernels,
     pub block_dim: u32,
@@ -154,8 +161,10 @@ impl DecodeGpu {
     pub fn new(arch: &str, block_dim: u32) -> Result<Self> {
         use crate::kernels::{
             APPLY_ROTARY_KERNEL_SRC, ATTENTION_SEL_KERNEL_SRC, GDN_DECODE_KERNEL_SRC,
-            GDN_L2_NORM_KERNEL_SRC, MATVEC_KERNEL_SRC, RMSNORM_KERNEL_SRC, RMSNORM_PLAIN_KERNEL_SRC,
-            SIGMOID_KERNEL_SRC, SILU_KERNEL_SRC, SOFTPLUS_KERNEL_SRC, SSM_CONV_DECODE_KERNEL_SRC,
+            GDN_L2_NORM_KERNEL_SRC, GDN_SSM_GATE_KERNEL_SRC, IDX_NORM_ROPE_KERNEL_SRC,
+            MATVEC_KERNEL_SRC, QK_NORM_ROPE_KERNEL_SRC, RMSNORM_KERNEL_SRC,
+            RMSNORM_PLAIN_KERNEL_SRC, SIGMOID_KERNEL_SRC, SILU_KERNEL_SRC, SOFTPLUS_KERNEL_SRC,
+            SSM_CONV_DECODE_KERNEL_SRC,
         };
         Ok(DecodeGpu {
             attn_sel: Kernel::load(ATTENTION_SEL_KERNEL_SRC, "attention_sel", arch)?,
@@ -169,6 +178,10 @@ impl DecodeGpu {
             silu: Kernel::load(SILU_KERNEL_SRC, "silu", arch)?,
             softplus: Kernel::load(SOFTPLUS_KERNEL_SRC, "softplus", arch)?,
             ssm_conv: Kernel::load(SSM_CONV_DECODE_KERNEL_SRC, "ssm_conv_decode_step", arch)?,
+            // Batched per-head kernels (todo #34).
+            gdn_ssm_gate: Kernel::load(GDN_SSM_GATE_KERNEL_SRC, "gdn_ssm_gate_batched", arch)?,
+            qk_norm_rope: Kernel::load(QK_NORM_ROPE_KERNEL_SRC, "qk_norm_rope_batched", arch)?,
+            idx_norm_rope: Kernel::load(IDX_NORM_ROPE_KERNEL_SRC, "idx_norm_rope_batched", arch)?,
             moe: MoeKernels::new(arch, block_dim)?,
             hc_mix: HcMixKernels::new(arch, block_dim)?,
             block_dim,
@@ -681,25 +694,24 @@ fn gdn_block_gpu(
         &gpu.exec,
     )?;
 
-    // RMS norm per v-head + sigmoid(z) gate. ssm_norm is a single per-head
-    // gamma [ssm_state=128] shared across all v-heads (the CPU passes the full
-    // tensor to each head's rmsnorm_1pw).
-    let mut normed = vec![0.0; 4096];
-    for h in 0..32 {
-        let slice = h * 128..(h + 1) * 128;
-        let r = gpu_rmsnorm_1pw(
-            &gpu.rmsnorm_1pw,
-            &attn_out[slice.clone()],
-            blk.ssm_norm.as_ref().unwrap(),
-            cfg.rms_eps,
-            bd,
-            &gpu.exec,
-        )?;
-        let zs = gpu_sigmoid(&gpu.sigmoid, &z[slice.clone()], bd, &gpu.exec)?;
-        for j in 0..128 {
-            normed[slice.start + j] = r[j] * zs[j];
-        }
-    }
+    // RMS norm per v-head + sigmoid(z) gate, batched over v-heads (todo
+    // #34): one launch (grid over heads) replaces the per-head loop's 2·32
+    // launches + host multiply. Heads are independent ⇒ the per-head
+    // arithmetic is bit-identical (see the kernel source's proof notes).
+    // ssm_norm is a single per-head gamma [ssm_state=128] shared across all
+    // v-heads (the CPU passes the full tensor to each head's rmsnorm_1pw);
+    // the batch stages it once.
+    let normed = gpu_gdn_ssm_gate_batched(
+        &gpu.gdn_ssm_gate,
+        &attn_out,
+        blk.ssm_norm.as_ref().unwrap(),
+        z,
+        cfg.rms_eps,
+        32,
+        128,
+        bd,
+        &gpu.exec,
+    )?;
 
     // Output projection.
     let proj = matvec_w(
@@ -796,21 +808,24 @@ fn qsa_block_gpu(
         cur,
         bd,
     )?;
-    let mut q_idx = vec![0.0; n_idx_h * idx_dim];
-    for h in 0..n_idx_h {
-        let qs = &q_idx_full[h * idx_dim..(h + 1) * idx_dim];
-        let normed = gpu_rmsnorm_plain(
-            &gpu.rmsnorm_plain,
-            qs,
-            blk.index_q_norm.as_ref().unwrap(),
-            cfg.rms_eps,
-            bd,
-            &gpu.exec,
-        )?;
-        let angles: Vec<f32> = inv_freq.iter().map(|&f| (t as f32) * f).collect();
-        let rotated = gpu_apply_rotary(&gpu.apply_rotary, &normed, &angles, bd, &gpu.exec)?;
-        q_idx[h * idx_dim..(h + 1) * idx_dim].copy_from_slice(&rotated);
-    }
+    // Indexer q: per-head plain-gamma norm + rope, batched over indexer heads
+    // (todo #34): one launch replaces the per-head loop's 2·n_idx_h launches.
+    // The plain angles ((t as f32) * inv_freq) are head-invariant — the CPU
+    // graph builds them once per token/layer (graph.rs qsa_block); the batch
+    // computes them once here instead of per-head inside the loop (same f32
+    // values, so no bit change). Gamma + angles are staged once for the batch.
+    let idx_angles: Vec<f32> = inv_freq.iter().map(|&f| (t as f32) * f).collect();
+    let q_idx = gpu_idx_norm_rope_batched(
+        &gpu.idx_norm_rope,
+        &q_idx_full,
+        blk.index_q_norm.as_ref().unwrap(),
+        &idx_angles,
+        cfg.rms_eps,
+        n_idx_h,
+        idx_dim,
+        bd,
+        &gpu.exec,
+    )?;
 
     let mut score = vec![0.0; n_pool];
     let mask_zero = vec![0.0; n_pool];
@@ -857,21 +872,22 @@ fn qsa_block_gpu(
     let mut gate = vec![0.0; n_head * head_dim];
     split_wq_heads(&mut q, &mut gate, &q_full, n_head, head_dim);
 
-    // Per-head Q norm + rope (M-RoPE sections).
+    // Per-head Q norm + rope (M-RoPE sections), batched over q-heads (todo
+    // #34): one launch replaces the per-head loop's 2·n_head launches. The
+    // angle set is computed once per token (host, mrope_angles) and shared
+    // across all heads — unchanged by batching; the batch stages it once.
     let q_ang = mrope_angles(inv_freq, &mrope_pos, &cfg.rope_sections);
-    let mut q_normed = vec![0.0; n_head * head_dim];
-    for h in 0..n_head {
-        let r = gpu_rmsnorm_1pw(
-            &gpu.rmsnorm_1pw,
-            &q[h * head_dim..(h + 1) * head_dim],
-            &blk.attn_q_norm.as_ref().unwrap()[..head_dim],
-            cfg.rms_eps,
-            bd,
-            &gpu.exec,
-        )?;
-        let rotated = gpu_apply_rotary(&gpu.apply_rotary, &r, &q_ang, bd, &gpu.exec)?;
-        q_normed[h * head_dim..(h + 1) * head_dim].copy_from_slice(&rotated);
-    }
+    let q_normed = gpu_qk_norm_rope_batched(
+        &gpu.qk_norm_rope,
+        &q,
+        &blk.attn_q_norm.as_ref().unwrap()[..head_dim],
+        &q_ang,
+        cfg.rms_eps,
+        n_head,
+        head_dim,
+        bd,
+        &gpu.exec,
+    )?;
 
     // K: project, per-head norm + rope, cache.
     let k_full = matvec_w(
@@ -883,19 +899,21 @@ fn qsa_block_gpu(
         cur,
         bd,
     )?;
-    let mut k_normed = vec![0.0; n_head_kv * head_dim];
-    for h in 0..n_head_kv {
-        let r = gpu_rmsnorm_1pw(
-            &gpu.rmsnorm_1pw,
-            &k_full[h * head_dim..(h + 1) * head_dim],
-            &blk.attn_k_norm.as_ref().unwrap()[..head_dim],
-            cfg.rms_eps,
-            bd,
-            &gpu.exec,
-        )?;
-        let rotated = gpu_apply_rotary(&gpu.apply_rotary, &r, &q_ang, bd, &gpu.exec)?;
-        k_normed[h * head_dim..(h + 1) * head_dim].copy_from_slice(&rotated);
-    }
+    // Per-head norm + rope, batched over kv-heads (todo #34): one launch
+    // replaces the per-head loop's 2·n_head_kv launches. Same shared q_ang
+    // as the Q loop (the CPU graph reuses the Q loop's sin/cos table here);
+    // staged once for the batch.
+    let k_normed = gpu_qk_norm_rope_batched(
+        &gpu.qk_norm_rope,
+        &k_full,
+        &blk.attn_k_norm.as_ref().unwrap()[..head_dim],
+        &q_ang,
+        cfg.rms_eps,
+        n_head_kv,
+        head_dim,
+        bd,
+        &gpu.exec,
+    )?;
     state.k_cache.extend_from_slice(&k_normed);
 
     // V: project raw, cache.

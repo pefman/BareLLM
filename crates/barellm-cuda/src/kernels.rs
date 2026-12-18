@@ -1767,6 +1767,512 @@ pub fn gpu_apply_rotary(
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Batched per-head kernels (todo #34)
+// ---------------------------------------------------------------------------
+//
+// The decode path ran several per-head loops as 2 launches per head (norm +
+// gate/rope) plus host-side glue: GDN ssm-norm (32 v-heads × (rmsnorm +
+// sigmoid) per GDN block), QSA Q (16 heads × (rmsnorm + rotary)), QSA K (2
+// kv-heads × same), indexer q (4 heads × (rmsnorm_plain + rotary)). Heads
+// are independent, so batching them over the grid changes only scheduling —
+// each batched kernel reproduces the per-head kernels' arithmetic verbatim
+// (same reduction structure, same f32 op sequence per element), which keeps
+// the result bit-identical to the per-head launches it replaces. Each batch
+// is ONE launch + ONE staging round-trip through the T2.5 exec-stream shape
+// (stage → h2d_async → launch on the exec stream → one sync D2H →
+// give/unstage), collapsing ~2,360 launches/token (and ~2,360 host-blocking
+// stream drains) to 60. Shared operands (the GDN ssm_norm gamma, the Q/K
+// M-RoPE angles, the indexer plain angles) are staged ONCE per batch instead
+// of per head.
+
+/// GDN ssm-norm + z-gate kernel source, batched over v-heads (todo #34).
+///
+/// Per v-head `h`: `out[h*n+i] = rmsnorm_1pw(x[h*n..][i], w)[i] *
+/// sigmoid(z[h*n+i])[i]` — the decode loop's per-head `rmsnorm_1pw` +
+/// `sigmoid` + host multiply fused into one launch (grid over heads). `w`
+/// (gamma [n], the block's `ssm_norm`) is SHARED across all v-heads — the
+/// CPU passes the full tensor to each head's `rmsnorm_1pw` (graph.rs
+/// gdn_block) — so the batch stages it once.
+///
+/// Per-head identity (T1 for the batching; the tier split below is the same
+/// as the per-head path's): each block reproduces RMSNORM_KERNEL_SRC's
+/// structure verbatim — thread 0's ascending sum-of-squares (`sum += x*x`,
+/// separate mul + add under `-fmad=false`), `1.0f / sqrtf((sum/n) + eps)`,
+/// `__syncthreads`, then the strided element loop with the same expressions
+/// the per-head kernels ran: the rmsnorm output `x*inv*(1+w)` (verbatim
+/// RMSNORM_KERNEL_SRC line), the sigmoid `1/(1+expf(-z))` (verbatim
+/// SIGMOID_KERNEL_SRC line), and the gate multiply — host f32 multiply
+/// before (`r[j] * zs[j]` in decode.rs), GPU f32 multiply now; both are
+/// IEEE-754 binary32 multiplies with RNE on the same two f32 operands, so
+/// same bits. The per-head path's f32 store/load round-trips of `r` and
+/// `s` were bit-preserving copies, so fusing them into registers changes no
+/// bits. The fused form is also exactly RMSNORM_GATED_KERNEL_SRC's
+/// per-element arithmetic (`r = (x*inv)*(1+w); out = r * 1/(1+expf(-gate))`
+/// — same associativity, same expressions), which is parity-tested against
+/// the CPU golden `rmsnorm_gated` (graph.rs gdn_block's op); this kernel is
+/// its grid-over-heads sibling.
+///
+/// Tier: the norm part is Tier 1 (`+ - * / sqrt` only); the gate adds the
+/// sigmoid's Tier-2 `expf` class (same divergence as gpu_sigmoid). One
+/// block per v-head; threads parallelise over the head's n elements.
+pub const GDN_SSM_GATE_KERNEL_SRC: &str = r#"
+extern "C" __global__ void gdn_ssm_gate_batched(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ gate,
+    float* __restrict__ out,
+    int n_head,
+    int n,
+    float eps)
+{
+    int h = blockIdx.x;
+    if (h >= n_head) return;
+    const float* xr = x + (size_t)h * (size_t)n;
+    const float* gr = gate + (size_t)h * (size_t)n;
+    float* orow = out + (size_t)h * (size_t)n;
+    // w is the gamma shared across all heads (staged once for the batch).
+    // Static shared: one float for the reduction scalar (no dynamic smem).
+    __shared__ float inv_sh;
+    // Thread 0: sum of squares in ascending order (matches CPU serial loop).
+    if (threadIdx.x == 0) {
+        float sum = 0.0f;
+        for (int i = 0; i < n; ++i) {
+            sum += xr[i] * xr[i];
+        }
+        inv_sh = 1.0f / sqrtf((sum / (float)n) + eps);
+    }
+    __syncthreads();
+    float inv = inv_sh;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        // The per-head path's exact per-element sequence: rmsnorm_1pw
+        // output expression, sigmoid expression, gate multiply.
+        float r = xr[i] * inv * (1.0f + w[i]);
+        float s = 1.0f / (1.0f + expf(-gr[i]));
+        orow[i] = r * s;
+    }
+}
+"#;
+
+/// GPU gdn_ssm_gate_batched: upload x/gate/gamma (gamma staged ONCE — it is
+/// shared across all heads), run the grid-over-heads kernel, download out.
+///
+/// One launch replaces the decode loop's 2·n_head launches + host multiply
+/// (todo #34). Per-head arithmetic is bit-identical to the per-head path
+/// (see the kernel source's proof notes). T2.5 exec-stream shape: stage →
+/// h2d_async on the exec stream → launch on `ctx.stream_handle()` → one sync
+/// D2H → give/unstage.
+pub fn gpu_gdn_ssm_gate_batched(
+    kernel: &Kernel,
+    x: &[f32],
+    w: &[f32],
+    gate: &[f32],
+    eps: f32,
+    n_head: usize,
+    n: usize,
+    block_dim: u32,
+    ctx: &ExecCtx,
+) -> Result<Vec<f32>, CudaError> {
+    assert_eq!(x.len(), n_head * n, "gpu_gdn_ssm_gate: x length");
+    assert_eq!(gate.len(), n_head * n, "gpu_gdn_ssm_gate: gate length");
+    assert_eq!(w.len(), n, "gpu_gdn_ssm_gate: gamma length");
+    if x.is_empty() {
+        return Ok(vec![]);
+    }
+
+    // Scratch arena + pinned staging (todo #33): see gpu_rmsnorm_1pw. The
+    // shared gamma is staged once for the whole batch — the per-head loop
+    // re-staged the same bytes per head (todo #34).
+    let f4 = std::mem::size_of::<f32>();
+    let nx = x.len() * f4;
+    let nw = w.len() * f4;
+    let ngate = gate.len() * f4;
+    let dx = ctx.scratch(nx)?;
+    let dw = ctx.scratch(nw)?;
+    let dgate = ctx.scratch(ngate)?;
+    let dout = ctx.scratch(nx)?;
+    let mut sx = ctx.stage(nx)?;
+    let mut sw = ctx.stage(nw)?;
+    let mut sgate = ctx.stage(ngate)?;
+    sx.fill(x);
+    sw.fill(w);
+    sgate.fill(gate);
+    ctx.h2d_async(&dx, &sx)?;
+    ctx.h2d_async(&dw, &sw)?;
+    ctx.h2d_async(&dgate, &sgate)?;
+
+    let mut ax: CUdeviceptr = dx.ptr();
+    let mut aw: CUdeviceptr = dw.ptr();
+    let mut agate: CUdeviceptr = dgate.ptr();
+    let mut aout: CUdeviceptr = dout.ptr();
+    let mut ah: i32 = n_head as i32;
+    let mut an: i32 = n as i32;
+    let mut aeps: f32 = eps;
+    let arg_ptrs: [*mut std::ffi::c_void; 7] = [
+        &mut ax as *mut CUdeviceptr as *mut _,
+        &mut aw as *mut CUdeviceptr as *mut _,
+        &mut agate as *mut CUdeviceptr as *mut _,
+        &mut aout as *mut CUdeviceptr as *mut _,
+        &mut ah as *mut i32 as *mut _,
+        &mut an as *mut i32 as *mut _,
+        &mut aeps as *mut f32 as *mut _,
+    ];
+    // One block per v-head (grid over heads).
+    kernel.launch((n_head as u32, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError {
+            code: last,
+            message: "cudaGetLastError after launch".into(),
+            context: "gpu_gdn_ssm_gate_batched",
+        });
+    }
+
+    // Sync D2H = the op's one host wait; drains the stream (todo #33).
+    let mut out = vec![0.0f32; x.len()];
+    ctx.d2h_sync(&dout, &mut out)?;
+    ctx.give(dx);
+    ctx.give(dw);
+    ctx.give(dgate);
+    ctx.give(dout);
+    ctx.unstage(sx);
+    ctx.unstage(sw);
+    ctx.unstage(sgate);
+    Ok(out)
+}
+
+/// QSA Q/K norm + rope kernel source, batched over heads (todo #34).
+///
+/// Per head `h`: norm the head's x slice [head_dim] with the shared gamma
+/// `w` (rmsnorm_1pw arithmetic, `1+w` form), then rotate with the shared
+/// `angles` [half] (apply_rotary arithmetic, non-interleaved pairs
+/// (i, i+half)) — the decode loop's per-head `rmsnorm_1pw` + `apply_rotary`
+/// fused into one launch (grid over heads). `w` and `angles` are shared
+/// across all heads (the Q/K loops pass the same gamma shape and the same
+/// token-level M-RoPE angle set), so the batch stages each once.
+///
+/// Per-head identity (T1 for the batching): each block reproduces the
+/// per-head kernels verbatim — thread 0's ascending sum-of-squares +
+/// `1.0f/sqrtf((sum/head_dim)+eps)` + `__syncthreads` (RMSNORM_KERNEL_SRC
+/// structure), then the strided element loop: the norm expression
+/// `x*inv*(1+w)` (verbatim RMSNORM_KERNEL_SRC line) feeding the rotation
+/// `sincosf(angles[i])` + `a*c - b*s` / `b*c + a*s` (verbatim
+/// APPLY_ROTARY_KERNEL_SRC expressions; `-fmad=false` keeps the mul/sub/add
+/// separate). The fused normed values stay in registers instead of the
+/// per-head path's f32 store/load round-trips — bit-preserving copies, so
+/// no bit change.
+///
+/// Output positions follow the CPU oracle (rope.rs::apply_rotary_table):
+/// the pairs (i, i+half), i < half, write dims [0, rope_dim); dims
+/// [rope_dim, head_dim) pass their NORMED value through (the per-head
+/// rotary copied the norm kernel's output). NOTE: the old per-head
+/// APPLY_ROTARY_KERNEL_SRC's pass-through branch (`else out[i] = x[i]` for
+/// every i >= half) also covers dims [half, rope_dim) — the pairs' second
+/// halves — which the rotation branch writes from another warp: a latent
+/// cross-warp write race (see task-2.6 report). This kernel implements the
+/// oracle/intended semantics: dims [half, rope_dim) are written ONLY by the
+/// rotation branch's second store.
+///
+/// Tier: the norm part is Tier 1 (`+ - * / sqrt` only); the rotation adds
+/// sincosf's Tier-2 class (same divergence as gpu_apply_rotary). One block
+/// per head; threads parallelise over the head's head_dim elements.
+pub const QK_NORM_ROPE_KERNEL_SRC: &str = r#"
+extern "C" __global__ void qk_norm_rope_batched(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ angles,
+    float* __restrict__ out,
+    int n_head,
+    int head_dim,
+    int half,
+    float eps)
+{
+    int h = blockIdx.x;
+    if (h >= n_head) return;
+    const float* xr = x + (size_t)h * (size_t)head_dim;
+    float* orow = out + (size_t)h * (size_t)head_dim;
+    // w (gamma [head_dim]) and angles [half] are shared across all heads
+    // (staged once for the batch).
+    // Static shared: one float for the reduction scalar (no dynamic smem).
+    __shared__ float inv_sh;
+    // Thread 0: sum of squares in ascending order (matches CPU serial loop).
+    if (threadIdx.x == 0) {
+        float sum = 0.0f;
+        for (int i = 0; i < head_dim; ++i) {
+            sum += xr[i] * xr[i];
+        }
+        inv_sh = 1.0f / sqrtf((sum / (float)head_dim) + eps);
+    }
+    __syncthreads();
+    float inv = inv_sh;
+    for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+        if (i < half) {
+            float s, c;
+            sincosf(angles[i], &s, &c);
+            // Normed pair members (the rmsnorm_1pw expression), then the
+            // rotation — the per-head path's exact per-element sequence.
+            float a = xr[i] * inv * (1.0f + w[i]);
+            float b = xr[i + half] * inv * (1.0f + w[i + half]);
+            // Separate mul/sub/add — no FMA contraction (-fmad=false).
+            orow[i] = a * c - b * s;
+            orow[i + half] = b * c + a * s;
+        } else if (i >= half + half) {
+            // Pass-through tail (dims >= rope_dim): the normed value, which
+            // is what the per-head path's rotary copied. Dims [half,
+            // rope_dim) are the pairs' second halves — written by the
+            // rotation branch above (oracle: rope.rs apply_rotary_table).
+            orow[i] = xr[i] * inv * (1.0f + w[i]);
+        }
+    }
+}
+"#;
+
+/// GPU qk_norm_rope_batched: upload x/gamma/angles (gamma + angles staged
+/// ONCE — both shared across all heads), run the grid-over-heads kernel,
+/// download out.
+///
+/// One launch replaces the decode loop's 2·n_head launches (todo #34).
+/// Per-head arithmetic is bit-identical to the per-head path (see the
+/// kernel source's proof notes). `x` is head-major [n_head][head_dim];
+/// `w` is [head_dim]; `angles` is [half] with `head_dim >= 2*half` (mirrors
+/// gpu_apply_rotary's contract). T2.5 exec-stream shape.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_qk_norm_rope_batched(
+    kernel: &Kernel,
+    x: &[f32],
+    w: &[f32],
+    angles: &[f32],
+    eps: f32,
+    n_head: usize,
+    head_dim: usize,
+    block_dim: u32,
+    ctx: &ExecCtx,
+) -> Result<Vec<f32>, CudaError> {
+    assert_eq!(x.len(), n_head * head_dim, "gpu_qk_norm_rope: x length");
+    assert_eq!(w.len(), head_dim, "gpu_qk_norm_rope: gamma length");
+    let half = angles.len();
+    assert!(head_dim >= half * 2, "gpu_qk_norm_rope: head_dim < rope_dim");
+    if x.is_empty() {
+        return Ok(vec![]);
+    }
+
+    // Scratch arena + pinned staging (todo #33): see gpu_rmsnorm_1pw.
+    let f4 = std::mem::size_of::<f32>();
+    let nx = x.len() * f4;
+    let nw = w.len() * f4;
+    let nang = half * f4;
+    let dx = ctx.scratch(nx)?;
+    let dw = ctx.scratch(nw)?;
+    let dang = ctx.scratch(nang)?;
+    let dout = ctx.scratch(nx)?;
+    let mut sx = ctx.stage(nx)?;
+    let mut sw = ctx.stage(nw)?;
+    let mut sang = ctx.stage(nang)?;
+    sx.fill(x);
+    sw.fill(w);
+    sang.fill(angles);
+    ctx.h2d_async(&dx, &sx)?;
+    ctx.h2d_async(&dw, &sw)?;
+    ctx.h2d_async(&dang, &sang)?;
+
+    let mut ax: CUdeviceptr = dx.ptr();
+    let mut aw: CUdeviceptr = dw.ptr();
+    let mut aang: CUdeviceptr = dang.ptr();
+    let mut aout: CUdeviceptr = dout.ptr();
+    let mut ah: i32 = n_head as i32;
+    let mut ahd: i32 = head_dim as i32;
+    let mut ahalf: i32 = half as i32;
+    let mut aeps: f32 = eps;
+    let arg_ptrs: [*mut std::ffi::c_void; 8] = [
+        &mut ax as *mut CUdeviceptr as *mut _,
+        &mut aw as *mut CUdeviceptr as *mut _,
+        &mut aang as *mut CUdeviceptr as *mut _,
+        &mut aout as *mut CUdeviceptr as *mut _,
+        &mut ah as *mut i32 as *mut _,
+        &mut ahd as *mut i32 as *mut _,
+        &mut ahalf as *mut i32 as *mut _,
+        &mut aeps as *mut f32 as *mut _,
+    ];
+    // One block per head (grid over heads).
+    kernel.launch((n_head as u32, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError {
+            code: last,
+            message: "cudaGetLastError after launch".into(),
+            context: "gpu_qk_norm_rope_batched",
+        });
+    }
+
+    // Sync D2H = the op's one host wait; drains the stream (todo #33).
+    let mut out = vec![0.0f32; x.len()];
+    ctx.d2h_sync(&dout, &mut out)?;
+    ctx.give(dx);
+    ctx.give(dw);
+    ctx.give(dang);
+    ctx.give(dout);
+    ctx.unstage(sx);
+    ctx.unstage(sw);
+    ctx.unstage(sang);
+    Ok(out)
+}
+
+/// Indexer q norm + rope kernel source, batched over indexer heads (todo
+/// #34).
+///
+/// Same batched structure as [`QK_NORM_ROPE_KERNEL_SRC`], with the two
+/// arithmetic differences of the indexer q path: the gamma is applied
+/// as-is (`x*inv*w`, RMSNORM_PLAIN_KERNEL_SRC form — the indexer uses
+/// rmsnorm_plain's pre-folded gamma), and the angles are the indexer's
+/// plain `(t as f32) * inv_freq` set (head-invariant — the CPU graph builds
+/// it once per token/layer, graph.rs qsa_block). Shared gamma + angles are
+/// staged once for the batch.
+///
+/// Per-head identity: identical argument to the QK kernel's, with the norm
+/// expression replaced by RMSNORM_PLAIN_KERNEL_SRC's verbatim
+/// `x*inv*w` line. Output positions/oracle semantics: as the QK kernel.
+/// Tier: norm part Tier 1; rotation adds sincosf's Tier-2 class.
+pub const IDX_NORM_ROPE_KERNEL_SRC: &str = r#"
+extern "C" __global__ void idx_norm_rope_batched(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ angles,
+    float* __restrict__ out,
+    int n_head,
+    int head_dim,
+    int half,
+    float eps)
+{
+    int h = blockIdx.x;
+    if (h >= n_head) return;
+    const float* xr = x + (size_t)h * (size_t)head_dim;
+    float* orow = out + (size_t)h * (size_t)head_dim;
+    // w (plain gamma [head_dim]) and angles [half] are shared across all
+    // heads (staged once for the batch).
+    // Static shared: one float for the reduction scalar (no dynamic smem).
+    __shared__ float inv_sh;
+    // Thread 0: sum of squares in ascending order (matches CPU serial loop).
+    if (threadIdx.x == 0) {
+        float sum = 0.0f;
+        for (int i = 0; i < head_dim; ++i) {
+            sum += xr[i] * xr[i];
+        }
+        inv_sh = 1.0f / sqrtf((sum / (float)head_dim) + eps);
+    }
+    __syncthreads();
+    float inv = inv_sh;
+    for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+        if (i < half) {
+            float s, c;
+            sincosf(angles[i], &s, &c);
+            // Normed pair members (the rmsnorm_plain expression), then the
+            // rotation — the per-head path's exact per-element sequence.
+            float a = xr[i] * inv * w[i];
+            float b = xr[i + half] * inv * w[i + half];
+            // Separate mul/sub/add — no FMA contraction (-fmad=false).
+            orow[i] = a * c - b * s;
+            orow[i + half] = b * c + a * s;
+        } else if (i >= half + half) {
+            // Pass-through tail (dims >= rope_dim): the normed value, which
+            // is what the per-head path's rotary copied. Dims [half,
+            // rope_dim) are the pairs' second halves — written by the
+            // rotation branch above (oracle: rope.rs apply_rotary_table).
+            orow[i] = xr[i] * inv * w[i];
+        }
+    }
+}
+"#;
+
+/// GPU idx_norm_rope_batched: upload x/gamma/angles (gamma + angles staged
+/// ONCE — both shared across all heads), run the grid-over-heads kernel,
+/// download out.
+///
+/// One launch replaces the decode loop's 2·n_head launches (todo #34).
+/// Per-head arithmetic is bit-identical to the per-head path (see the
+/// kernel source's proof notes). Same contract as
+/// [`gpu_qk_norm_rope_batched`], plain-gamma variant. T2.5 exec-stream
+/// shape.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_idx_norm_rope_batched(
+    kernel: &Kernel,
+    x: &[f32],
+    w: &[f32],
+    angles: &[f32],
+    eps: f32,
+    n_head: usize,
+    head_dim: usize,
+    block_dim: u32,
+    ctx: &ExecCtx,
+) -> Result<Vec<f32>, CudaError> {
+    assert_eq!(x.len(), n_head * head_dim, "gpu_idx_norm_rope: x length");
+    assert_eq!(w.len(), head_dim, "gpu_idx_norm_rope: gamma length");
+    let half = angles.len();
+    assert!(head_dim >= half * 2, "gpu_idx_norm_rope: head_dim < rope_dim");
+    if x.is_empty() {
+        return Ok(vec![]);
+    }
+
+    // Scratch arena + pinned staging (todo #33): see gpu_rmsnorm_1pw.
+    let f4 = std::mem::size_of::<f32>();
+    let nx = x.len() * f4;
+    let nw = w.len() * f4;
+    let nang = half * f4;
+    let dx = ctx.scratch(nx)?;
+    let dw = ctx.scratch(nw)?;
+    let dang = ctx.scratch(nang)?;
+    let dout = ctx.scratch(nx)?;
+    let mut sx = ctx.stage(nx)?;
+    let mut sw = ctx.stage(nw)?;
+    let mut sang = ctx.stage(nang)?;
+    sx.fill(x);
+    sw.fill(w);
+    sang.fill(angles);
+    ctx.h2d_async(&dx, &sx)?;
+    ctx.h2d_async(&dw, &sw)?;
+    ctx.h2d_async(&dang, &sang)?;
+
+    let mut ax: CUdeviceptr = dx.ptr();
+    let mut aw: CUdeviceptr = dw.ptr();
+    let mut aang: CUdeviceptr = dang.ptr();
+    let mut aout: CUdeviceptr = dout.ptr();
+    let mut ah: i32 = n_head as i32;
+    let mut ahd: i32 = head_dim as i32;
+    let mut ahalf: i32 = half as i32;
+    let mut aeps: f32 = eps;
+    let arg_ptrs: [*mut std::ffi::c_void; 8] = [
+        &mut ax as *mut CUdeviceptr as *mut _,
+        &mut aw as *mut CUdeviceptr as *mut _,
+        &mut aang as *mut CUdeviceptr as *mut _,
+        &mut aout as *mut CUdeviceptr as *mut _,
+        &mut ah as *mut i32 as *mut _,
+        &mut ahd as *mut i32 as *mut _,
+        &mut ahalf as *mut i32 as *mut _,
+        &mut aeps as *mut f32 as *mut _,
+    ];
+    // One block per indexer head (grid over heads).
+    kernel.launch((n_head as u32, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError {
+            code: last,
+            message: "cudaGetLastError after launch".into(),
+            context: "gpu_idx_norm_rope_batched",
+        });
+    }
+
+    // Sync D2H = the op's one host wait; drains the stream (todo #33).
+    let mut out = vec![0.0f32; x.len()];
+    ctx.d2h_sync(&dout, &mut out)?;
+    ctx.give(dx);
+    ctx.give(dw);
+    ctx.give(dang);
+    ctx.give(dout);
+    ctx.unstage(sx);
+    ctx.unstage(sw);
+    ctx.unstage(sang);
+    Ok(out)
+}
+
 /// Top-k selection kernel source (parity with `topk`).
 ///
 /// Selection is not arithmetic: it returns `(values, indices)` of the `k`
