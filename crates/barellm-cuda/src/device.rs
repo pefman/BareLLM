@@ -442,6 +442,10 @@ impl Drop for ScratchArena {
 pub struct Pinned {
     ptr: *mut c_void,
     len: usize,
+    /// True allocation capacity — survives borrows for smaller requests so
+    /// `give` can return the slot with its real size (todo #54). `len` is
+    /// the current borrower's staged size; `cap` is what the pool tracks.
+    cap: usize,
     returned: bool,
 }
 
@@ -499,8 +503,8 @@ impl PinnedPool {
     /// Take a staging slot for exactly `bytes`.
     pub fn take(&mut self, bytes: usize) -> Result<Pinned, CudaError> {
         if let Some(idx) = self.free.iter().position(|&(_, cap)| cap >= bytes) {
-            let (ptr, _) = self.free.swap_remove(idx);
-            return Ok(Pinned { ptr, len: bytes, returned: false });
+            let (ptr, cap) = self.free.swap_remove(idx);
+            return Ok(Pinned { ptr, len: bytes, cap, returned: false });
         }
         let mut p: *mut c_void = ptr::null_mut();
         // flags = 0 == cudaHostAllocDefault (cuda_runtime.h:528).
@@ -508,13 +512,17 @@ impl PinnedPool {
             unsafe { cudaHostAlloc(&mut p, bytes, 0) },
             "cudaHostAlloc staging",
         )?;
-        Ok(Pinned { ptr: p, len: bytes, returned: false })
+        Ok(Pinned { ptr: p, len: bytes, cap: bytes, returned: false })
     }
 
-    /// Return a slot for reuse (no `cudaFreeHost`).
+    /// Return a slot for reuse (no `cudaFreeHost`). Re-adds the slot with
+    /// its TRUE capacity (`p.cap`), not the borrower's staged size — a
+    /// slot lent out for a smaller request must not be recorded as smaller
+    /// (todo #54: that downgrade leaked one pinned buffer per mixed-size
+    /// cycle, the GPU host-RAM balloon).
     pub fn give(&mut self, mut p: Pinned) {
         p.returned = true; // disarm Drop's cudaFreeHost
-        self.free.push((p.ptr, p.len));
+        self.free.push((p.ptr, p.cap));
     }
 }
 
@@ -678,5 +686,56 @@ impl ExecCtx {
             },
             "cudaMemcpy D2H",
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression (GPU host-RAM balloon, todo #54): a `PinnedPool` slot
+    /// lent out for a SMALLER request must come back with its TRUE
+    /// capacity, not the borrower's request size.
+    ///
+    /// Before the fix, `Pinned.len` held the *requested* byte count and
+    /// `give` re-added `(ptr, p.len)` — so a 64 KiB slot borrowed for a
+    /// 4 KiB request returned recorded as 4 KiB. The next 64 KiB request
+    /// then found no slot with `cap >= 64 KiB` and `cudaHostAlloc`'d a
+    /// fresh buffer: the old one stayed pinned but invisible to large
+    /// requests. Capacity could only degrade, never recover, so every
+    /// mixed-size cycle leaked one pinned buffer — the ~1.2 GiB/s
+    /// shmem-mmap balloon observed during GPU decode (the driver backs
+    /// `cudaHostAlloc` with `MAP_SHARED|MAP_ANONYMOUS` mappings, visible
+    /// in `/proc/PID/maps` as `/dev/zero (deleted)`).
+    ///
+    /// `ScratchArena` (device side) always tracked true `cap`; this test
+    /// pins the same invariant for the host side. Skipped (without
+    /// initializing a context) if no CUDA device is visible.
+    #[test]
+    fn pinned_pool_preserves_capacity_across_borrows() {
+        if Cuda::init().is_err() {
+            eprintln!("skipped: no usable CUDA device");
+            return;
+        }
+        let mut pool = PinnedPool::new();
+        let big = pool.take(64 * 1024).unwrap();
+        let big_ptr = big.ptr();
+        pool.give(big);
+
+        // Borrow the same slot for a smaller request (first fit).
+        let small = pool.take(4 * 1024).unwrap();
+        assert_eq!(small.ptr(), big_ptr, "first-fit should borrow the free slot");
+        assert_eq!(small.len(), 4 * 1024, "staged len is the requested size");
+        pool.give(small);
+
+        // The slot must come back with its TRUE capacity: a 64 KiB
+        // request has to reuse it, not allocate a second buffer.
+        let big2 = pool.take(64 * 1024).unwrap();
+        assert_eq!(
+            big2.ptr(), big_ptr,
+            "capacity was downgraded by the small borrow — the pool would \
+             cudaHostAlloc a fresh buffer on every large request"
+        );
+        pool.give(big2);
     }
 }
