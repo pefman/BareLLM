@@ -168,7 +168,14 @@ pub struct MemoryPlan {
     pub ngram: Placement,
     pub vram_expert_slots: u64,
     pub ram_expert_slots: u64,
+    /// Bytes per VRAM cache slot (`Workload::expert_bytes` — the dequant
+    /// format the kernels consume).
     pub expert_bytes: u64,
+    /// Bytes per RAM tier slot — the tier's storage format
+    /// (`Workload::ram_expert_bytes`, falling back to `expert_bytes`).
+    /// `ram_expert_slots × this` is the tier footprint; Display annotates
+    /// each slot count with its own tier's size.
+    pub ram_expert_bytes: u64,
     pub max_context_tokens: u64,
     pub nvme_bytes_per_sec: u64,
     pub reserve_vram_bytes: u64,
@@ -225,7 +232,7 @@ impl std::fmt::Display for MemoryPlan {
              usable vram {}, usable ram {}\n  \
              trunk: {}\n  \
              n-gram: {}\n  \
-             experts: {} VRAM slots, {} RAM slots ({} each)\n  \
+             experts: {} VRAM slots ({} each), {} RAM slots ({} each)\n  \
              max context: {} tokens",
             fmt_gib(self.reserve_vram_bytes),
             fmt_gib(self.usable_vram_bytes),
@@ -233,8 +240,9 @@ impl std::fmt::Display for MemoryPlan {
             self.trunk,
             self.ngram,
             self.vram_expert_slots,
-            self.ram_expert_slots,
             fmt_mib(self.expert_bytes),
+            self.ram_expert_slots,
+            fmt_mib(self.ram_expert_bytes),
             self.max_context_tokens,
         )
     }
@@ -415,6 +423,7 @@ pub fn plan(input: &PlanInput<'_>) -> Result<MemoryPlan, BudgetError> {
         vram_expert_slots,
         ram_expert_slots,
         expert_bytes: w.expert_bytes,
+        ram_expert_bytes: tier_bytes,
         max_context_tokens,
         nvme_bytes_per_sec: input.machine.nvme_bytes_per_sec,
         reserve_vram_bytes: input.reserve_vram_bytes,
@@ -706,6 +715,22 @@ mod tests {
             ram_expert_slots_override: over,
         })
         .expect("floor passes")
+    }
+
+    #[test]
+    fn plan_display_annotates_each_slot_count_with_its_tiers_size() {
+        // The RAM tier stores experts in its own format (`ram_expert_bytes`,
+        // NVFP4-packed today) while the VRAM cache uses `expert_bytes`
+        // (dequant f32). Display must annotate each slot count with ITS
+        // tier's size — printing one size for both implied e.g. "10240 RAM
+        // slots (12.0 MiB each)" = a phantom 120 GiB tier.
+        let mut w = workload();
+        w.expert_bytes = 12 * 1024 * 1024; // VRAM cache format
+        w.ram_expert_bytes = 2 * 1024 * 1024; // RAM tier format
+        let plan = run_gpu(&above_floor(), &w, 0, None);
+        let s = plan.to_string();
+        assert!(s.contains("VRAM slots (12.0 MiB each)"), "{s}");
+        assert!(s.contains("RAM slots (2.0 MiB each)"), "{s}");
     }
 
     #[test]
