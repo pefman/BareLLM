@@ -868,9 +868,7 @@ extern "C" __global__ void gdn_decode_step(
 
     // 1. decay: whole-matrix scalar multiply exp(g[h]).
     float eg = expf(g[h]);
-    for (int s = 0; s < hd2; ++s) {
-        state[s_base + s] *= eg;
-    }
+    for (int s = threadIdx.x; s < hd2; s += blockDim.x) state[s_base + s] *= eg;
     __syncthreads();
 
     __shared__ float delta_sh[256]; // head_dim <= 256 in this model (hd=128).
