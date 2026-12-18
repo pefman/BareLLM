@@ -21,23 +21,50 @@
 //! `w = 2·sigmoid(inject)`; `out(d,s,t) = residual(d,s,t) + block(d,t)·w(s,t)`.
 
 use crate::device::CudaError;
-use crate::kernels::{Kernel, gpu_matmul_f32, gpu_rms_norm_col3d, gpu_sigmoid, gpu_silu};
+use crate::kernels::{Kernel, gpu_matmul_f32, gpu_matmul_f32_dev, gpu_rms_norm_col3d, gpu_sigmoid, gpu_silu};
+use crate::sys::CUdeviceptr;
+
+/// A weight operand's residence for a GPU op: a host slice (uploaded per
+/// call — the streaming path) or a device-resident matrix read in place
+/// (todo #32 weight residency, [`crate::weights`]). `Dev` carries the
+/// row-major shape explicitly because a raw device pointer has no length —
+/// mirrors [`ExpertDev`](crate::moe_forward::ExpertDev). Both variants run
+/// the SAME kernel with the SAME operand bytes, so the residence choice does
+/// not perturb the arithmetic (T1).
+#[derive(Debug, Clone, Copy)]
+pub enum WeightSrc<'a> {
+    /// Host slice; the wrapper allocates + uploads it per call.
+    Host(&'a [f32]),
+    /// Device-resident matrix (`rows × cols` row-major); read in place.
+    Dev {
+        /// Device pointer to `rows * cols` contiguous f32.
+        ptr: CUdeviceptr,
+        /// Row count.
+        rows: usize,
+        /// Column count.
+        cols: usize,
+    },
+}
 
 /// The `HcMlp` weight set for a GPU `hc_mix`, mirroring
 /// [`barellm_core::ops::hyperconn::HcMlp`] (exactly one of `w_down` /
-/// `w_down_inject` must be `Some`). Held as borrowed slices so the decode
-/// driver can pull them straight from a [`BlockWeights`](barellm_gguf::BlockWeights).
+/// `w_down_inject` must be `Some`). The matrix operands are [`WeightSrc`]
+/// (host slice or VRAM-resident, todo #32); the decode driver pulls them
+/// straight from a [`BlockWeights`](barellm_core::model::loader::BlockWeights)
+/// or its resident counterpart.
 pub struct HcMlpGpu<'a> {
-    /// `[hc_dim]` norm weight (1+w pre-baked, as stored).
+    /// `[hc_dim]` norm weight (1+w pre-baked, as stored). Always a host
+    /// slice: the rms_norm_col3d kernel has no resident variant and the
+    /// tensor is tiny (`hc_dim` f32).
     pub w_norm: &'a [f32],
     /// `[hc_dim, hc_lr]` (row-major `[hc_dim × hc_lr]`) up-projection.
-    pub w_up: &'a [f32],
+    pub w_up: WeightSrc<'a>,
     /// Optional `[hc_lr, hc_dim]` down-projection (fused path: `None`).
-    pub w_down: Option<&'a [f32]>,
+    pub w_down: Option<WeightSrc<'a>>,
     /// Optional `[hc, hc_dim]` unfused inject (fused path: `None`).
-    pub w_inject: Option<&'a [f32]>,
+    pub w_inject: Option<WeightSrc<'a>>,
     /// Optional `[(hc_lr + hc), hc_dim]` fused down+inject (unfused path: `None`).
-    pub w_down_inject: Option<&'a [f32]>,
+    pub w_down_inject: Option<WeightSrc<'a>>,
 }
 
 /// Output of a GPU `hc_mix`, mirroring
@@ -78,19 +105,34 @@ pub fn gpu_hc_mix(
         mlp.w_down.is_some() ^ mlp.w_down_inject.is_some(),
         "gpu_hc_mix: exactly one of w_down / w_down_inject"
     );
-    let hc_lr = mlp.w_up.len() / hc_dim;
+    // hc_lr = the up-projection's column count: the host slice length, or the
+    // resident shape captured at upload time (todo #32).
+    let hc_lr = match mlp.w_up {
+        WeightSrc::Host(h) => h.len() / hc_dim,
+        WeightSrc::Dev { cols, .. } => cols,
+    };
     assert!(hc_lr > 0, "gpu_hc_mix: hc_lr must be > 0");
     let bd = kernels.block_dim;
     let inv = 1.0f32 / hc as f32;
 
-    // 1. xn = rms_norm_col3d(x, w_norm).
+    // 1. xn = rms_norm_col3d(x, w_norm). (w_norm is always a host slice —
+    //    tiny tensor, no resident variant.)
     let xn = gpu_rms_norm_col3d(&kernels.rms_norm_col3d, x, mlp.w_norm, dim, hc, nt, eps, bd)?;
 
-    // 2. down / inject projection + scale + split.
+    // 2. down / inject projection + scale + split. Resident weights read in
+    //    place (todo #32); host slices are uploaded per call. Same kernel,
+    //    same operand bytes either way.
     let mut lo = vec![0.0f32; hc_lr * nt];
     let mut inject = None;
     if let Some(w_di) = mlp.w_down_inject {
-        let mut li = gpu_matmul_f32(&kernels.matmul, w_di, hc_lr + hc, hc_dim, &xn, nt, bd)?;
+        let mut li = match w_di {
+            WeightSrc::Host(h) => {
+                gpu_matmul_f32(&kernels.matmul, h, hc_lr + hc, hc_dim, &xn, nt, bd)?
+            }
+            WeightSrc::Dev { ptr, rows, cols } => {
+                gpu_matmul_f32_dev(&kernels.matmul, ptr, rows, cols, &xn, nt, bd)?
+            }
+        };
         for v in li.iter_mut() {
             *v *= inv;
         }
@@ -100,7 +142,12 @@ pub fn gpu_hc_mix(
         inject = Some(inj);
     } else {
         let w_down = mlp.w_down.unwrap();
-        let mut l = gpu_matmul_f32(&kernels.matmul, w_down, hc_lr, hc_dim, &xn, nt, bd)?;
+        let mut l = match w_down {
+            WeightSrc::Host(h) => gpu_matmul_f32(&kernels.matmul, h, hc_lr, hc_dim, &xn, nt, bd)?,
+            WeightSrc::Dev { ptr, rows, cols } => {
+                gpu_matmul_f32_dev(&kernels.matmul, ptr, rows, cols, &xn, nt, bd)?
+            }
+        };
         for v in l.iter_mut() {
             *v *= inv;
         }
@@ -109,7 +156,12 @@ pub fn gpu_hc_mix(
 
     // 3. lo2 = silu(lo); gate = matmul(w_up, lo2); gated = xn·sigmoid(gate).
     let lo2 = gpu_silu(&kernels.silu, &lo, bd)?;
-    let gate = gpu_matmul_f32(&kernels.matmul, mlp.w_up, hc_dim, hc_lr, &lo2, nt, bd)?;
+    let gate = match mlp.w_up {
+        WeightSrc::Host(h) => gpu_matmul_f32(&kernels.matmul, h, hc_dim, hc_lr, &lo2, nt, bd)?,
+        WeightSrc::Dev { ptr, rows, cols } => {
+            gpu_matmul_f32_dev(&kernels.matmul, ptr, rows, cols, &lo2, nt, bd)?
+        }
+    };
     let gate_sig = gpu_sigmoid(&kernels.sigmoid, &gate, bd)?;
     let mut gated = vec![0.0f32; hc_dim * nt];
     for i in 0..hc_dim * nt {
@@ -131,7 +183,12 @@ pub fn gpu_hc_mix(
     // Unfused inject: lora_mm(w_inject, xn)·inv.
     if inject.is_none() {
         if let Some(w_inj) = mlp.w_inject {
-            let mut inj = gpu_matmul_f32(&kernels.matmul, w_inj, hc, hc_dim, &xn, nt, bd)?;
+            let mut inj = match w_inj {
+                WeightSrc::Host(h) => gpu_matmul_f32(&kernels.matmul, h, hc, hc_dim, &xn, nt, bd)?,
+                WeightSrc::Dev { ptr, rows, cols } => {
+                    gpu_matmul_f32_dev(&kernels.matmul, ptr, rows, cols, &xn, nt, bd)?
+                }
+            };
             for v in inj.iter_mut() {
                 *v *= inv;
             }
@@ -295,9 +352,9 @@ mod tests {
 
         let mlp_gpu = HcMlpGpu {
             w_norm: &w_norm,
-            w_up: &w_up,
-            w_down: Some(&w_down),
-            w_inject: Some(&w_inject),
+            w_up: WeightSrc::Host(&w_up),
+            w_down: Some(WeightSrc::Host(&w_down)),
+            w_inject: Some(WeightSrc::Host(&w_inject)),
             w_down_inject: None,
         };
         let gpu = gpu_hc_mix(&kernels, &x, &mlp_gpu, dim, hc, nt, eps).expect("gpu hc_mix");

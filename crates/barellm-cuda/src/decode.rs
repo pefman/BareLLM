@@ -18,13 +18,14 @@
 // - crates/barellm-core/src/model/graph.rs (decode_token, gdn_block, qsa_block)
 // - qwen4exp.cpp:452–584, 676–720, 814–946, 1013–1090 (block + graph)
 
-use crate::composites::{HcMixKernels, HcMlpGpu, gpu_hc_combine, gpu_hc_mix};
+use crate::composites::{HcMixKernels, HcMlpGpu, WeightSrc, gpu_hc_combine, gpu_hc_mix};
 use crate::kernels::{
     Kernel, gpu_apply_rotary, gpu_attention_sel, gpu_gdn_decode_step, gpu_gdn_l2_norm,
-    gpu_matvec_f32, gpu_rmsnorm_1pw, gpu_rmsnorm_plain, gpu_sigmoid, gpu_silu, gpu_softplus,
-    gpu_ssm_conv_decode_step,
+    gpu_matvec_f32, gpu_matvec_f32_dev, gpu_rmsnorm_1pw, gpu_rmsnorm_plain, gpu_sigmoid, gpu_silu,
+    gpu_softplus, gpu_ssm_conv_decode_step,
 };
 use crate::moe_forward::{Expert, MoeKernels, moe_forward_gpu, moe_forward_gpu_dev};
+use crate::weights::{ResidencyState, ResolvedMat, ResidentBlockRefs};
 use barellm_core::model::graph::{DecodeState, GdnLayerState, GraphError, QsaLayerState};
 use barellm_core::model::loader::{BlockWeights, ModelConfig, PleConfig, PleRowSource, TopWeights};
 use barellm_core::ops::{
@@ -33,6 +34,7 @@ use barellm_core::ops::{
     qsa::{build_sel_mask, indexer_scores, pool_new_keys, split_wq_heads},
     rope::mrope_angles,
 };
+use std::cell::RefCell;
 
 /// Errors specific to the GPU decode mirror.
 #[derive(Debug)]
@@ -132,6 +134,12 @@ pub struct DecodeGpu {
     pub moe: MoeKernels,
     pub hc_mix: HcMixKernels,
     pub block_dim: u32,
+    /// GPU weight residency (todo #32): the resident top/block weight set, or
+    /// the streaming fallback (todo #32 / Ruling 4). `RefCell` because
+    /// `decode_token_gpu` takes `&DecodeGpu` and initializes/uploads lazily
+    /// (decode is single-threaded; the kernel fields above are already
+    /// non-`Send`/`Sync` raw-pointer wrappers).
+    pub weights: RefCell<ResidencyState>,
 }
 
 impl DecodeGpu {
@@ -157,8 +165,49 @@ impl DecodeGpu {
             moe: MoeKernels::new(arch, block_dim)?,
             hc_mix: HcMixKernels::new(arch, block_dim)?,
             block_dim,
+            // Residency initializes lazily on the first decode token
+            // (`decode_token_gpu` → `ResidencyState::sync_model`).
+            weights: RefCell::new(ResidencyState::Idle),
         })
     }
+}
+
+/// Weight residence for one tensor (todo #32): the VRAM-resident device
+/// matrix when the weight set is resident, else the host slice (the wrapper
+/// uploads it per call — the streaming path). Both variants run the same
+/// kernel on the same operand bytes (T1 bit-exact).
+fn weight_src<'a>(host: &'a [f32], res: Option<ResolvedMat>) -> WeightSrc<'a> {
+    match res {
+        Some(r) => WeightSrc::Dev {
+            ptr: r.ptr,
+            rows: r.rows,
+            cols: r.cols,
+        },
+        None => WeightSrc::Host(host),
+    }
+}
+
+/// matvec with the weight taken from VRAM residency when available (todo
+/// #32), else from a host slice (per-call upload). Same kernel + operand
+/// bytes either way — residence does not perturb the arithmetic.
+fn matvec_w(
+    gpu: &DecodeGpu,
+    res: Option<ResolvedMat>,
+    host: &[f32],
+    m: usize,
+    k: usize,
+    x: &[f32],
+    bd: u32,
+) -> Result<Vec<f32>> {
+    let out = match res {
+        Some(r) => {
+            assert_eq!(r.rows, m, "resident matvec: rows");
+            assert_eq!(r.cols, k, "resident matvec: cols");
+            gpu_matvec_f32_dev(&gpu.matvec, r.ptr, m, k, x, bd)
+        }
+        None => gpu_matvec_f32(&gpu.matvec, host, m, k, x, bd),
+    };
+    out.map_err(DecodeError::from)
 }
 
 /// GPU mirror of `decode_token`. Returns the output logits `[vocab_size]`.
@@ -186,6 +235,14 @@ where
     let hc = cfg.hc_count;
     let nt = 1;
     let bd = gpu.block_dim;
+
+    // ---- Weight residency (todo #32) ----
+    // Sync the resident weight set to this model: the first call uploads the
+    // top weights (subject to the Ruling 4 free-VRAM sizing check), a model
+    // change re-initializes. On the streaming fallback every resident lookup
+    // below is `None` and the wrappers upload per call (the pre-todo-#32
+    // path). Residency never fails the decode — it degrades instead.
+    gpu.weights.borrow_mut().sync_model(cfg, top);
 
     // Token embedding.
     let emb_start = token as usize * dim;
@@ -257,16 +314,26 @@ where
             state.roll_ple_window(token);
         }
 
+        // ---- Weight residency (todo #32) ----
+        // This block's resident weights: uploaded once on first sight of
+        // `bid` (weights are immutable during the run), or `None` when
+        // streaming. An owned Copy bundle — no borrow of the residency state
+        // escapes into the loop body.
+        let bw = gpu.weights.borrow_mut().ensure_block(bid, &blk, cfg);
+
         // ---- Attention mix (hc_mix) ----
         let attn_mix = gpu_hc_mix(
             &gpu.hc_mix,
             &res_hc,
             &HcMlpGpu {
                 w_norm: &blk.hc_attn_norm,
-                w_up: &blk.hc_attn_up,
+                w_up: weight_src(&blk.hc_attn_up, bw.map(|b| b.hc_attn_up)),
                 w_down: None,
                 w_inject: None,
-                w_down_inject: Some(&blk.hc_attn_down_inject),
+                w_down_inject: Some(weight_src(
+                    &blk.hc_attn_down_inject,
+                    bw.map(|b| b.hc_attn_down_inject),
+                )),
             },
             dim,
             hc,
@@ -279,12 +346,12 @@ where
 
         if cfg.layer_is_linear(bid) {
             gdn_block_gpu(
-                gpu, cfg, &blk, &cur, t, &mut block_out, &mut state.gdn[lin_idx], bd,
+                gpu, cfg, &blk, bw, &cur, t, &mut block_out, &mut state.gdn[lin_idx], bd,
             )?;
             lin_idx += 1;
         } else if cfg.layer_is_full_attention(bid) {
             qsa_block_gpu(
-                gpu, cfg, &blk, bid, &cur, mrope_pos, t, &state.inv_freq,
+                gpu, cfg, &blk, bid, bw, &cur, mrope_pos, t, &state.inv_freq,
                 &mut block_out, &mut state.qsa[fa_idx], bd,
             )?;
             fa_idx += 1;
@@ -316,10 +383,13 @@ where
             &res_hc,
             &HcMlpGpu {
                 w_norm: &blk.hc_ffn_norm,
-                w_up: &blk.hc_ffn_up,
+                w_up: weight_src(&blk.hc_ffn_up, bw.map(|b| b.hc_ffn_up)),
                 w_down: None,
                 w_inject: None,
-                w_down_inject: Some(&blk.hc_ffn_down_inject),
+                w_down_inject: Some(weight_src(
+                    &blk.hc_ffn_down_inject,
+                    bw.map(|b| b.hc_ffn_down_inject),
+                )),
             },
             dim,
             hc,
@@ -329,8 +399,9 @@ where
 
         // ---- MoE FFN ----
         // Router logits: matvec(ffn_gate_inp [n_experts][dim], ffn_mix.mixed).
-        let logits_router = gpu_matvec_f32(
-            &gpu.matvec,
+        let logits_router = matvec_w(
+            gpu,
+            bw.map(|b| b.ffn_gate_inp),
             &blk.ffn_gate_inp,
             cfg.n_experts,
             dim,
@@ -432,14 +503,18 @@ where
     }
 
     // ---- Head mix (no hc_combine after this) ----
+    // Resident top weights (todo #32): fetched here, after the trunk loop, so
+    // a mid-loop residency degradation cannot leave a dangling device pointer
+    // — on degradation this is `None` and the host path uploads per call.
+    let top_res = gpu.weights.borrow().top();
     let head_start = std::time::Instant::now();
     let head_mix = gpu_hc_mix(
         &gpu.hc_mix,
         &res_hc,
         &HcMlpGpu {
             w_norm: &top.out_hc_norm,
-            w_up: &top.out_hc_up,
-            w_down: Some(&top.out_hc_down),
+            w_up: weight_src(&top.out_hc_up, top_res.map(|t| t.out_hc_up)),
+            w_down: Some(weight_src(&top.out_hc_down, top_res.map(|t| t.out_hc_down))),
             w_inject: None,
             w_down_inject: None,
         },
@@ -460,8 +535,15 @@ where
     }
 
     // ---- Output logits ----
-    let logits =
-        gpu_matvec_f32(&gpu.matvec, &top.output, top.vocab_size, dim, &head_mix.mixed, bd)?;
+    let logits = matvec_w(
+        gpu,
+        top_res.map(|t| t.output),
+        &top.output,
+        top.vocab_size,
+        dim,
+        &head_mix.mixed,
+        bd,
+    )?;
 
     // DEBUG: Print top 3 logits
     if std::env::var("BARELLM_DEBUG").is_ok() {
@@ -474,12 +556,14 @@ where
     Ok(logits)
 }
 
-/// GDN block GPU mirror (see graph.rs::gdn_block).
+/// GDN block GPU mirror (see graph.rs::gdn_block). `bw` carries this block's
+/// VRAM-resident weights (todo #32) or `None` when streaming.
 #[allow(clippy::too_many_arguments)]
 fn gdn_block_gpu(
     gpu: &DecodeGpu,
     cfg: &ModelConfig,
     blk: &BlockWeights,
+    bw: Option<ResidentBlockRefs>,
     x: &[f32],
     _t: usize,
     out: &mut [f32],
@@ -488,9 +572,11 @@ fn gdn_block_gpu(
 ) -> Result<()> {
     let dim = cfg.n_embd;
 
-    // qkvz = matvec(attn_qkv_gate, x).
-    let qkvz = gpu_matvec_f32(
-        &gpu.matvec,
+    // qkvz = matvec(attn_qkv_gate, x). Resident weight read in place (todo
+    // #32), else host slice uploaded per call.
+    let qkvz = matvec_w(
+        gpu,
+        bw.and_then(|b| b.attn_qkv_gate),
         blk.attn_qkv_gate.as_ref().unwrap(),
         12288,
         dim,
@@ -501,8 +587,9 @@ fn gdn_block_gpu(
     let z = &qkvz[8192..12288];
 
     // beta_alpha = matvec(ssm_beta_alpha, x).
-    let beta_alpha = gpu_matvec_f32(
-        &gpu.matvec,
+    let beta_alpha = matvec_w(
+        gpu,
+        bw.and_then(|b| b.ssm_beta_alpha),
         blk.ssm_beta_alpha.as_ref().unwrap(),
         64,
         dim,
@@ -596,8 +683,9 @@ fn gdn_block_gpu(
     }
 
     // Output projection.
-    let proj = gpu_matvec_f32(
-        &gpu.matvec,
+    let proj = matvec_w(
+        gpu,
+        bw.and_then(|b| b.ssm_out),
         blk.ssm_out.as_ref().unwrap(),
         dim,
         4096,
@@ -609,13 +697,15 @@ fn gdn_block_gpu(
     Ok(())
 }
 
-/// QSA block GPU mirror (see graph.rs::qsa_block).
+/// QSA block GPU mirror (see graph.rs::qsa_block). `bw` carries this block's
+/// VRAM-resident weights (todo #32) or `None` when streaming.
 #[allow(clippy::too_many_arguments)]
 fn qsa_block_gpu(
     gpu: &DecodeGpu,
     cfg: &ModelConfig,
     blk: &BlockWeights,
     bid: usize,
+    bw: Option<ResidentBlockRefs>,
     cur: &[f32],
     mrope_pos: [i32; 3],
     t: usize,
@@ -639,8 +729,9 @@ fn qsa_block_gpu(
     let n_top_pool_cap = cfg.indexer_top_k / kpool;
 
     // ---- Indexer key path ----
-    let k_raw = gpu_matvec_f32(
-        &gpu.matvec,
+    let k_raw = matvec_w(
+        gpu,
+        bw.and_then(|b| b.index_k),
         blk.index_k.as_ref().unwrap(),
         idx_dim,
         dim,
@@ -677,8 +768,9 @@ fn qsa_block_gpu(
     let n_pool = state.n_pool;
 
     // ---- Query path + score ----
-    let q_idx_full = gpu_matvec_f32(
-        &gpu.matvec,
+    let q_idx_full = matvec_w(
+        gpu,
+        bw.and_then(|b| b.index_q),
         blk.index_q.as_ref().unwrap(),
         n_idx_h * idx_dim,
         dim,
@@ -732,8 +824,9 @@ fn qsa_block_gpu(
     );
 
     // ---- Q / K / V attention path ----
-    let q_full = gpu_matvec_f32(
-        &gpu.matvec,
+    let q_full = matvec_w(
+        gpu,
+        bw.and_then(|b| b.attn_q),
         blk.attn_q.as_ref().unwrap(),
         n_head * 2 * head_dim,
         dim,
@@ -760,8 +853,9 @@ fn qsa_block_gpu(
     }
 
     // K: project, per-head norm + rope, cache.
-    let k_full = gpu_matvec_f32(
-        &gpu.matvec,
+    let k_full = matvec_w(
+        gpu,
+        bw.and_then(|b| b.attn_k),
         blk.attn_k.as_ref().unwrap(),
         n_head_kv * head_dim,
         dim,
@@ -783,8 +877,9 @@ fn qsa_block_gpu(
     state.k_cache.extend_from_slice(&k_normed);
 
     // V: project raw, cache.
-    let v_cur = gpu_matvec_f32(
-        &gpu.matvec,
+    let v_cur = matvec_w(
+        gpu,
+        bw.and_then(|b| b.attn_v),
         blk.attn_v.as_ref().unwrap(),
         n_head_kv * head_dim,
         dim,
@@ -816,8 +911,9 @@ fn qsa_block_gpu(
     }
 
     // Output projection.
-    let proj = gpu_matvec_f32(
-        &gpu.matvec,
+    let proj = matvec_w(
+        gpu,
+        bw.and_then(|b| b.attn_output),
         blk.attn_output.as_ref().unwrap(),
         dim,
         n_head * head_dim,

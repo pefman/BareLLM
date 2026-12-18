@@ -1,0 +1,717 @@
+//! VRAM weight residency for the GPU decode mirror (todo #32, plan task 2.4).
+//!
+//! PERFORMANCE_AUDIT A2: the GPU decode path re-uploaded every weight matrix
+//! over PCIe per token — `TopWeights.output` ([248320×2048] f32 ≈ 1.9 GiB)
+//! plus ~6.6 GB of block weights — ≈ 8.5 GB of H2D traffic per token, paid as
+//! a per-call `cudaMalloc` + sync copy + `cudaFree` inside the `gpu_*`
+//! wrappers (`kernels.rs` `gpu_matvec_f32` et al.).
+//!
+//! This module keeps those weights resident instead: the top weights are
+//! uploaded once per model, each trunk block's weights once on first sight of
+//! its `bid`. Weights are immutable during a run (the same fixed file bytes
+//! are re-read identically per token), so "upload exactly when the data
+//! changes" reduces to those two triggers. Kernels then read the resident
+//! bytes in place via the `gpu_*_dev` wrappers (the `gpu_matvec_f32_dev`
+//! pattern, `kernels.rs:603-649`) — same kernel source, same operand bytes,
+//! different residence: T1 bit-exact (`moe_forward.rs:154-163` proves
+//! residence does not perturb the arithmetic; the dev-matvec parity test at
+//! `kernels.rs` pins it byte-for-byte).
+//!
+//! ## Sizing / fallback (Ruling 4)
+//!
+//! The dev box is an RTX 5080 16 GB; the target is a 5090 32 GB. The resident
+//! set (~8.1 GiB for the verified Qwen4-35B-A3B shape; see
+//! `resident_bytes`) is sized against the runtime free VRAM
+//! (`cudaMemGetInfo`): residency engages only when the set fits in *half* the
+//! free VRAM, leaving the other half for the expert cache (which grows toward
+//! the capacity `main.rs` sized from startup-free VRAM), activations, and
+//! fragmentation. When it does not fit — or the free-VRAM query or any
+//! allocation/upload fails — the state degrades to `Streaming` (per-call
+//! uploads, the pre-todo-#32 behavior) with a one-line notice, and never
+//! fails the decode. The half-free rule keeps the 16 GB dev card on the
+//! streaming path under default expert sizing (there the expert cache alone
+//! can grow to ~14 GiB); the parity test's small model engages residency on
+//! any GPU.
+//!
+//! ## Determinism (T1)
+//!
+//! Nothing here touches arithmetic: host f32 bytes are copied to the device
+//! verbatim (`cudaMemcpy` H2D is an exact byte copy), the same kernel sources
+//! run with the same operand values, and the ascending-k accumulation order
+//! is untouched. No kernel string is modified by this module.
+//!
+//! ## Not resident (deliberately)
+//!
+//! Tiny tensors stay on the per-call upload path — the bandwidth saved is
+//! negligible and the wrappers have no dev variants: hc-mix norm gammas
+//! (`hc_*_norm`, `out_hc_norm`, 32 KiB each), `ssm_norm` (512 B × 32 calls),
+//! `attn_q/k_norm`, `index_q/k_norm`, `ssm_conv1d` (131 KiB), `ssm_a` /
+//! `ssm_dt_bias` (host-side elementwise). `token_embd` never touches the GPU
+//! (the embedding gather is host-side). Routed experts are owned by the
+//! `ExpertProvider`'s own VRAM cache, not here.
+
+use std::collections::HashMap;
+
+use barellm_core::model::loader::{BlockWeights, ModelConfig, TopWeights};
+use barellm_core::model::qwen4::{GDN_CONV_DIM, GDN_VALUE_DIM};
+
+use crate::device::{Cuda, CudaError, DeviceBuf};
+use crate::sys::CUdeviceptr;
+
+/// A resident weight matrix: device pointer + row-major shape. Carried
+/// explicitly because a raw device pointer has no length (mirrors
+/// [`ExpertDev`](crate::moe_forward::ExpertDev)).
+#[derive(Debug, Clone, Copy)]
+pub struct ResolvedMat {
+    /// Device pointer to `rows * cols` contiguous f32.
+    pub ptr: CUdeviceptr,
+    /// Row count.
+    pub rows: usize,
+    /// Column count.
+    pub cols: usize,
+}
+
+/// Copyable bundle of the resident top weights (todo #32): what
+/// [`ResidencyState::top`](ResidencyState::top) hands the decode mirror per
+/// token. Owned + Copy, so no borrow of the residency state escapes.
+#[derive(Debug, Clone, Copy)]
+pub struct ResidentTopRefs {
+    /// `output.weight` `[vocab_size × n_embd]` — the logits matvec.
+    pub output: ResolvedMat,
+    /// `output_hc_up.weight` `[hc_dim × hc_lr]`.
+    pub out_hc_up: ResolvedMat,
+    /// `output_hc_down.weight` `[hc_lr × hc_dim]`.
+    pub out_hc_down: ResolvedMat,
+}
+
+/// Copyable bundle of one trunk block's resident weights (todo #32): what
+/// [`ResidencyState::ensure_block`](ResidencyState::ensure_block) hands the
+/// decode mirror. Family extras are `Option` (present exactly for the block's
+/// family — an upload that misses one degrades the whole set to streaming).
+/// Owned + Copy, so no borrow of the residency state escapes.
+#[derive(Debug, Clone, Copy)]
+pub struct ResidentBlockRefs {
+    /// Attention-mix up projection (matmul operand).
+    pub hc_attn_up: ResolvedMat,
+    /// Attention-mix fused down+inject (matmul operand).
+    pub hc_attn_down_inject: ResolvedMat,
+    /// FFN-mix up projection (matmul operand).
+    pub hc_ffn_up: ResolvedMat,
+    /// FFN-mix fused down+inject (matmul operand).
+    pub hc_ffn_down_inject: ResolvedMat,
+    /// Router gate (matvec operand).
+    pub ffn_gate_inp: ResolvedMat,
+    /// GDN qkv+z gate (matvec operand; linear layers only).
+    pub attn_qkv_gate: Option<ResolvedMat>,
+    /// GDN beta+alpha gate (matvec operand; linear layers only).
+    pub ssm_beta_alpha: Option<ResolvedMat>,
+    /// GDN output projection (matvec operand; linear layers only).
+    pub ssm_out: Option<ResolvedMat>,
+    /// QSA query projection (matvec operand; full-attention layers only).
+    pub attn_q: Option<ResolvedMat>,
+    /// QSA key projection (matvec operand; full-attention layers only).
+    pub attn_k: Option<ResolvedMat>,
+    /// QSA value projection (matvec operand; full-attention layers only).
+    pub attn_v: Option<ResolvedMat>,
+    /// QSA output projection (matvec operand; full-attention layers only).
+    pub attn_output: Option<ResolvedMat>,
+    /// Indexer query projection (matvec operand; full-attention layers only).
+    pub index_q: Option<ResolvedMat>,
+    /// Indexer key projection (matvec operand; full-attention layers only).
+    pub index_k: Option<ResolvedMat>,
+}
+
+/// One uploaded weight matrix (device buffer + shape).
+struct Mat {
+    buf: DeviceBuf<f32>,
+    rows: usize,
+    cols: usize,
+}
+
+impl Mat {
+    /// Allocate + upload `src` as a `[rows × cols]` row-major matrix. The
+    /// shape is asserted against the slice length: a mismatch is a wiring bug
+    /// (the decode call sites pass the same shapes), caught here at upload
+    /// time rather than silently mis-reading bytes in a kernel.
+    fn upload(name: &str, src: &[f32], rows: usize, cols: usize) -> Result<Mat, CudaError> {
+        let want = rows
+            .checked_mul(cols)
+            .ok_or_else(|| shape_err(name, "row×col overflow"))?;
+        if src.len() != want {
+            return Err(shape_err(
+                name,
+                &format!("length {} != {}×{}", src.len(), rows, cols),
+            ));
+        }
+        let buf = DeviceBuf::new(src.len())?;
+        buf.upload(src)?;
+        Ok(Mat { buf, rows, cols })
+    }
+
+    fn resolved(&self) -> ResolvedMat {
+        ResolvedMat {
+            ptr: self.buf.as_ptr(),
+            rows: self.rows,
+            cols: self.cols,
+        }
+    }
+}
+
+fn shape_err(name: &str, detail: &str) -> CudaError {
+    CudaError {
+        code: -1,
+        message: format!("{name}: {detail}"),
+        context: "weights::Mat::upload",
+    }
+}
+
+/// The model's top weights, resident in VRAM (uploaded once per model).
+pub struct ResidentTop {
+    /// `output.weight` `[vocab_size × n_embd]` — the logits matvec.
+    output: Mat,
+    /// `output_hc_up.weight` `[hc_dim × hc_lr]`.
+    out_hc_up: Mat,
+    /// `output_hc_down.weight` `[hc_lr × hc_dim]`.
+    out_hc_down: Mat,
+}
+
+impl ResidentTop {
+    fn upload(cfg: &ModelConfig, top: &TopWeights) -> Result<ResidentTop, CudaError> {
+        let dim = cfg.n_embd;
+        let hc_dim = cfg.hc_dim();
+        let lr = cfg.hc_lowrank;
+        Ok(ResidentTop {
+            output: Mat::upload("output", &top.output, top.vocab_size, dim)?,
+            out_hc_up: Mat::upload("output_hc_up", &top.out_hc_up, hc_dim, lr)?,
+            out_hc_down: Mat::upload("output_hc_down", &top.out_hc_down, lr, hc_dim)?,
+        })
+    }
+
+    /// The decode mirror's view of the resident top weights.
+    fn refs(&self) -> ResidentTopRefs {
+        ResidentTopRefs {
+            output: self.output.resolved(),
+            out_hc_up: self.out_hc_up.resolved(),
+            out_hc_down: self.out_hc_down.resolved(),
+        }
+    }
+}
+
+/// One trunk block's GPU-consumed weights, resident in VRAM. Uploaded once on
+/// first sight of `bid`: weights are immutable during the run, so there is no
+/// re-upload trigger within a model (module doc). The fields are exactly the
+/// tensors the decode mirror feeds to GPU kernels; see the module doc for
+/// what stays on the per-call path.
+pub struct ResidentBlock {
+    // Hyper-connection mix weights (matmul operands), attention + ffn mix.
+    hc_attn_up: Mat,
+    hc_attn_down_inject: Mat,
+    hc_ffn_up: Mat,
+    hc_ffn_down_inject: Mat,
+    // Router.
+    ffn_gate_inp: Mat,
+    // GDN (linear-layer) extras.
+    attn_qkv_gate: Option<Mat>,
+    ssm_beta_alpha: Option<Mat>,
+    ssm_out: Option<Mat>,
+    // QSA (full-attention) extras.
+    attn_q: Option<Mat>,
+    attn_k: Option<Mat>,
+    attn_v: Option<Mat>,
+    attn_output: Option<Mat>,
+    index_q: Option<Mat>,
+    index_k: Option<Mat>,
+}
+
+impl ResidentBlock {
+    /// Upload this block's weights. Shapes mirror the decode call sites
+    /// (`decode.rs`): every matvec operand is `[rows × dim]` except the
+    /// transposed projections, and both hc mixes share the `[hc_dim × hc_lr]`
+    /// / `[(hc_lr + hc) × hc_dim]` layouts. A tensor missing for the block's
+    /// family surfaces as an error here (the caller degrades to streaming;
+    /// the host path then panics on its own `unwrap`, as before).
+    fn upload(
+        bid: usize,
+        blk: &BlockWeights,
+        cfg: &ModelConfig,
+    ) -> Result<ResidentBlock, CudaError> {
+        let dim = cfg.n_embd;
+        let hc_dim = cfg.hc_dim();
+        let hc = cfg.hc_count;
+        let lr = cfg.hc_lowrank;
+        let mut b = ResidentBlock {
+            hc_attn_up: Mat::upload("hc_attn_up", &blk.hc_attn_up, hc_dim, lr)?,
+            hc_attn_down_inject: Mat::upload(
+                "hc_attn_down_inject",
+                &blk.hc_attn_down_inject,
+                lr + hc,
+                hc_dim,
+            )?,
+            hc_ffn_up: Mat::upload("hc_ffn_up", &blk.hc_ffn_up, hc_dim, lr)?,
+            hc_ffn_down_inject: Mat::upload(
+                "hc_ffn_down_inject",
+                &blk.hc_ffn_down_inject,
+                lr + hc,
+                hc_dim,
+            )?,
+            ffn_gate_inp: Mat::upload("ffn_gate_inp", &blk.ffn_gate_inp, cfg.n_experts, dim)?,
+            attn_qkv_gate: None,
+            ssm_beta_alpha: None,
+            ssm_out: None,
+            attn_q: None,
+            attn_k: None,
+            attn_v: None,
+            attn_output: None,
+            index_q: None,
+            index_k: None,
+        };
+        // Family extras are mutually exclusive per block (the same predicates
+        // the decode loop dispatches on).
+        if cfg.layer_is_linear(bid) {
+            b.attn_qkv_gate = Some(Mat::upload(
+                "attn_qkv_gate",
+                required("attn_qkv_gate", &blk.attn_qkv_gate)?,
+                GDN_CONV_DIM + GDN_VALUE_DIM,
+                dim,
+            )?);
+            b.ssm_beta_alpha = Some(Mat::upload(
+                "ssm_beta_alpha",
+                required("ssm_beta_alpha", &blk.ssm_beta_alpha)?,
+                2 * cfg.ssm_dt_rank,
+                dim,
+            )?);
+            b.ssm_out = Some(Mat::upload(
+                "ssm_out",
+                required("ssm_out", &blk.ssm_out)?,
+                dim,
+                cfg.ssm_inner,
+            )?);
+        } else if cfg.layer_is_full_attention(bid) {
+            b.attn_q = Some(Mat::upload(
+                "attn_q",
+                required("attn_q", &blk.attn_q)?,
+                cfg.n_head * 2 * cfg.key_length,
+                dim,
+            )?);
+            b.attn_k = Some(Mat::upload(
+                "attn_k",
+                required("attn_k", &blk.attn_k)?,
+                cfg.n_head_kv * cfg.key_length,
+                dim,
+            )?);
+            b.attn_v = Some(Mat::upload(
+                "attn_v",
+                required("attn_v", &blk.attn_v)?,
+                cfg.n_head_kv * cfg.key_length,
+                dim,
+            )?);
+            b.attn_output = Some(Mat::upload(
+                "attn_output",
+                required("attn_output", &blk.attn_output)?,
+                dim,
+                cfg.n_head * cfg.key_length,
+            )?);
+            b.index_q = Some(Mat::upload(
+                "index_q",
+                required("index_q", &blk.index_q)?,
+                cfg.indexer_heads * cfg.indexer_key_dim,
+                dim,
+            )?);
+            b.index_k = Some(Mat::upload(
+                "index_k",
+                required("index_k", &blk.index_k)?,
+                cfg.indexer_key_dim,
+                dim,
+            )?);
+        }
+        Ok(b)
+    }
+
+    /// The decode mirror's view of this block's resident weights.
+    fn refs(&self) -> ResidentBlockRefs {
+        ResidentBlockRefs {
+            hc_attn_up: self.hc_attn_up.resolved(),
+            hc_attn_down_inject: self.hc_attn_down_inject.resolved(),
+            hc_ffn_up: self.hc_ffn_up.resolved(),
+            hc_ffn_down_inject: self.hc_ffn_down_inject.resolved(),
+            ffn_gate_inp: self.ffn_gate_inp.resolved(),
+            attn_qkv_gate: self.attn_qkv_gate.as_ref().map(|m| m.resolved()),
+            ssm_beta_alpha: self.ssm_beta_alpha.as_ref().map(|m| m.resolved()),
+            ssm_out: self.ssm_out.as_ref().map(|m| m.resolved()),
+            attn_q: self.attn_q.as_ref().map(|m| m.resolved()),
+            attn_k: self.attn_k.as_ref().map(|m| m.resolved()),
+            attn_v: self.attn_v.as_ref().map(|m| m.resolved()),
+            attn_output: self.attn_output.as_ref().map(|m| m.resolved()),
+            index_q: self.index_q.as_ref().map(|m| m.resolved()),
+            index_k: self.index_k.as_ref().map(|m| m.resolved()),
+        }
+    }
+}
+
+fn required<'a>(name: &str, v: &'a Option<Vec<f32>>) -> Result<&'a [f32], CudaError> {
+    v.as_deref().ok_or_else(|| shape_err(name, "tensor missing from block"))
+}
+
+/// Identity of the model a resident set was built for: every shape that
+/// determines the resident bytes. A mismatch (a different model on the same
+/// `DecodeGpu`) drops the old set and re-initializes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModelKey {
+    vocab_size: usize,
+    n_embd: usize,
+    hc_count: usize,
+    hc_lowrank: usize,
+    n_experts: usize,
+    trunk_layers: usize,
+}
+
+impl ModelKey {
+    fn of(cfg: &ModelConfig, top: &TopWeights) -> ModelKey {
+        ModelKey {
+            vocab_size: top.vocab_size,
+            n_embd: cfg.n_embd,
+            hc_count: cfg.hc_count,
+            hc_lowrank: cfg.hc_lowrank,
+            n_experts: cfg.n_experts,
+            trunk_layers: cfg.trunk_layers,
+        }
+    }
+}
+
+/// The resident weight set for one model (todo #32): top weights + one
+/// uploaded block (a [`ResidentBlockRefs`] source) per trunk block. Owned by
+/// [`DecodeGpu`](crate::decode::DecodeGpu) so it outlives every per-token
+/// scope; every buffer's RAII `cudaFree` runs independently on drop, with no
+/// inter-buffer dependency.
+pub struct WeightResidency {
+    key: ModelKey,
+    top: ResidentTop,
+    blocks: HashMap<usize, ResidentBlock>,
+}
+
+impl WeightResidency {
+    fn new(
+        cfg: &ModelConfig,
+        top: &TopWeights,
+        key: ModelKey,
+    ) -> Result<WeightResidency, CudaError> {
+        Ok(WeightResidency {
+            key,
+            top: ResidentTop::upload(cfg, top)?,
+            blocks: HashMap::new(),
+        })
+    }
+}
+
+/// Bytes the full resident set (top + every trunk block) would occupy for
+/// this model — the sizing input for the Ruling 4 free-VRAM check. Mirrors
+/// the per-tensor shapes the `ResidentTop`/`ResidentBlock` uploads assert.
+fn resident_bytes(cfg: &ModelConfig, top: &TopWeights) -> usize {
+    let dim = cfg.n_embd;
+    let hc_dim = cfg.hc_dim();
+    let hc = cfg.hc_count;
+    let lr = cfg.hc_lowrank;
+    let mut bytes = 0usize;
+    // Top: logits output + head-mix up/down.
+    bytes += top.output.len() * 4;
+    bytes += top.out_hc_up.len() * 4;
+    bytes += top.out_hc_down.len() * 4;
+    // Per block: both hc mixes (up ×2, down_inject ×2) + router.
+    let common = (hc_dim * lr * 2 + (lr + hc) * hc_dim * 2 + cfg.n_experts * dim) * 4;
+    // GDN extras: qkv+z gate, beta+alpha, output projection.
+    let gdn = ((GDN_CONV_DIM + GDN_VALUE_DIM) * dim
+        + 2 * cfg.ssm_dt_rank * dim
+        + dim * cfg.ssm_inner)
+        * 4;
+    // QSA extras: q, k, v, output, indexer q, indexer k.
+    let qsa = ((cfg.n_head * 2 * cfg.key_length) * dim
+        + 2 * (cfg.n_head_kv * cfg.key_length) * dim
+        + dim * (cfg.n_head * cfg.key_length)
+        + (cfg.indexer_heads * cfg.indexer_key_dim) * dim
+        + cfg.indexer_key_dim * dim)
+        * 4;
+    for bid in 0..cfg.trunk_layers {
+        bytes += common;
+        if cfg.layer_is_linear(bid) {
+            bytes += gdn;
+        } else if cfg.layer_is_full_attention(bid) {
+            bytes += qsa;
+        }
+    }
+    bytes
+}
+
+/// Free device VRAM bytes, or `None` if the query fails (no device / driver
+/// error). `Cuda::init` is idempotent and cheap; the decode path has already
+/// brought the runtime up by the time this runs.
+fn free_vram() -> Option<usize> {
+    Cuda::init()
+        .and_then(|c| c.mem_info())
+        .ok()
+        .map(|(free, _total)| free)
+}
+
+/// Residency mode for the decode mirror's weights (todo #32). Owned by
+/// [`DecodeGpu`](crate::decode::DecodeGpu) behind a `RefCell` (the decode
+/// entry point takes `&DecodeGpu` and initializes/uploads lazily). No
+/// `Debug`: the resident buffers hold raw device pointers / `DeviceBuf`s,
+/// which are not `Debug`.
+pub enum ResidencyState {
+    /// Not yet initialized (the first decode token syncs).
+    Idle,
+    /// Streaming fallback: weights upload per call (Ruling 4). Sticky — the
+    /// mode is decided once per model and never re-evaluated.
+    Streaming,
+    /// Resident: top + per-block weight buffers, uploaded once each.
+    Resident(WeightResidency),
+}
+
+impl ResidencyState {
+    /// Per-token entry point: sync the resident set to the current model.
+    /// Initializes on the first call, re-initializes when the model key
+    /// changes (a different model on the same `DecodeGpu` drops the old set),
+    /// and is a no-op while [`ResidencyState::Streaming`]. Never fails: any
+    /// problem degrades to streaming with a one-line notice (Ruling 4).
+    pub fn sync_model(&mut self, cfg: &ModelConfig, top: &TopWeights) {
+        let key = ModelKey::of(cfg, top);
+        let needs_init = match self {
+            ResidencyState::Streaming => return,
+            ResidencyState::Idle => true,
+            ResidencyState::Resident(w) => w.key != key,
+        };
+        if needs_init {
+            // (Re-)initialize. A key change drops the old set first (RAII
+            // frees its buffers); assigning over `Idle` is a no-op drop.
+            *self = ResidencyState::Idle;
+            self.try_init(cfg, top, key);
+        }
+    }
+
+    /// Build the resident set for this model, or degrade to streaming. Never
+    /// fails: the free-VRAM query, the sizing check, and the top-weight
+    /// upload each land on [`ResidencyState::Streaming`] with a notice.
+    fn try_init(&mut self, cfg: &ModelConfig, top: &TopWeights, key: ModelKey) {
+        let required = resident_bytes(cfg, top);
+        let free = match free_vram() {
+            Some(f) => f,
+            None => return self.degrade("cannot query free VRAM"),
+        };
+        // Ruling 4 sizing: engage only when the set fits in half the free
+        // VRAM. The other half stays available to the expert cache (which
+        // grows toward the capacity main.rs sized from startup-free VRAM),
+        // activations, and fragmentation. This keeps the 16 GB dev card on
+        // the streaming path under default expert sizing, where the expert
+        // cache alone can grow to ~14 GiB.
+        if required.saturating_mul(2) > free {
+            return self.degrade(&format!(
+                "resident set {required} B does not fit in half of {free} B free VRAM"
+            ));
+        }
+        match WeightResidency::new(cfg, top, key) {
+            Ok(w) => *self = ResidencyState::Resident(w),
+            Err(e) => self.degrade(&format!("top-weight upload failed: {e}")),
+        }
+    }
+
+    /// Per-block entry point: this block's weights, resident (uploaded once
+    /// on first sight of `bid`) or `None` when streaming. The bundle is owned
+    /// + Copy, so no borrow of the residency state escapes. Never fails: an
+    /// upload failure degrades the whole set to streaming (RAII drops every
+    /// resident buffer; no half-resident state survives).
+    pub fn ensure_block(
+        &mut self,
+        bid: usize,
+        blk: &BlockWeights,
+        cfg: &ModelConfig,
+    ) -> Option<ResidentBlockRefs> {
+        // Fast path: already resident (or not resident at all → None).
+        if let ResidencyState::Resident(w) = self {
+            if let Some(b) = w.blocks.get(&bid) {
+                return Some(b.refs());
+            }
+        } else {
+            return None;
+        }
+        // First sight of `bid`: upload, then commit. (Single-threaded decode:
+        // `self` cannot change in between.)
+        match ResidentBlock::upload(bid, blk, cfg) {
+            Ok(b) => {
+                let refs = b.refs();
+                if let ResidencyState::Resident(w) = self {
+                    w.blocks.insert(bid, b);
+                }
+                Some(refs)
+            }
+            Err(e) => {
+                self.degrade(&format!("block {bid} upload failed: {e}"));
+                None
+            }
+        }
+    }
+
+    /// The model's resident top weights, or `None` when streaming.
+    pub fn top(&self) -> Option<ResidentTopRefs> {
+        match self {
+            ResidencyState::Resident(w) => Some(w.top.refs()),
+            _ => None,
+        }
+    }
+
+    fn degrade(&mut self, why: &str) {
+        *self = ResidencyState::Streaming;
+        eprintln!(
+            "barellm-cuda: GPU weight residency disabled ({why}); falling back to per-token uploads"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The verified Qwen4-35B-A3B shape (docs/qwen4exp-gguf-verified.md +
+    /// PERFORMANCE_AUDIT.md model facts): 40 trunk layers (30 GDN + 10 QSA
+    /// via `full_attention_interval = 4`), n_embd=2048, hc=4, hc_lowrank=256,
+    /// 256 experts, top-8, n_ff_expert=512, vocab 248,320, ssm_inner=4096,
+    /// ssm_dt_rank=32, n_head=16, n_head_kv=2, key_length=256, indexer 4×128.
+    fn verified_cfg() -> ModelConfig {
+        let trunk = 40;
+        let n = trunk + 1; // + nextn block 40
+        let mut recurrent = vec![false; n];
+        for b in 0..trunk {
+            recurrent[b] = (b + 1) % 4 != 0;
+        }
+        let mut ratios = vec![0u64; n];
+        for b in 0..trunk {
+            if !recurrent[b] {
+                ratios[b] = 4;
+            }
+        }
+        ModelConfig {
+            block_count: n,
+            trunk_layers: trunk,
+            nextn_predict_layers: 1,
+            context_length: 1_048_576,
+            n_embd: 2048,
+            n_head: 16,
+            n_head_kv: 2,
+            key_length: 256,
+            value_length: 256,
+            rope_dim: 64,
+            rope_sections: [11, 11, 10],
+            theta: 1e7,
+            rms_eps: 1e-6,
+            n_experts: 256,
+            top_k: 8,
+            n_ff_expert: 512,
+            n_ff_shared: 512,
+            ssm_conv_kernel: 4,
+            ssm_state: 128,
+            ssm_groups: 16,
+            ssm_dt_rank: 32,
+            ssm_inner: 4096,
+            full_attention_interval: 4,
+            hc_count: 4,
+            hc_lowrank: 256,
+            indexer_heads: 4,
+            indexer_key_dim: 128,
+            indexer_top_k: 2048,
+            recurrent_layers: recurrent,
+            compress_ratios: ratios,
+        }
+    }
+
+    /// A top-weights stub with the given element counts (lengths only — the
+    /// sizing math reads `.len()`, never the values; no multi-GB alloc).
+    fn top_stub(vocab_rows: usize, dim: usize, up: usize, down: usize) -> TopWeights {
+        TopWeights {
+            vocab_size: vocab_rows,
+            token_embd: vec![0.0; vocab_rows * dim],
+            output: vec![0.0; vocab_rows * dim],
+            out_hc_norm: vec![0.0; dim * 4],
+            out_hc_up: vec![0.0; up],
+            out_hc_down: vec![0.0; down],
+        }
+    }
+
+    /// The sizing math, pinned against a hand computation for the verified
+    /// model shape (top stubbed small — the 2 GiB real `output` tensor is not
+    /// allocated in a test):
+    ///
+    /// - per-block common: `8192·256·2 + 260·8192·2 + 256·2048` elems × 4 B
+    ///   = 35,913,728 B;
+    /// - GDN extras: `12288·2048 + 64·2048 + 2048·4096` elems × 4 B
+    ///   = 134,742,016 B  → GDN block = 170,655,744 B;
+    /// - QSA extras: `8192·2048 + 2·(512·2048) + 2048·4096 + 512·2048 +
+    ///   128·2048` elems × 4 B = 114,294,784 B → QSA block = 150,208,512 B;
+    /// - blocks: `30·170,655,744 + 10·150,208,512` = 6,621,757,440 B;
+    /// - stub top: `(4096 + 16 + 16)` elems × 4 B = 16,512 B.
+    #[test]
+    fn resident_bytes_matches_hand_computation() {
+        let cfg = verified_cfg();
+        let top = top_stub(2, 2048, 16, 16);
+        let blocks_expected: usize = 30 * 170_655_744 + 10 * 150_208_512;
+        assert_eq!(resident_bytes(&cfg, &top), blocks_expected + 16_512);
+    }
+
+    /// The sizing math tracks the model shape: doubling the trunk count
+    /// doubles the block bytes, and the router width scales with `n_experts`.
+    /// (The real verified-shape total — blocks 6,621,757,440 B + a 1.91 GiB
+    /// output head ≈ 8.1 GiB — is arithmetic on the pinned figures above;
+    /// the 2 GiB `output` tensor is never allocated in a test.)
+    #[test]
+    fn resident_bytes_tracks_model_shape() {
+        let cfg = verified_cfg();
+        let top = top_stub(2, 2048, 16, 16);
+        let base = resident_bytes(&cfg, &top);
+
+        let mut cfg2 = verified_cfg();
+        cfg2.trunk_layers *= 2;
+        cfg2.block_count = cfg2.trunk_layers + 1; // keep nextn consistent
+        cfg2.recurrent_layers.resize(cfg2.block_count, false);
+        cfg2.compress_ratios.resize(cfg2.block_count, 0);
+        assert_eq!(
+            resident_bytes(&cfg2, &top),
+            base + (30 * 170_655_744 + 10 * 150_208_512),
+            "doubling the trunk must add one more trunk's worth of block bytes"
+        );
+    }
+
+    /// Model identity: the key changes when any sizing-relevant shape does.
+    #[test]
+    fn model_key_tracks_shapes() {
+        let cfg = verified_cfg();
+        let top = top_stub(8, 2048, 16, 16);
+        let k1 = ModelKey::of(&cfg, &top);
+        assert_eq!(k1, ModelKey::of(&cfg, &top));
+        let mut top2 = top.clone();
+        top2.vocab_size = 9;
+        assert_ne!(k1, ModelKey::of(&cfg, &top2));
+    }
+
+    /// Ruling 4 fallback, CPU-only: with no usable CUDA device the sync
+    /// degrades to `Streaming` (never panics, never fails the decode), and
+    /// every resident accessor returns `None` so the decode mirror falls
+    /// back to its per-call upload path. Runs under the gate's
+    /// `CUDA_VISIBLE_DEVICES=""`; skips (without initializing a context) if
+    /// a device IS visible.
+    #[test]
+    fn sync_model_without_cuda_degrades_to_streaming() {
+        if crate::Cuda::init().is_ok() {
+            eprintln!("skipped: CUDA device visible (would initialize a context)");
+            return;
+        }
+        let cfg = verified_cfg();
+        let top = top_stub(8, 2048, 16, 16);
+        let mut state = ResidencyState::Idle;
+        state.sync_model(&cfg, &top);
+        assert!(matches!(state, ResidencyState::Streaming));
+        // Sticky: a second sync stays streaming.
+        state.sync_model(&cfg, &top);
+        assert!(matches!(state, ResidencyState::Streaming));
+        assert!(state.top().is_none());
+        // ensure_block needs a block; Streaming returns None without one.
+        let blk = BlockWeights::default();
+        assert!(state.ensure_block(0, &blk, &cfg).is_none());
+    }
+}
