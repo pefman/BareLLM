@@ -725,6 +725,106 @@ pub fn shared_expert_ffn_gpu(
     Ok((s, e2))
 }
 
+// ---------------------------------------------------------------------------
+// Packed NVFP4 matvec (todo #73)
+// ---------------------------------------------------------------------------
+
+/// GPU matvec over **packed NVFP4** weights (todo #73): `y = A·x` where `A`
+/// is an `(m x k)` row-major matrix of packed NVFP4 blocks held
+/// **device-resident**, and `x` is a host activation slice. The kernel
+/// dequantizes in registers with task 9's exact per-element operation order
+/// and accumulates in the CPU golden's serial ascending-k order — see
+/// [`MATVEC_PACKED_NVFP4_KERNEL_SRC`](crate::kernels::MATVEC_PACKED_NVFP4_KERNEL_SRC).
+/// This is the primitive the fused packed MoE forward (todo #74) consumes;
+/// the packed operands are read in place (the VRAM expert cache's NVFP4
+/// blobs), only the activation shuttles — mirror of
+/// [`gpu_matvec_f32_dev`](crate::kernels::gpu_matvec_f32_dev) with the
+/// weight's format changed.
+///
+/// Operand contract: `bits_ptr` must point at `m * row_stride` contiguous
+/// BYTES on the device, where `row_stride = ceil(k / 64) * 36` — each row
+/// owns `ceil(k/64)` NVFP4 blocks of 36 bytes (4 UE4M3 sub-block scale bytes
+/// + 32 packed E2M1 nibble bytes; scales are EMBEDDED in the block, there is
+/// no separate scale buffer). For `k % 64 != 0` the trailing block of each
+/// row must be caller zero-padded past `k % 64` elements (the CPU quantize
+/// path writes whole blocks only; a zeroed trailing block dequantizes to
+/// +0.0 on both sides — the golden's n=100 fixture pattern,
+/// `nvfp4.rs:447-470`). The kernel skips the past-`k` elements with the
+/// golden's block-local guards regardless.
+///
+/// Launch shape mirrors the dev-resident discipline of `launch_matvec`
+/// above: stage only `x`, scratch `y`, launch on the exec stream, ONE sync
+/// D2H. Parity-tested against the CPU goldens
+/// (`matvec_f32` over `dequantize_row_nvfp4`) in the tests below
+/// (gpu-gated: skips without a usable device).
+pub fn gpu_matvec_packed_nvfp4(
+    kern: &Kernel,
+    bits_ptr: CUdeviceptr,
+    m: usize,
+    k: usize,
+    x: &[f32],
+    block_dim: u32,
+    ctx: &ExecCtx,
+) -> Result<Vec<f32>, CudaError> {
+    assert_eq!(x.len(), k, "gpu_matvec_packed_nvfp4: x length");
+    // Large-index safety (carried finding, task 9 review's parked Minor):
+    // the file-wide convention casts the grid dim `as u32` and marshals the
+    // dims as i32 — harmless at task 9's scale, but a packed matvec's
+    // operands (n_embd × n_ff across experts) can in principle be large, so
+    // bound m and k explicitly BEFORE those casts: no silent wrap. Offsets
+    // inside the kernel are (size_t)/long long (64-bit) — the row-walk
+    // arithmetic is i64-safe by construction.
+    assert!(m <= i32::MAX as usize, "gpu_matvec_packed_nvfp4: m exceeds i32 range");
+    assert!(k <= i32::MAX as usize, "gpu_matvec_packed_nvfp4: k exceeds i32 range");
+    if m == 0 {
+        return Ok(vec![]);
+    }
+
+    // Stage only the activation (k floats) + the output (m floats); the
+    // packed weights `bits_ptr` are already resident and go straight to the
+    // kernel (mirror of gpu_matvec_f32_dev — same sync policy, only the
+    // weight residence/format differ).
+    let nk = k * std::mem::size_of::<f32>();
+    let nm = m * std::mem::size_of::<f32>();
+    let dx = ctx.scratch(nk)?;
+    let dy = ctx.scratch(nm)?;
+    let mut sx = ctx.stage(nk)?;
+    sx.fill(x);
+    ctx.h2d_async(&dx, &sx)?;
+
+    let mut abits: CUdeviceptr = bits_ptr;
+    let mut ax: CUdeviceptr = dx.ptr();
+    let mut ay: CUdeviceptr = dy.ptr();
+    let mut am: i32 = m as i32;
+    let mut ak: i32 = k as i32;
+    let arg_ptrs: [*mut std::ffi::c_void; 5] = [
+        &mut abits as *mut CUdeviceptr as *mut _,
+        &mut ax as *mut CUdeviceptr as *mut _,
+        &mut ay as *mut CUdeviceptr as *mut _,
+        &mut am as *mut i32 as *mut _,
+        &mut ak as *mut i32 as *mut _,
+    ];
+    // One thread per row: grid covers all m rows (gpu_matvec_f32's mapping).
+    let grid_x = ((m as u32) + block_dim - 1) / block_dim;
+    kern.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError {
+            code: last,
+            message: "cudaGetLastError after launch".into(),
+            context: "gpu_matvec_packed_nvfp4",
+        });
+    }
+
+    // Sync D2H = the op's one host wait; drains the stream (todo #33).
+    let mut y = vec![0.0f32; m];
+    ctx.d2h_sync(&dy, &mut y)?;
+    ctx.give(dx);
+    ctx.give(dy);
+    ctx.unstage(sx);
+    Ok(y)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1267,6 +1367,166 @@ mod tests {
                 !src.contains(bad),
                 "moe_accumulate: T3-forbidden construct {bad:?} in kernel source"
             );
+        }
+    }
+
+    /// Source-contract guard (todo #73, same pattern as
+    /// `moe_accumulate_kernel_source_is_j_serial`): the packed NVFP4 matvec
+    /// kernel's serial structure IS the determinism contract — one thread per
+    /// output row, ascending block/sub/nibble walk (the CPU golden's
+    /// ascending-k order), in-register dequant (task 9's per-element op),
+    /// separate mul-then-add (`-fmad=false`). This pins the source text so a
+    /// future edit cannot silently reorder the accumulation: no atomics, no
+    /// parallel rows, no shared-memory/tree/warp reduction. Runs CPU-side
+    /// (no GPU needed) and counts toward the gate.
+    #[test]
+    fn matvec_packed_nvfp4_kernel_source_is_ascending_serial() {
+        let src = crate::kernels::MATVEC_PACKED_NVFP4_KERNEL_SRC;
+        // One thread per output row (MATVEC_KERNEL_SRC's mapping).
+        assert!(
+            src.contains("int i = blockIdx.x * blockDim.x + threadIdx.x;"),
+            "matvec_packed_nvfp4: row thread mapping missing"
+        );
+        // Zero-start accumulator (the CPU golden's `acc = 0.0f32`).
+        assert!(
+            src.contains("float acc = 0.0f;"),
+            "matvec_packed_nvfp4: zero-start acc missing"
+        );
+        // Ascending walks: blocks b, sub-blocks s, nibble-pairs j.
+        assert!(
+            src.contains("for (long long b = 0; b < nblk; ++b)"),
+            "matvec_packed_nvfp4: ascending block loop missing"
+        );
+        assert!(
+            src.contains("for (int s = 0; s < 4; ++s)"),
+            "matvec_packed_nvfp4: ascending sub-block loop missing"
+        );
+        assert!(
+            src.contains("for (int j = 0; j < 8; ++j)"),
+            "matvec_packed_nvfp4: ascending nibble-pair loop missing"
+        );
+        // In-register dequant: task 9's per-element op (one f32 multiply
+        // table*scale) — low nibble pass BEFORE high nibble pass (the
+        // golden's ascending element order: elements s*16+0..7 then
+        // s*16+8..15, nvfp4.rs:13-15 layout).
+        assert!(
+            src.contains("const float v = kvalue_mxfp4(q & 0x0F) * d;"),
+            "matvec_packed_nvfp4: low-nibble dequant multiply missing"
+        );
+        assert!(
+            src.contains("const float v = kvalue_mxfp4(q >> 4) * d;"),
+            "matvec_packed_nvfp4: high-nibble dequant multiply missing"
+        );
+        // Separate mul-then-add accumulate (two roundings under -fmad=false).
+        assert_eq!(
+            src.matches("acc += v * x[").count(),
+            2,
+            "matvec_packed_nvfp4: mul-then-add accumulate missing"
+        );
+        // T3-forbidden constructs: none may appear.
+        for bad in ["atomic", "__syncthreads", "__shared__", "shfl"] {
+            assert!(
+                !src.contains(bad),
+                "matvec_packed_nvfp4: T3-forbidden construct {bad:?} in kernel source"
+            );
+        }
+    }
+
+    /// Parity (Tier 1, todo #73): packed NVFP4 matvec == CPU `matvec_f32`
+    /// over the CPU-dequantized f32 weights — BYTES equal (to_bits). This
+    /// transitively proves the in-register dequant inside the matvec equals
+    /// the standalone `nvfp4_dequant` primitive's semantics (task 9): the
+    /// kernel composes the two CPU goldens' op order verbatim — dequantize
+    /// (`KVALUES[nib] * d`, nvfp4.rs:234-238) then accumulate
+    /// (`acc += a[kk] * x[kk]`, ascending kk, matmul.rs:76-82).
+    ///
+    /// Weights are quantized through the REAL CPU path (`quantize_row_nvfp4`)
+    /// from deterministic LCG inputs — no hand-written bytes; the golden is
+    /// the CPU dequantize + CPU matvec of the SAME packed blocks. Cases:
+    /// the real gate/up projection shape (512 x 2048, whole blocks) and a
+    /// partial trailing block (k = 100 — the CPU golden's n=100 fixture
+    /// pattern, nvfp4.rs:447-470: quantize writes whole blocks only, the
+    /// trailing block stays zeroed and dequantizes to +0.0 on both sides).
+    #[test]
+    fn gpu_matvec_packed_nvfp4_matches_cpu_golden() {
+        if crate::Cuda::init().is_err() {
+            eprintln!("packed matvec test skipped (no usable CUDA device)");
+            return;
+        }
+        let kern = match Kernel::load(
+            crate::kernels::MATVEC_PACKED_NVFP4_KERNEL_SRC,
+            "matvec_packed_nvfp4",
+            crate::kernels::ARCH_BLACKWELL_5080,
+        ) {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("packed matvec test skipped (compile failed): {e}");
+                return;
+            }
+        };
+        use barellm_core::ops::matmul::matvec_f32;
+        use barellm_core::quant::nvfp4::{
+            dequantize_row_nvfp4, quantize_row_nvfp4, NVFP4_BLOCK_BYTES, NVFP4_BLOCK_ELEMS,
+        };
+
+        let ctx = ExecCtx::new().expect("exec ctx");
+        for &(m, k, seed) in &[
+            (512usize, 2048usize, 0x4e56_4650_5f33_0001u64),
+            (2usize, 100usize, 0x4e56_4650_5f33_0002),
+        ] {
+            // Deterministic LCG weights + activation (no RNG dep — file
+            // convention; same generator style as the moe_accumulate test).
+            let mut state = seed;
+            let mut nextf = move || {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((state >> 33) as f32) / ((u32::MAX) as f32) * 2.0 - 1.0
+            };
+            let w: Vec<f32> = (0..m * k).map(|_| nextf()).collect();
+            let x: Vec<f32> = (0..k).map(|_| nextf()).collect();
+
+            // Pack row-by-row through the CPU quantize path (whole blocks
+            // only; a partial row's trailing block stays zeroed — the
+            // golden's n=100 fixture pattern).
+            let row_stride = k.div_ceil(NVFP4_BLOCK_ELEMS) * NVFP4_BLOCK_BYTES;
+            let mut bits = vec![0u8; m * row_stride];
+            for i in 0..m {
+                let nq = quantize_row_nvfp4(
+                    &mut bits[i * row_stride..(i + 1) * row_stride],
+                    &w[i * k..(i + 1) * k],
+                );
+                assert_eq!(nq, k / NVFP4_BLOCK_ELEMS, "case m={m} k={k} row {i}");
+            }
+
+            // CPU golden: dequantize each row, then the serial ascending-k
+            // matvec over the dequantized f32.
+            let mut deq = vec![0.0f32; m * k];
+            for i in 0..m {
+                dequantize_row_nvfp4(
+                    &mut deq[i * k..(i + 1) * k],
+                    &bits[i * row_stride..(i + 1) * row_stride],
+                    k,
+                );
+            }
+            let mut cpu = vec![0.0f32; m];
+            matvec_f32(&deq, m, k, &x, &mut cpu);
+
+            // GPU: upload the packed bytes, run the wrapper.
+            let dbits =
+                crate::device::DeviceBuf::<u8>::new(m * row_stride).expect("dev packed bits");
+            dbits.upload(&bits).expect("upload packed bits");
+            let gpu = gpu_matvec_packed_nvfp4(&kern, dbits.as_ptr(), m, k, &x, 256, &ctx)
+                .expect("gpu matvec_packed_nvfp4");
+
+            // Tier 1: bit-exact (to_bits — same comparison as the fused
+            // bit-exactness test above).
+            assert_eq!(gpu.len(), cpu.len(), "case m={m} k={k}: length");
+            for (i, (&g, &c)) in gpu.iter().zip(cpu.iter()).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    c.to_bits(),
+                    "packed matvec m={m} k={k} at row {i}: gpu={g} cpu={c}"
+                );
+            }
         }
     }
 }

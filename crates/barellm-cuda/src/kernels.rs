@@ -2979,6 +2979,191 @@ pub fn gpu_nvfp4_dequant(
     Ok(out)
 }
 
+/// Packed NVFP4 matvec kernel source (todo #73; parity with `matvec_f32`
+/// composed over `dequantize_row_nvfp4` — the two CPU goldens' op order,
+/// verbatim, in one kernel).
+///
+/// Row-major packed `A: (m x k)` — row `i` owns `ceil(k/64)` NVFP4 blocks of
+/// 36 bytes (4 UE4M3 sub-block scales + 32 packed E2M1 nibbles; block layout
+/// `ggml/src/ggml-common.h:236-242`), vector `x: (k)`, out `y = A·x : (m)`.
+/// One thread per output row `i` — the `matvec_f32` parity kernel's mapping
+/// ([`MATVEC_KERNEL_SRC`], serial ascending-k accumulation mirrored on GPU);
+/// each thread walks its row's blocks in ascending order, dequantizes IN
+/// REGISTERS, and accumulates the dot in f32.
+///
+/// Operation order — the bit-exactness contract (task 9's interface note):
+/// the kernel composes the two CPU goldens per element in ascending k:
+/// 1. **dequantize**: `v = KVALUES_MXFP4[nib] * d`, `d = ue4m3_to_fp32(scale)`
+///    (`barellm-core/src/quant/nvfp4.rs:234-238`) — the standalone
+///    `nvfp4_dequant` primitive's EXACT per-element operation (task 9), via
+///    the SAME device helpers: the block below is a VERBATIM copy of
+///    [`NVFP4_DEQUANT_KERNEL_SRC`]'s helper block (the two kernel sources are
+///    separate NVRTC translation units and cannot share `static __device__`
+///    functions — keep the copies in sync; both are pinned by their
+///    CPU-golden parity tests, so a divergent edit fails a test);
+/// 2. **accumulate**: `acc += v * x[kk]`, `acc` starting at 0.0, separate
+///    mul-then-add (`barellm-core/src/ops/matmul.rs:76-82`, the
+///    [`MATVEC_KERNEL_SRC`] serial order).
+/// In-register reuse is therefore bit-identical to the standalone
+/// primitive's semantics: the `v` bits equal what `dequantize_row_nvfp4`
+/// writes for the same element, and the add sequence is the matvec golden's.
+/// `-fmad=false` (global compile option, [`nvrtc_compile_to_ptx`]) keeps
+/// `v * x[kk]` and the `acc` add from contracting — two roundings per
+/// element, matching the CPU byte-for-byte.
+///
+/// Ascending-k order is structural: blocks `b` walk ascending; within a
+/// block, sub-blocks `s` walk ascending, and each sub-block runs a LOW-nibble
+/// pass (elements `s*16+0..7`, ascending `j`) BEFORE a HIGH-nibble pass
+/// (elements `s*16+8..15`, ascending `j`) — the nibble byte packs element `j`
+/// low and `8+j` high (nvfp4.rs:13-15), so the low-then-high passes visit
+/// the sub-block's 16 elements in ascending order. The full walk is exactly
+/// kk = 0, 1, ..., k-1 — no reassociation. (A per-element `kk/64` addressing
+/// variant would order the same but divide per element; the block-structured
+/// walk is the same bits, less arithmetic.)
+///
+/// Reference (llama.cpp checkout `~/.unsloth/llama.cpp`, read directly —
+/// STRUCTURE only; its NVFP4 matvec paths use different op orders and are
+/// NOT the parity target):
+/// - `ggml/src/ggml-cuda/vecdotq.cuh:334-362` (`vec_dot_nvfp4_q8_1`):
+///   in-register weight dequant during matvec — UE4M3 scale decode
+///   (`ggml_cuda_ue4m3_to_fp32(bq4->d[is])`, :357) + doubled E2M1 table
+///   (`kvalues_mxfp4` via `get_int_from_table_16`, :347-348). Integer-dp4a
+///   formulation (x pre-quantized to q8_1; weight codes times q8_1 codes),
+///   so NOT op-order-compatible with our f32 CPU golden.
+/// - `ggml/src/ggml-cuda/mmvq.cu:1043-1066` (mmvq main loop): packed-weight
+///   matvec with per-thread partial sums + warp reduction (:1063) — the
+///   reduction order differs from the serial ascending-k golden; structure
+///   only.
+/// - `ggml/src/ggml-common.h:1179-1182`: `kvalues_fp4` doubled E2M1 table
+///   (aliased `kvalues_mxfp4`).
+/// - Dequant arithmetic: task 9's citations (`ggml/src/ggml-cuda/convert.cu:465-491`,
+///   `common.cuh:917-944`) + the CPU golden lines above.
+///
+/// Partial trailing blocks: the block-local `count` guards mirror the CPU
+/// golden's (nvfp4.rs:232-248) — elements past `k` in the last block are
+/// skipped exactly as the golden does not write them. (The CPU quantize path
+/// `quantize_row_nvfp4` writes whole blocks only, so a partial row's
+/// trailing block is caller zero-padded — the golden's n=100 fixture pattern,
+/// nvfp4.rs:447-470; the wrapper/test contract documents this.)
+///
+/// Tier 1 (bit-exact): only `+`, `*`, and comparisons — no transcendental.
+pub const MATVEC_PACKED_NVFP4_KERNEL_SRC: &str = r#"
+// --- NVFP4 dequant helpers: VERBATIM copy of NVFP4_DEQUANT_KERNEL_SRC's
+// helper block (task 9). The two kernel sources are separate NVRTC
+// translation units and cannot share `static __device__` functions, so the
+// block is duplicated; keep the two copies in sync. Both are pinned by
+// their CPU-golden parity tests (a divergent edit fails the parity tests).
+// Doubled E2M1 value table — verbatim transcription of the CPU golden's
+// KVALUES_MXFP4 (barellm-core nvfp4.rs:39-41; == llama.cpp
+// ggml-common.h:1179-1182 kvalues_fp4). Index 8 is +0.0 (sign lives in the
+// upper half, zero stays positive): a zero scale times a negative code is
+// -0.0, times code 8 is +0.0 — the sign of the product depends on the
+// table entry, so this is transcribed, never recomputed from the nibble.
+static __device__ __forceinline__ float kvalue_mxfp4(int q) {
+    switch (q) {
+        case 0:  return 0.0f;
+        case 1:  return 1.0f;
+        case 2:  return 2.0f;
+        case 3:  return 3.0f;
+        case 4:  return 4.0f;
+        case 5:  return 6.0f;
+        case 6:  return 8.0f;
+        case 7:  return 12.0f;
+        case 8:  return 0.0f;
+        case 9:  return -1.0f;
+        case 10: return -2.0f;
+        case 11: return -3.0f;
+        case 12: return -4.0f;
+        case 13: return -6.0f;
+        case 14: return -8.0f;
+        case 15: return -12.0f;
+        default: return 0.0f; // q is a nibble (0..=15): unreachable
+    }
+}
+
+// 2^k via bit exponent — verbatim CPU golden pow2_f32 (nvfp4.rs:44-47);
+// k in [-126, 127] (the golden's debug_assert range).
+static __device__ __forceinline__ float pow2_f32(int k) {
+    return __int_as_float((127 + k) << 23);
+}
+
+// UE4M3 byte -> f32 sub-block scale — verbatim CPU golden ue4m3_to_fp32
+// (nvfp4.rs:53-65; the llama.cpp CUDA software fallback, common.cuh:930-941,
+// is the same arithmetic via ldexpf). Codes 0x00/0x7F decode to 0.0; the
+// raw decode is multiplied by 0.5 (the reference's half-scale convention).
+static __device__ __forceinline__ float ue4m3_to_fp32(unsigned char x) {
+    if (x == 0 || x == 0x7F) {
+        return 0.0f;
+    }
+    int exp = (x >> 3) & 0x0F;
+    int man = x & 0x07;
+    float raw;
+    if (exp == 0) {
+        raw = (float) man * pow2_f32(-9);
+    } else {
+        raw = (1.0f + (float) man / 8.0f) * pow2_f32(exp - 7);
+    }
+    return raw * 0.5f;
+}
+
+extern "C" __global__ void matvec_packed_nvfp4(
+    const unsigned char* __restrict__ bits,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int m,
+    int k)
+{
+    // One thread per output row (MATVEC_KERNEL_SRC's mapping).
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= m) return;
+    // Row stride in blocks: ceil(k/64), 64-bit arithmetic (k is bounded
+    // i32 by the wrapper's assert; the stride itself must not overflow).
+    const long long nblk = ((long long) k + 63) / 64;
+    const unsigned char* row = bits + (size_t) i * (size_t) nblk * 36;
+    // Ascending-k serial accumulation — the CPU golden's matvec_f32 order
+    // (acc += a[kk] * x[kk], kk ascending, matmul.rs:76-82). Blocks walk
+    // ascending; within a block the (s, j, low-before-high) walk visits
+    // elements in ascending order (see the header's order proof), so the
+    // kk sequence is exactly 0, 1, ..., k-1.
+    float acc = 0.0f;
+    for (long long b = 0; b < nblk; ++b) {
+        // Block bytes: 4 UE4M3 scale bytes then 32 packed nibbles (36 total;
+        // ggml-common.h:238-241 block_nvfp4 { d[4], qs[32] }).
+        const unsigned char* src = row + (size_t) b * 36;
+        // Block-local count (partial trailing block): guards compare against
+        // `count` HERE, not the nibble offset (golden nvfp4.rs:232).
+        long long count = (long long) k - b * 64;
+        if (count > 64) count = 64;
+        for (int s = 0; s < 4; ++s) {
+            // Sub-block scale decode (verbatim golden, ue4m3_to_fp32).
+            const float d = ue4m3_to_fp32(src[s]);
+            // LOW-nibble pass: elements s*16 + 0..7, ascending j.
+            for (int j = 0; j < 8; ++j) {
+                // Packed nibble byte: low = element j, high = element 8+j
+                // of the sub-block (nvfp4.rs:13-15 layout).
+                const unsigned char q = src[4 + s * 8 + j];
+                const int e = s * 16 + j;
+                // In-register dequant (task 9's per-element op, verbatim:
+                // one f32 multiply table*scale)...
+                const float v = kvalue_mxfp4(q & 0x0F) * d;
+                // ...then the golden's separate mul-then-add into acc
+                // (-fmad=false: two roundings per element, as the CPU).
+                if (e < count) acc += v * x[b * 64 + e];
+            }
+            // HIGH-nibble pass: elements s*16 + 8..15, ascending j — runs
+            // AFTER the low pass, keeping the sub-block's elements ascending.
+            for (int j = 0; j < 8; ++j) {
+                const unsigned char q = src[4 + s * 8 + j];
+                const int e = s * 16 + 8 + j;
+                const float v = kvalue_mxfp4(q >> 4) * d;
+                if (e < count) acc += v * x[b * 64 + e];
+            }
+        }
+    }
+    y[i] = acc;
+}
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
