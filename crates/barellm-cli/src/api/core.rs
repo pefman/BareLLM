@@ -22,6 +22,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use barellm_core::model::budget::{
+    plan, Consumer, MachineSample, MemoryPlan, PlanInput, Workload,
+};
 use barellm_tok::vocab::Vocab;
 
 use crate::barellm_loader::BarellmLoadedModel;
@@ -541,60 +544,136 @@ pub(crate) fn check_gpu_floor() -> std::result::Result<(), String> {
 pub struct GpuCtx {
     pub(crate) gpu: barellm_cuda::DecodeGpu,
     pub(crate) experts: std::cell::RefCell<barellm_cuda::BarellmExpertProvider>,
-    /// Resident expert slots (from free-VRAM sizing) — gen logs it.
+    /// Resident expert slots (planner-sized, [`size_run`]) — gen logs it.
     pub(crate) vram_experts: usize,
 }
 
-/// VRAM expert-cache slot count from free VRAM and per-expert cost (both
-/// MiB). Reserves headroom for the non-expert VRAM a decode needs — per-token
-/// block uploads, KV cache, activations, output head, driver context,
-/// allocator fragmentation — so a generation that fills the expert cache
-/// cannot OOM the card. A flat 1.5 GiB reserve sized the cache to fill
-/// ~12.7 GiB of a 16 GiB card and OOMed once decode routed to enough
-/// distinct experts (task-6 rig); reserve the larger of 1.5 GiB and 40% of
-/// free VRAM instead, so the headroom scales with the card. `free_mib == 0`
-/// (VRAM query failed) keeps the 320-slot whole-model workset floor.
-#[cfg(feature = "gpu")]
-fn expert_vram_slots(free_mib: usize, per_expert_mib: usize) -> usize {
-    if free_mib == 0 {
-        return 320;
-    }
-    // 40% of free VRAM (2/5), floored at 1.5 GiB for non-expert decode state.
-    let reserve_mib = (free_mib * 2 / 5).max(1536);
-    let usable = free_mib.saturating_sub(reserve_mib);
-    (usable / per_expert_mib).max(64)
+/// VRAM held back for the non-expert decode state — per-token block
+/// uploads, KV growth, activations, output head, driver context, allocator
+/// fragmentation — when the planner sizes the GPU expert cache. The VALUE
+/// is kept from the hand-rolled era (1536 MiB, the task-6 OOM fix's floor
+/// term); the 40%-of-free scaling and the 320-slot workset floor that
+/// lived beside it are superseded by [`size_run`]. Task 8 re-rules the
+/// constant from A/B data if measurement disagrees (record either way —
+/// epic ledger).
+///
+/// N5 ledger note (plan-reviewer): on a dev-box-like sample the plan
+/// commits essentially ALL free VRAM — trunk Vram ≈ 9.1 GiB padded +
+/// ~4.2 GiB expert slots + 1.5 GiB reserve ≈ 14.8 GiB — while barellm-cuda
+/// `kv.rs` grows its KV budget independently (a quarter of init-free VRAM,
+/// untouched per M12) OUTSIDE this charge. The live-free growth gate +
+/// Task 8's long-run trajectory are the only backstops; recorded here so
+/// the reserve re-ruling accounts for it.
+const RESERVE_VRAM_BYTES: u64 = 1536 * 1024 * 1024;
+
+/// Size a GPU run with the planner (todo #66): the workload (derived from
+/// the loaded model by [`crate::api::accounting::build_workload`]) and a
+/// machine sample go through [`plan`] with `Consumer::Gpu` and the
+/// [`RESERVE_VRAM_BYTES`] hold-back. Pure — no device, no files — so the
+/// default build tests it directly.
+///
+/// M10 two-pass override: if pass 1's host RAM after weights can hold the
+/// WHOLE expert tier (`ram_after_weights >= expert_count ×
+/// ram_expert_bytes`), pass 2 re-plans with
+/// `ram_expert_slots_override = Some(expert_count)` and pass 2 wins — the
+/// tier is then probe-independent. The disk probe stays informational:
+/// placement must not hinge on it (the dev box's measured disk would
+/// otherwise shrink the tier to the working set and miss every token —
+/// epic ledger, Task 1 ruling).
+///
+/// `expert_cache: Some(n)` replaces the VRAM slot count only (gen
+/// `--expert-cache` semantics preserved); the RAM tier is untouched.
+///
+/// Returns the plan plus the EFFECTIVE slot counts (override applied on
+/// the VRAM side). Errors are strings: floor refusal or a zero expert
+/// size — the caller logs and decides (gen hard-fails, serve falls back).
+#[allow(
+    dead_code,
+    reason = "only GpuCtx::new (cfg feature = gpu) calls this; the default build keeps the pure sizing tests runnable"
+)]
+pub(crate) fn size_run(
+    machine: &MachineSample,
+    workload: &Workload,
+    expert_cache: Option<usize>,
+) -> Result<(MemoryPlan, usize, usize), String> {
+    let input = PlanInput {
+        consumer: Consumer::Gpu,
+        machine,
+        workload,
+        reserve_vram_bytes: RESERVE_VRAM_BYTES,
+        ram_expert_slots_override: None,
+    };
+    let pass1 = plan(&input).map_err(|e| e.to_string())?;
+    // M10: whole tier fits on the host after weights → the tier is
+    // expert_count, never the probe.
+    let full_tier_fits = pass1.ram_after_weights
+        >= workload.expert_count.saturating_mul(workload.ram_expert_bytes);
+    let chosen = if full_tier_fits {
+        let override_input = PlanInput {
+            ram_expert_slots_override: Some(workload.expert_count),
+            ..input
+        };
+        plan(&override_input).map_err(|e| e.to_string())?
+    } else {
+        pass1
+    };
+    let vram_slots = match expert_cache {
+        Some(n) => n,
+        None => chosen.vram_expert_slots as usize,
+    };
+    Ok((chosen, vram_slots, chosen.ram_expert_slots as usize))
 }
 
 #[cfg(feature = "gpu")]
 impl GpuCtx {
-    /// Build the GPU decode context: VRAM-derived expert slot sizing (or an
-    /// explicit override), the three-level expert provider reading the
-    /// .barellm file directly, and the kernel context. Extracted from
-    /// `gen_cmd` so `gen` and `serve` size and initialize identically (one
-    /// source of truth). Errors are strings the caller logs and decides on:
-    /// gen hard-fails (the user asked for GPU), serve falls back to CPU.
+    /// Build the GPU decode context: planner-sized expert slots
+    /// ([`size_run`] — `budget::plan` with the M10 two-pass override, or an
+    /// explicit `--expert-cache` VRAM override), the three-level expert
+    /// provider reading the .barellm file directly, and the kernel context.
+    /// Extracted from `gen_cmd` so `gen` and `serve` size and initialize
+    /// identically (one source of truth — the memory plan is logged HERE,
+    /// both paths report it). Errors are strings the caller logs and
+    /// decides on: gen hard-fails (the user asked for GPU), serve falls
+    /// back to CPU.
     pub(crate) fn new(
         model: &BarellmLoadedModel,
         model_path: &Path,
         expert_cache: Option<usize>,
     ) -> std::result::Result<Self, String> {
-        // Qwen4-35B expert FFN dimension from metadata.
-        let expert_ffn = 512;
+        use barellm_core::model::budget::{measure_sequential_read_bps, read_linux_meminfo};
 
-        // Size the expert cache from *actual* free VRAM at startup, not a
-        // hardcoded guess. Each resident expert is 12 MiB (3 × 4 MiB f32
-        // for gate/up/down). The headroom policy lives in `expert_vram_slots`.
-        let vram_experts = match expert_cache {
-            Some(n) => n,
-            None => {
-                let per_expert_mib: usize = (expert_ffn * model.config.n_embd * 4 * 3) >> 20;
-                let free_mib = barellm_cuda::Cuda::init()
-                    .and_then(|c| c.mem_info())
-                    .map(|(free, _total)| free >> 20)
-                    .unwrap_or(0);
-                expert_vram_slots(free_mib, per_expert_mib)
-            }
+        // Expert FFN dimension from the loaded config (never hardcoded —
+        // the pre-task-3 code pinned 512).
+        let expert_ffn = model.config.n_ff_expert;
+
+        // Machine sample for the planner: CUDA free/total VRAM + host
+        // totals + an INFORMATIONAL sequential-read probe (M10: the tier
+        // override makes placement probe-independent; the probe only
+        // matters when the fit-guard fails). Probe failure → 0 → the plan
+        // reports the disk as slow.
+        let cuda = barellm_cuda::Cuda::init().map_err(|e| format!("CUDA init failed: {e}"))?;
+        let (free, total) = cuda
+            .mem_info()
+            .map_err(|e| format!("VRAM query failed: {e}"))?;
+        let (total_ram, avail_ram) = read_linux_meminfo()
+            .ok_or("could not read /proc/meminfo (MemTotal / MemAvailable)")?;
+        let machine = MachineSample {
+            total_vram_bytes: total as u64,
+            free_vram_bytes: free as u64,
+            total_ram_bytes: total_ram,
+            available_ram_bytes: avail_ram,
+            nvme_bytes_per_sec: measure_sequential_read_bps(model_path, 256 << 20).unwrap_or(0),
         };
+
+        // Size the run: workload derived from the loaded structs, plan from
+        // budget::plan. Log the plan once — gen and serve share this
+        // constructor, so both report identically.
+        let workload = crate::api::accounting::build_workload(model);
+        let (plan_out, vram_experts, ram_tier) = size_run(&machine, &workload, expert_cache)?;
+        eprintln!("barellm gpu: {plan_out}");
+        eprintln!(
+            "barellm gpu: expert sizing: {vram_experts} VRAM slots, {ram_tier} RAM tier slots"
+        );
 
         // Open file for expert provider (needs direct file access).
         let expert_file = std::fs::File::open(model_path)
@@ -1060,59 +1139,129 @@ mod tests {
         assert_eq!(FinishReason::Length.as_str(), "length");
     }
 
-    // -- expert VRAM cache sizing (task-6 OOM fix) ---------------------------
+    // -- size_run (todo #66): planner-driven GPU sizing ----------------------
     //
-    // The 16 GiB dev card OOMed in the task-6 rig: the old flat 1.5 GiB
-    // reserve sized the expert cache to (14538 − 1536)/12 = 1083 slots
-    // = 12.7 GiB, and with ~2.2 GiB of non-expert VRAM (block uploads, KV,
-    // activations, driver) a generation that filled the cache exceeded the
-    // ~14.2 GiB free. The fix reserves the larger of 1.5 GiB and 40% of free
-    // VRAM, so the cache can never grow past what leaves real headroom.
+    // PURE: synthetic MachineSample/Workload, default build — no CUDA, no
+    // files, no model. The dev-box-like workload pins the verified Qwen4-35B
+    // numbers from budget.rs's test helpers (qwen_cfg + top_stub(2,2048,16,16)
+    // goldens): trunk 7,216,124,416 / resident-vram 6,621,773,952 /
+    // kv 47,400 per token. The stub top makes the host charge negligible,
+    // which only makes the M10 fit-guard EASIER to pass — the real top
+    // (~4 GB eager) still fits the 44 GiB dev box (task-3 report arithmetic).
 
-    #[test]
-    #[cfg(feature = "gpu")]
-    fn expert_vram_slots_leaves_40_percent_headroom_on_a_16gb_card() {
-        // 16 GiB card, ~14.2 GiB free, 12 MiB/expert. reserve = max(1536,
-        // 14538*2/5 = 5815) = 5815; usable = 8723; 8723/12 = 726 slots
-        // (~8.5 GiB), leaving ~5.7 GiB for non-expert VRAM.
-        assert_eq!(expert_vram_slots(14538, 12), 726);
+    use barellm_core::model::budget::{
+        MachineSample, Placement, NVME_FAST_BPS, NVME_SLOW_BPS, Workload,
+    };
+
+    /// Dev-box-like machine: 16 GiB card, 64 GB RAM. `free_vram` and the
+    /// probe rate vary per test.
+    fn dev_machine(free_vram: u64, bps: u64) -> MachineSample {
+        MachineSample {
+            total_vram_bytes: 16 << 30,
+            free_vram_bytes: free_vram,
+            total_ram_bytes: 64 << 30,
+            available_ram_bytes: 44 << 30,
+            nvme_bytes_per_sec: bps,
+        }
+    }
+
+    /// 14.8 GiB of free VRAM — the realistic startup figure on the dev
+    /// box (driver + basalt-style load already claim ~1.2 GiB of 16).
+    fn dev_free_vram() -> u64 {
+        (14.8f64 * (1u64 << 30) as f64) as u64
+    }
+
+    /// Qwen4-35B workload at the verified geometry (see section comment).
+    fn dev_workload() -> Workload {
+        Workload {
+            trunk_bytes: 7_216_124_416,
+            top_host_bytes: 65_664, // 4 × stub-top buffers (negligible)
+            trunk_vram_bytes: 6_621_773_952,
+            ngram_bytes: 40_960_917_504, // PLE BF16 table — fits nowhere
+            expert_bytes: 12_582_912,    // expert_f32_bytes(512, 2048)
+            ram_expert_bytes: 1_769_472, // NVFP4 per expert
+            expert_count: 10_240,        // 40 trunk layers × 256 experts
+            experts_per_token: 320,      // 40 × top_k 8
+            bytes_per_context_token: 47_400,
+            context_limit: 1_048_576,
+        }
     }
 
     #[test]
-    #[cfg(feature = "gpu")]
-    fn expert_vram_slots_is_below_the_ooming_1083() {
-        // Regression guard: the flat 1.5 GiB reserve produced 1083 slots
-        // here and OOMed. The headroom fix must produce strictly fewer.
-        assert!(
-            expert_vram_slots(14538, 12) < 1083,
-            "cache must not grow back to the OOMing 1083-slot size"
-        );
+    fn size_run_dev_box_sizes_cache_and_full_tier() {
+        let machine = dev_machine(dev_free_vram(), NVME_SLOW_BPS);
+        let workload = dev_workload();
+        let (plan, vram_slots, ram_tier) =
+            size_run(&machine, &workload, None).expect("floor passes");
+        // Vram arm fits (resident subset ~6.2 GiB, padded ~6.9 GiB ≤ usable
+        // ~13.3 GiB): trunk placed in VRAM; the expert cache takes what the
+        // trunk leaves (> 0 slots).
+        assert!(vram_slots > 0, "expected a nonzero VRAM cache, got {vram_slots}");
+        assert_eq!(vram_slots, plan.vram_expert_slots as usize);
+        // M10 fit-guard: host RAM after weights (~34 GiB) holds the whole
+        // NVFP4 tier (10,240 × 1,769,472 ≈ 16.9 GiB) → override → full
+        // tier, regardless of the probe.
+        assert_eq!(ram_tier, 10_240);
+        assert_eq!(ram_tier, plan.ram_expert_slots as usize);
+        // The plan's Display is what GpuCtx::new logs — pin the shapes.
+        let shown = plan.to_string();
+        assert!(shown.contains("trunk:"), "{shown}");
+        assert!(shown.contains("experts:"), "{shown}");
     }
 
     #[test]
-    #[cfg(feature = "gpu")]
-    fn expert_vram_slots_scales_with_a_larger_card() {
-        // 32 GiB card, ~29.3 GiB free: reserve = max(1536, 30000*2/5 =
-        // 12000) = 12000; usable = 18000; 18000/12 = 1500 slots. The fix
-        // scales with the card rather than reserving a fixed amount.
-        assert_eq!(expert_vram_slots(30000, 12), 1500);
+    fn size_run_zero_free_vram_keeps_floor() {
+        // RULING (plan-reviewer N3): the old hand-rolled 320-slot workset
+        // floor predates the planner and is superseded. Zero — or
+        // sub-reserve — free VRAM saturates usable VRAM to 0, the Vram arm
+        // cannot fit, the trunk falls to the Ram arm, and the host still
+        // holds the whole expert tier: 0 VRAM slots + FULL tier, no panic.
+        // (With the tier guard failing too, the residual stays interpretable
+        // via the Task 1 IO counters.)
+        for free in [0u64, 1 << 30] {
+            let machine = dev_machine(free, NVME_SLOW_BPS);
+            let workload = dev_workload();
+            let (plan, vram_slots, ram_tier) =
+                size_run(&machine, &workload, None).expect("floor passes");
+            assert_eq!(vram_slots, 0, "free={free}");
+            assert_eq!(plan.vram_expert_slots, 0, "free={free}");
+            assert_eq!(ram_tier, 10_240, "free={free}: full tier on host");
+            assert_eq!(plan.trunk, Placement::Ram, "free={free}");
+        }
     }
 
     #[test]
-    #[cfg(feature = "gpu")]
-    fn expert_vram_slots_zero_free_vram_keeps_workset_floor() {
-        // VRAM query failure (free == 0) → 320-slot whole-model workset
-        // floor, unchanged by the headroom fix.
-        assert_eq!(expert_vram_slots(0, 12), 320);
+    fn size_run_tier_slots_are_probe_independent() {
+        // Review Focus 2 via size_run (M10): when the fit-guard passes, the
+        // tier comes from the override (expert_count), never from the disk
+        // probe — failed (0), slow, and fast rates all agree, and the VRAM
+        // placement/trunk arm is probe-independent too.
+        let workload = dev_workload();
+        let free = dev_free_vram();
+        let mut baseline: Option<(usize, Placement)> = None;
+        for bps in [0u64, NVME_SLOW_BPS, NVME_FAST_BPS] {
+            let machine = dev_machine(free, bps);
+            let (plan, vram_slots, ram_tier) =
+                size_run(&machine, &workload, None).expect("floor passes");
+            assert_eq!(ram_tier, 10_240, "bps={bps}");
+            let cur = (vram_slots, plan.trunk);
+            match baseline {
+                None => baseline = Some(cur),
+                Some(b) => assert_eq!(b, cur, "bps={bps} drifted from the probe-0 baseline"),
+            }
+        }
     }
 
     #[test]
-    #[cfg(feature = "gpu")]
-    fn expert_vram_slots_reserve_floor_dominates_tiny_free_vram() {
-        // Tiny free VRAM: the 40% term (2000*2/5 = 800 MiB) is below the
-        // 1.5 GiB floor, so the floor wins. usable = 2000 − 1536 = 464;
-        // 464/12 = 38 → raised to the 64-slot minimum.
-        assert_eq!(expert_vram_slots(2000, 12), 64);
+    fn size_run_expert_cache_override_replaces_only_vram_slots() {
+        // `--expert-cache N` semantics preserved: the override replaces the
+        // VRAM slot count only; the RAM tier is untouched.
+        let machine = dev_machine(dev_free_vram(), NVME_SLOW_BPS);
+        let workload = dev_workload();
+        let (_plan, vram_slots, ram_tier) =
+            size_run(&machine, &workload, Some(7)).expect("floor passes");
+        assert_eq!(vram_slots, 7);
+        assert_eq!(ram_tier, 10_240);
     }
 
     // -- todo #64: IO attribution line + progress format pins --------------

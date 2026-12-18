@@ -14,11 +14,16 @@
 //!   flat tools, function_call items, Responses SSE framing.
 //! - [`anthropic`]: the Anthropic `/v1/messages` wire surface (todo #59) —
 //!   messages with content blocks, `tool_use`/`tool_result`, thinking.
+//! - [`accounting`]: GPU planner workload derivation (todo #66) —
+//!   [`accounting::build_workload`] turns a loaded model into a
+//!   [`barellm_core::model::budget::Workload`]; [`core::size_run`] consumes
+//!   it. Pure sizing: no device, no decode.
 //!
 //! The server itself (todo #57) routes `/health`, `/v1/models`, and the
 //! `/v1/*` endpoints to these modules' handlers and enforces the request
 //! body cap; all model inference flows through [`core::Engine`].
 
+pub mod accounting;
 pub mod anthropic;
 pub mod core;
 pub mod openai_chat;

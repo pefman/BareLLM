@@ -1235,65 +1235,60 @@ pub(crate) mod test_support {
     /// A minimal `BarellmLoadedModel` (mirrors the expert-slice test's
     /// direct-construction pattern; `slice_test_cfg` geometry).
     pub fn synthetic_engine_model() -> BarellmLoadedModel {
+        synthetic_model(
+            synthetic_engine_config(),
+            synthetic_engine_ple(),
+            None,
+            TopWeights::default(),
+        )
+    }
+
+    /// Construction-only synthetic model over an ARBITRARY config + PLE
+    /// (todo #66: the accounting tests build geometries that differ in
+    /// `n_experts` / `n_ff_expert` to pin formula scaling). Same
+    /// zero-byte backing-file pattern as [`synthetic_engine_model`]: the
+    /// file is never read. The tensor map is empty unless
+    /// `ple_table_rows` is `Some(n)`, in which case a
+    /// `per_layer_token_embd.weight` descriptor of shape
+    /// `[embed_dim, n]` is inserted — dims only, bytes never read — so
+    /// PLE-row accounting can derive `ngram_bytes` from the rows struct.
+    pub fn synthetic_model(
+        config: ModelConfig,
+        ple: PleConfig,
+        ple_table_rows: Option<usize>,
+        top: TopWeights,
+    ) -> BarellmLoadedModel {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
-            "barellm_engine_synthetic_{}.barellm",
-            std::process::id()
+            "barellm_synthetic_model_{}_{}.barellm",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        // Zero bytes: the construction test never reads through the file.
-        let file = File::create(&path).expect("create synthetic engine file");
-        let tensors: HashMap<String, BarellmTensorInfo> = HashMap::new();
+        // Zero bytes: construction tests never read through the file.
+        let file = File::create(&path).expect("create synthetic model file");
+        let mut tensors: HashMap<String, BarellmTensorInfo> = HashMap::new();
+        if let Some(rows) = ple_table_rows {
+            let name = "per_layer_token_embd.weight".to_string();
+            tensors.insert(
+                name.clone(),
+                BarellmTensorInfo {
+                    name,
+                    dtype: "BF16".to_string(),
+                    shape: vec![ple.embed_dim, rows],
+                    offset: 0,
+                    size: 0,
+                },
+            );
+        }
         BarellmLoadedModel {
             reader: std::cell::RefCell::new(BarellmFileReader {
                 file: file.try_clone().expect("clone synthetic file"),
                 tensors,
                 raw_scratch: Vec::new(),
             }),
-            config: ModelConfig {
-                block_count: 1,
-                trunk_layers: 1,
-                nextn_predict_layers: 0,
-                context_length: 1024,
-                n_embd: 128,
-                n_head: 16,
-                n_head_kv: 2,
-                key_length: 256,
-                value_length: 256,
-                rope_dim: 64,
-                rope_sections: [11, 11, 10],
-                theta: 1e7,
-                rms_eps: 1e-6,
-                n_experts: 2,
-                top_k: 8,
-                n_ff_expert: 64,
-                n_ff_shared: 64,
-                ssm_conv_kernel: 4,
-                ssm_state: 128,
-                ssm_groups: 16,
-                ssm_dt_rank: 32,
-                ssm_inner: 4096,
-                full_attention_interval: 4,
-                hc_count: 4,
-                hc_lowrank: 256,
-                indexer_heads: 4,
-                indexer_key_dim: 128,
-                indexer_top_k: 2048,
-                recurrent_layers: vec![true],
-                compress_ratios: vec![0],
-            },
-            ple: PleConfig {
-                ple_layers: vec![],
-                ngram_size: 3,
-                heads_per_ngram: 8,
-                n_heads: 16,
-                conv_kernel: 4,
-                eos_token: 248_044,
-                image_token: 248_056,
-                embed_dim: 128,
-                multipliers: vec![1, 2, 3],
-                head_offsets: vec![0; 16],
-                head_vocab_sizes: vec![1; 16],
-            },
-            top: TopWeights::default(),
+            config,
+            ple,
+            top,
             file_handle: file,
             // Never indexed by a construction test; decoding would fail
             // fast on the empty tensor map (intended).
@@ -1301,6 +1296,57 @@ pub(crate) mod test_support {
             validated: std::cell::RefCell::new(HashSet::new()),
             gamma_cache: std::cell::RefCell::new(HashMap::new()),
             io_trunk_bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn synthetic_engine_config() -> ModelConfig {
+        ModelConfig {
+            block_count: 1,
+            trunk_layers: 1,
+            nextn_predict_layers: 0,
+            context_length: 1024,
+            n_embd: 128,
+            n_head: 16,
+            n_head_kv: 2,
+            key_length: 256,
+            value_length: 256,
+            rope_dim: 64,
+            rope_sections: [11, 11, 10],
+            theta: 1e7,
+            rms_eps: 1e-6,
+            n_experts: 2,
+            top_k: 8,
+            n_ff_expert: 64,
+            n_ff_shared: 64,
+            ssm_conv_kernel: 4,
+            ssm_state: 128,
+            ssm_groups: 16,
+            ssm_dt_rank: 32,
+            ssm_inner: 4096,
+            full_attention_interval: 4,
+            hc_count: 4,
+            hc_lowrank: 256,
+            indexer_heads: 4,
+            indexer_key_dim: 128,
+            indexer_top_k: 2048,
+            recurrent_layers: vec![true],
+            compress_ratios: vec![0],
+        }
+    }
+
+    fn synthetic_engine_ple() -> PleConfig {
+        PleConfig {
+            ple_layers: vec![],
+            ngram_size: 3,
+            heads_per_ngram: 8,
+            n_heads: 16,
+            conv_kernel: 4,
+            eos_token: 248_044,
+            image_token: 248_056,
+            embed_dim: 128,
+            multipliers: vec![1, 2, 3],
+            head_offsets: vec![0; 16],
+            head_vocab_sizes: vec![1; 16],
         }
     }
 
