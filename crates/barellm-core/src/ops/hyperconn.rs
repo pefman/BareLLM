@@ -231,12 +231,20 @@ pub fn hc_combine(
     assert_eq!(block_out.len(), dim * nt, "hc_combine: block_out length");
     assert_eq!(inject.len(), hc * nt, "hc_combine: inject length");
     assert!(hc > 0 && nt > 0, "hc_combine: hc/nt must be > 0");
+    // T1.7 hoist (F18/P10): w = 2*sigmoid(inject) depends only on (s, t) —
+    // build the [hc*nt] buffer ONCE before the d-loop instead of recomputing
+    // the sigmoid per d (dim-folded, ~650k redundant exp()/token at Qwen4
+    // geometry). Bit-exact: same sigmoid calls, same values, same downstream
+    // arithmetic — only the computation moves.
+    let mut w = vec![0.0f32; hc * nt];
+    for st in 0..hc * nt {
+        w[st] = 2.0f32 * sigmoid(inject[st]);
+    }
     for d in 0..dim {
         for s in 0..hc {
             for t in 0..nt {
-                let w = 2.0f32 * sigmoid(inject[s * nt + t]);
                 let idx = (d * hc + s) * nt + t;
-                out[idx] = residual[idx] + block_out[d * nt + t] * w;
+                out[idx] = residual[idx] + block_out[d * nt + t] * w[s * nt + t];
             }
         }
     }
@@ -473,5 +481,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 1.7 — hc_combine sigmoid-hoist parity guard (T1 bit-exact).
+    //
+    // F18/P10: `w = 2*sigmoid(inject)` depends only on (s, t) but was
+    // recomputed for every `d` (dim 2048x => ~650k redundant exp()/token).
+    // The hoist builds the `[hc*nt]` w buffer ONCE before the d-loop. Same
+    // sigmoid calls, same values, same downstream arithmetic — no byte may
+    // change (the platform-libm caveat applies to *computing* sigmoid, not
+    // reusing the result).
+    //
+    // Golden captured by RUNNING the pre-hoist code (2026-12-18,
+    // bit-identical across two runs); never hand-written. Geometry: hc = 4
+    // is the real hc_count; the hoist is dim-invariant, so dim/nt stay small.
+    // -----------------------------------------------------------------------
+
+    const GOLDEN_HC_COMBINE: [u32; 24] = [
+        0x3f011dea, 0x3fafb278, 0x3f6a5c90, 0x3fe07698, 0x3f16ce8a, 0x3fb0fba3, 0x3ed40a1e, 0x3fabae9a,
+        0x3feaaf47, 0x3e7252fb, 0x3fea0032, 0x3e9f6090, 0x3ff14281, 0x3f5fa2e8, 0x3f912705, 0x3f8cff90,
+        0x3fcef561, 0x3f8fe848, 0x3fe26cd0, 0x3fd09520, 0x3fee5b34, 0x3ff0296e, 0x3fb9d81d, 0x3fbf3f32
+    ];
+
+    #[test]
+    fn hc_combine_hoist_parity() {
+        let (dim, hc, nt) = (3usize, 4usize, 2usize);
+        let residual = det_f32s(dim * hc * nt, 61);
+        let block = det_f32s(dim * nt, 62);
+        let inject = det_f32s(hc * nt, 63);
+        let mut out = vec![0.0f32; dim * hc * nt];
+        hc_combine(&mut out, &residual, &block, &inject, dim, hc, nt);
+        let bits: Vec<u32> = out.iter().map(|f| f.to_bits()).collect();
+        assert_eq!(
+            bits,
+            GOLDEN_HC_COMBINE.to_vec(),
+            "hc_combine bits diverged from the captured pre-hoist golden"
+        );
     }
 }

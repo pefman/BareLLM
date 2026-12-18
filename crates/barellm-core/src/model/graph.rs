@@ -28,7 +28,7 @@ use crate::ops::{
         apply_attn_gate, build_sel_mask, indexer_scores, pool_new_keys, split_wq_heads,
     },
     rmsnorm::{rmsnorm_1pw, rmsnorm_plain},
-    rope::{apply_rotary, inv_freq, mrope_angles},
+    rope::{apply_rotary_table, inv_freq, mrope_angles, sin_cos_table},
     ssm_conv::ssm_conv_decode_step,
 };
 
@@ -689,20 +689,24 @@ fn qsa_block(
     );
     // Per-head norm + rope. The indexer uses plain (non-M-RoPE) rope at inp_pos;
     // for single-sequence decode the position is the same across sections, so we
-    // build a single-pos angle set.
+    // build a single-pos angle set. T1.7 (F16/B2): the angle set is
+    // head-invariant — build it, and its sin/cos table, ONCE per token/layer
+    // instead of per head, and reuse the norm/rotated scratch across heads
+    // instead of reallocating per head.
     let mut q_idx = vec![0.0; n_idx_h * idx_dim];
+    let idx_angles: Vec<f32> = inv_freq
+        .iter()
+        .map(|&f| (t as f32) * f)
+        .collect();
+    let idx_sc = sin_cos_table(&idx_angles);
+    let mut normed = vec![0.0; idx_dim];
+    let mut rotated = vec![0.0; idx_dim];
     for h in 0..n_idx_h {
         let qs = &q_idx_full[h * idx_dim..(h + 1) * idx_dim];
-        let mut normed = vec![0.0; idx_dim];
         rmsnorm_plain(&mut normed, qs, blk.index_q_norm.as_ref().unwrap(), cfg.rms_eps);
         // Plain rope at the token position (indexer uses inp_pos, not M-RoPE
         // sections — the head dims beyond rope_dim pass through).
-        let angles: Vec<f32> = inv_freq
-            .iter()
-            .map(|&f| (t as f32) * f)
-            .collect();
-        let mut rotated = vec![0.0; idx_dim];
-        apply_rotary(&mut rotated, &normed, &angles);
+        apply_rotary_table(&mut rotated, &normed, &idx_sc);
         q_idx[h * idx_dim..(h + 1) * idx_dim].copy_from_slice(&rotated);
     }
 
@@ -751,9 +755,13 @@ fn qsa_block(
     let mut gate = vec![0.0; n_head * head_dim];
     split_wq_heads(&mut q, &mut gate, &q_full, n_head, head_dim);
 
-    // Per-head Q norm + rope.
+    // Per-head Q norm + rope. T1.7 (F16/B2): the angle set is shared by every
+    // head (and the K loop below) — its sin/cos table is built once per
+    // token/layer, and the rotated scratch is reused across heads.
     let q_ang = mrope_angles(inv_freq, &mrope_pos, &cfg.rope_sections);
+    let q_sc = sin_cos_table(&q_ang);
     let mut q_normed = vec![0.0; n_head * head_dim];
+    let mut rotated = vec![0.0; head_dim];
     for h in 0..n_head {
         rmsnorm_1pw(
             &mut q_normed[h * head_dim..(h + 1) * head_dim],
@@ -761,12 +769,12 @@ fn qsa_block(
             blk.attn_q_norm.as_ref().unwrap(),
             cfg.rms_eps,
         );
-        let mut rotated = vec![0.0; head_dim];
-        apply_rotary(&mut rotated, &q_normed[h * head_dim..(h + 1) * head_dim], &q_ang);
+        apply_rotary_table(&mut rotated, &q_normed[h * head_dim..(h + 1) * head_dim], &q_sc);
         q_normed[h * head_dim..(h + 1) * head_dim].copy_from_slice(&rotated);
     }
 
     // K: project, reshape [n_head_kv][head_dim], per-head norm + rope, cache.
+    // (Reuses `rotated` + `q_sc` from the Q loop — same angle set, T1.7.)
     let mut k_full = vec![0.0; n_head_kv * head_dim];
     matvec_f32(blk.attn_k.as_ref().unwrap(), n_head_kv * head_dim, dim, cur, &mut k_full);
     let mut k_normed = vec![0.0; n_head_kv * head_dim];
@@ -777,8 +785,7 @@ fn qsa_block(
             blk.attn_k_norm.as_ref().unwrap(),
             cfg.rms_eps,
         );
-        let mut rotated = vec![0.0; head_dim];
-        apply_rotary(&mut rotated, &k_normed[h * head_dim..(h + 1) * head_dim], &q_ang);
+        apply_rotary_table(&mut rotated, &k_normed[h * head_dim..(h + 1) * head_dim], &q_sc);
         k_normed[h * head_dim..(h + 1) * head_dim].copy_from_slice(&rotated);
     }
     state.k_cache.extend_from_slice(&k_normed);
@@ -1372,5 +1379,249 @@ mod tests {
             let bb: Vec<u32> = b.iter().map(|f| f.to_bits()).collect();
             assert_eq!(ba, bb, "token {i}: cached output diverged from uncached");
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 1.7 — QSA angle/indexer hoist parity guard (T1 bit-exact).
+    //
+    // `qsa_block` used to rebuild the indexer rope angle set per head and
+    // recompute `sin_cos` per head inside `apply_rotary` (F16/B2). The hoists
+    // (angle set + sin/cos table built once per token/layer, scratch reused
+    // across heads) must not change a byte. The golden below was captured by
+    // RUNNING the pre-hoist code — never hand-written — and re-checks it
+    // after every change to the QSA angle path.
+    // -----------------------------------------------------------------------
+
+    /// Single-trunk-block config whose block 0 is FULL-ATTENTION.
+    /// `layer_is_linear` derives the family from `full_attention_interval`
+    /// (`(bid+1) % interval != 0` => GDN), so interval 1 makes every trunk
+    /// block QSA. Everything else stays at real Qwen4 geometry (n_embd 2048,
+    /// n_head 16, head_dim 256, idx_dim 128, kpool 4, top-8 of 256, hc 4).
+    fn qsa_parity_cfg() -> ModelConfig {
+        ModelConfig {
+            block_count: 2,
+            trunk_layers: 1,
+            nextn_predict_layers: 1,
+            context_length: 1_048_576,
+            n_embd: 2048,
+            n_head: 16,
+            n_head_kv: 2,
+            key_length: 256,
+            value_length: 256,
+            rope_dim: 64,
+            rope_sections: [11, 11, 10],
+            theta: 1e7,
+            rms_eps: 1e-6,
+            n_experts: 256,
+            top_k: 8,
+            n_ff_expert: 512,
+            n_ff_shared: 512,
+            ssm_conv_kernel: 4,
+            ssm_state: 128,
+            ssm_groups: 16,
+            ssm_dt_rank: 32,
+            ssm_inner: 4096,
+            full_attention_interval: 1,
+            hc_count: 4,
+            hc_lowrank: 256,
+            indexer_heads: 4,
+            indexer_key_dim: 128,
+            indexer_top_k: 2048,
+            recurrent_layers: vec![false; 2],
+            compress_ratios: vec![4, 0],
+        }
+    }
+
+    /// Synthetic FULL-ATTENTION block at parity geometry, deterministic tame
+    /// noise in [-0.5, 0.5) (same fill scheme as `synth_parity_block`,
+    /// distinct seed base). `ffn_gate_inp` is ALL ZEROS (router pins ids
+    /// [0..7]); expert tensors carry only the 8 selectable slots; QSA tensor
+    /// shapes are the loader's `validate` contract (attn_q [n_head·2·head_dim]
+    /// [n_embd], attn_{q,k}_norm [head_dim] shared gamma, index norms [idx_dim]).
+    /// GDN fields stay `None` (family exclusivity).
+    fn synth_qsa_parity_block(bid: usize) -> BlockWeights {
+        use crate::test_helpers::det_f32s;
+        const DIM: usize = 2048; // n_embd
+        const HC: usize = 4;
+        const LR: usize = 256; // hc_lowrank
+        const N_FF: usize = 512;
+        const N_SLOTS: usize = 8; // top_k
+        const N_HEAD: usize = 16;
+        const N_HEAD_KV: usize = 2;
+        const HEAD_DIM: usize = 256; // key_length
+        const IDX_DIM: usize = 128; // indexer_key_dim
+        const N_IDX_H: usize = 4; // indexer_heads
+        let hc_dim = DIM * HC;
+
+        // Distinct seed base from synth_parity_block so the two synthetic
+        // blocks never share tensor values.
+        let mut seed = 0x9e3779b9_7f4a7c15u64 ^ ((bid as u64) << 32);
+        let mut next_seed = || {
+            seed = seed
+                .wrapping_mul(2862933555777941757)
+                .wrapping_add(3037000493);
+            seed
+        };
+        let mut fill = |n: usize| -> Vec<f32> {
+            let mut v = det_f32s(n, next_seed());
+            for x in v.iter_mut() {
+                *x -= 0.5;
+            }
+            v
+        };
+
+        let mut bw = BlockWeights {
+            hc_attn_norm: fill(hc_dim),
+            hc_ffn_norm: fill(hc_dim),
+            hc_attn_up: fill(hc_dim * LR),
+            hc_ffn_up: fill(hc_dim * LR),
+            hc_attn_down_inject: fill((LR + HC) * hc_dim),
+            hc_ffn_down_inject: fill((LR + HC) * hc_dim),
+            // All-zero router rows → all probs equal → ids [0..7] (tie scan).
+            ffn_gate_inp: vec![0.0; 256 * DIM],
+            ffn_gate_inp_shexp: fill(DIM),
+            gate_exps: fill(N_SLOTS * N_FF * DIM),
+            up_exps: fill(N_SLOTS * N_FF * DIM),
+            down_exps: fill(N_SLOTS * DIM * N_FF),
+            sh_gate: fill(N_FF * DIM),
+            sh_up: fill(N_FF * DIM),
+            sh_down: fill(DIM * N_FF),
+            ..Default::default()
+        };
+        // QSA family tensors.
+        bw.attn_q = Some(fill(N_HEAD * 2 * HEAD_DIM * DIM));
+        bw.attn_q_norm = Some(fill(HEAD_DIM));
+        bw.attn_k = Some(fill(N_HEAD_KV * HEAD_DIM * DIM));
+        bw.attn_k_norm = Some(fill(HEAD_DIM));
+        bw.attn_v = Some(fill(N_HEAD_KV * HEAD_DIM * DIM));
+        bw.attn_output = Some(fill(DIM * N_HEAD * HEAD_DIM));
+        bw.index_q = Some(fill(N_IDX_H * IDX_DIM * DIM));
+        bw.index_k = Some(fill(IDX_DIM * DIM));
+        bw.index_q_norm = Some(fill(IDX_DIM));
+        bw.index_k_norm = Some(fill(IDX_DIM));
+        bw
+    }
+
+    /// The 8 slots the zero router selects, as owned `ExpertSlice`s from the
+    /// QSA synthetic block (what `fetch_expert` serves).
+    fn qsa_parity_expert_bank() -> Vec<ExpertSlice> {
+        const N_SLOTS: usize = 8;
+        const N_FF: usize = 512;
+        const DIM: usize = 2048;
+        let blk = synth_qsa_parity_block(0);
+        let chunk = N_FF * DIM;
+        (0..N_SLOTS)
+            .map(|eid| ExpertSlice {
+                gate: blk.gate_exps[eid * chunk..(eid + 1) * chunk].to_vec(),
+                up: blk.up_exps[eid * chunk..(eid + 1) * chunk].to_vec(),
+                down: blk.down_exps[eid * chunk..(eid + 1) * chunk].to_vec(),
+            })
+            .collect()
+    }
+
+    // Golden logit bit patterns for the QSA parity decode (4 positions
+    // t = 0..3, vocab 64) — captured by RUNNING the pre-hoist code
+    // (2026-12-18, bit-identical across two runs); never hand-written.
+    const GOLDEN_QSA_T0: [u32; 64] = [
+        0xbe355c87, 0xc009dfb7, 0xbeb43a60, 0xbee0df25, 0x3fbac99d, 0xbee6631d, 0x3e9f883c, 0xbf211897,
+        0xbf806750, 0x3e564ea6, 0xbf54b585, 0x3d5fbeb6, 0xbd0298a8, 0x3eae7c86, 0x3d5692ad, 0xbf050a5b,
+        0xbf9ac003, 0xbf88ab80, 0x3e0b3b82, 0x3f83f61f, 0xbef56a09, 0x3eb383c4, 0x3d99cf0d, 0xbf28ba35,
+        0xbe89f57e, 0x3f8e77a0, 0xbe0e3570, 0xbe09132d, 0xbeddeef0, 0xbffb67de, 0xbfd5c75e, 0xbe48d8f5,
+        0xbf9650f0, 0xbf1be8f7, 0xbf38668b, 0xbf582241, 0x3f1e2938, 0x3fc42556, 0x3f929143, 0x3f58a4a4,
+        0x3f0aa2fe, 0xbe8e233b, 0xbf6d2b20, 0x3e9769de, 0xbf96b386, 0xbf27b839, 0x3ef48502, 0xbf1172c7,
+        0x3f4eab84, 0xbf5cfa18, 0xc0101e50, 0x3f8d0d95, 0xbf5c3e22, 0xbffa4e7e, 0x3d91dda1, 0x3f84822d,
+        0x3f466149, 0xc0433cea, 0x3fab3644, 0xbf7ee516, 0xc018f2e7, 0x3f921a5c, 0xbf9e6829, 0x3eb2221f
+    ];
+
+    const GOLDEN_QSA_T1: [u32; 64] = [
+        0xbf5bf704, 0xbe985a2c, 0xbf0fb885, 0x3f2caea5, 0xbfc47792, 0xbe752185, 0xbe3d8ccc, 0xbe904bd1,
+        0xbf378bf3, 0xbd161da1, 0x3f2e8373, 0xbf91b89a, 0x3f8bdd55, 0xbe38409a, 0x3f262159, 0x3efca100,
+        0xbfb58372, 0x3f2680e1, 0xbfe3c8e0, 0xbec6a3a3, 0x3efdec2b, 0x3bcabcc0, 0x3ce8c1c3, 0x401586bb,
+        0x3f51b122, 0x3fce5ec0, 0xbf360e1a, 0x3ec688cb, 0x3f00bd11, 0xbeb007e6, 0xbfa7e929, 0x3e54f35c,
+        0x3f4d60e0, 0xbdd90f86, 0xbf5dead0, 0x40117798, 0x3eace932, 0x3f37dcfa, 0x3db38f0d, 0x3f8f0cb3,
+        0xbf7e6a8b, 0xbf3036d3, 0xbe34ebf9, 0xbe841e5b, 0x3f825d3a, 0xbf699fc3, 0xbf4230b8, 0x3ef14fba,
+        0x3f593915, 0x3f3b1643, 0xbf75ea41, 0x3eb09c78, 0x3fb3e777, 0xbf11cdc3, 0x3f007d29, 0x3f00ffa1,
+        0x3fbfd7fd, 0xbf420729, 0x3fbb974f, 0x3ff4d453, 0xbf485d90, 0x400a3543, 0xbc8f4be6, 0xbe5296af
+    ];
+
+    const GOLDEN_QSA_T2: [u32; 64] = [
+        0xbf41da83, 0x3e94ac3c, 0x3f09b906, 0xbdc4a2ad, 0x4002f0d9, 0x3fb58f5a, 0x3f2cf280, 0x3e75013e,
+        0xbfa6257b, 0x3e961dae, 0xbefdb13e, 0x3e8bf9ab, 0xbf09a84a, 0xbf4368b5, 0x3e50efb5, 0x3f647792,
+        0x3ecba8a6, 0xbe03b85c, 0xbfcf25d9, 0x3f450ed8, 0x3ff2d3df, 0x3e259ec4, 0xbe762fbc, 0x3f022268,
+        0x3e633ba4, 0xbf71c2e4, 0x3d35af1b, 0x3f16df96, 0x3eb829f6, 0x3f9eeb9d, 0x3ef448a6, 0x3e3398d7,
+        0xbf19124f, 0xbf4a18e4, 0xbf447fef, 0x3fcdfec8, 0xc0011283, 0xbdb7d570, 0x3f035745, 0xbde1e9b0,
+        0xc03bf5b3, 0xbf47148b, 0x3f1267d3, 0xbe0c5b04, 0xbf57c9de, 0x3e003af6, 0xbf6b064f, 0xbf844bcb,
+        0x3f780253, 0x3ea4a838, 0xbebe7c73, 0xbe5bc559, 0x40024d51, 0x3e9d749f, 0xbe117ec6, 0x3e93d068,
+        0x3ebacb7f, 0x3f6ec9f6, 0x40455d46, 0xbea02f9d, 0xbfb0f8b5, 0x3fc5e8ef, 0xbf31ba2f, 0xbfaa0025
+    ];
+
+    const GOLDEN_QSA_T3: [u32; 64] = [
+        0x3fe633cf, 0x3ee2350a, 0xbf08e4a1, 0x3f227d40, 0x3f3b9bd6, 0xbda6aa61, 0x3ddac722, 0xbfd6f8dc,
+        0xbfd189a7, 0xc0046ad7, 0x3e62969e, 0xc02bb352, 0xbfa4894b, 0xbfc632df, 0xbe184d88, 0x3f47da58,
+        0xbf408ec9, 0x3f09a2bb, 0xbde27cc4, 0x3f564d26, 0x3e9120c4, 0x3f91e699, 0x3f723a4a, 0xbfb22d20,
+        0x3f14cb72, 0x3fbbf3ee, 0xbf668069, 0x401a7bcb, 0x3e66fbb4, 0xbf64e7e7, 0xbf59e5d4, 0xbf98b551,
+        0xbfabab96, 0xbff3839e, 0x3ed9b3db, 0x3f484985, 0xbf8596a4, 0xbfc1a289, 0x40406775, 0xbe336534,
+        0xbef8501d, 0x3ee086b9, 0xbf1965c3, 0xbf35f874, 0xbf625f18, 0xbfd36943, 0x3ee2bd8e, 0x3fdb9f03,
+        0x3fcd2fa3, 0x3f77b7d1, 0x3ead7d2d, 0xbf857817, 0x3f309419, 0xbea8e0f1, 0xbf933104, 0x3ea2ab8a,
+        0x3f1fed33, 0xbf77747e, 0x3f516a55, 0xbe947fe6, 0x3ee4c6e3, 0x3e314c59, 0xc03d4d2d, 0x3fcedaf2
+    ];
+
+    /// QSA angle/indexer hoist parity guard: the hoisted angle set + sin/cos
+    /// table + reused scratch must reproduce the pre-hoist logits BIT-FOR-BIT
+    /// (T1). Goldens captured by running the pre-hoist code (2026-12-18,
+    /// bit-identical across two runs); never hand-written. Positions t = 0..3:
+    /// the pool completes at t = 3 ((t+1) % kpool == 0), so the indexer score
+    /// path runs on the last token.
+    #[test]
+    fn qsa_hoist_parity() {
+        const VOCAB: usize = 64;
+        let cfg = qsa_parity_cfg();
+        let ple = no_ple();
+        let top = parity_top(VOCAB);
+        let bank = qsa_parity_expert_bank();
+        let blk = strip_experts(synth_qsa_parity_block(0));
+        let mut state = DecodeState::new(&cfg, &ple);
+        let mut cache = HostExpertCache::host(64);
+
+        let mut fetch = |bid: usize, eid: usize| -> Result<ExpertSlice> {
+            assert_eq!(bid, 0, "single-block parity trunk");
+            assert!(eid < 8, "zero router must only select ids [0..7]");
+            Ok(bank[eid].clone())
+        };
+        let goldens = [
+            GOLDEN_QSA_T0,
+            GOLDEN_QSA_T1,
+            GOLDEN_QSA_T2,
+            GOLDEN_QSA_T3,
+        ];
+        for (i, &tok) in [1u32, 2, 3, 4].iter().enumerate() {
+            let logits = decode_token(
+                &cfg,
+                &ple,
+                &top,
+                |_| Ok(blk.clone()),
+                &mut fetch,
+                &mut cache,
+                &NoPleRows,
+                &mut state,
+                tok,
+            )
+            .expect("qsa parity decode");
+            let bits: Vec<u32> = logits.iter().map(|f| f.to_bits()).collect();
+            assert_eq!(
+                bits,
+                goldens[i].to_vec(),
+                "token {tok} (position {i}) logit bits diverged from the captured pre-hoist golden"
+            );
+        }
+
+        // Non-vacuity: the QSA path actually ran — the pool completed at
+        // t = 3 and every token appended its k/v/index cells.
+        let q = &state.qsa[0];
+        assert_eq!(q.n_pool, 1);
+        assert_eq!(q.k_cache.len(), 4 * 2 * 256);
+        assert_eq!(q.index_cache.len(), 4 * 128);
+        assert_eq!(q.kpool.len(), 128);
+        assert_eq!(q.pool_idxs, vec![0, 1, 2, 3]);
     }
 }
