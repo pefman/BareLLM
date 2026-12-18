@@ -840,9 +840,28 @@ fn gen_cmd(args: &[String]) -> i32 {
             // Qwen4-35B expert FFN dimension from metadata.
             let expert_ffn = 512;
             
-            // Model: 40 layers × 8 routed experts = 320 total. On RTX 5080 with
-            // ~14.5 GB free VRAM, we can fit ~960 experts (12 MB each). Use all 320.
-            let vram_experts = expert_cache.unwrap_or(1200);
+            // Size the expert cache from *actual* free VRAM at startup, not a
+            // hardcoded guess. Each resident expert is 12 MiB (3 × 4 MiB f32
+            // for gate/up/down). Reserve 1.5 GiB for decode buffers, KV cache,
+            // eager top weights, and allocator fragmentation; a fixed default
+            // of ~1200 OOMed at 11.3 GiB resident on the 16 GiB card.
+            let vram_experts = match expert_cache {
+                Some(n) => n,
+                None => {
+                    let per_expert_mib: usize = (expert_ffn * model.config.n_embd * 4 * 3) >> 20;
+                    let reserve_mib: usize = 1536; // decode buffers + KV + fragmentation
+                    let free_mib = barellm_cuda::Cuda::init()
+                        .and_then(|c| c.mem_info())
+                        .map(|(free, _total)| free >> 20)
+                        .unwrap_or(0);
+                    if free_mib == 0 {
+                        320 // whole-model workset floor on query failure
+                    } else {
+                        let usable = free_mib.saturating_sub(reserve_mib);
+                        (usable / per_expert_mib).max(64)
+                    }
+                }
+            };
             
             // Open file for expert provider (needs direct file access).
             let expert_file = match std::fs::File::open(shard1) {

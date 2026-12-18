@@ -182,10 +182,13 @@ impl BarellmExpertProvider {
         })
     }
 
-    /// Evict LRU entries until cache fits capacity. Never evict the
-    /// just-protected keys (they are about to be used by the current layer).
+    /// Evict LRU entries so that inserting one more expert still fits
+    /// capacity (evict to `capacity - 1`, then the caller inserts one).
+    /// Never evict the just-protected keys (they are about to be used by
+    /// the current layer).
     fn evict_lru(&mut self, protect: &HashSet<ExpertKey>) {
-        while self.vram_cache.len() >= self.vram_capacity {
+        // Strictly less than capacity - 1 leaves room for exactly one insert.
+        while self.vram_cache.len() + 1 > self.vram_capacity {
             // Find first non-protected entry.
             let to_evict = self
                 .lru_order
@@ -219,16 +222,20 @@ impl BarellmExpertProvider {
     ) {
         use std::io::Write;
         
-        // Compact single-line progress with colors
-        let bar_width = 15;
-        let filled = (loaded * bar_width) / capacity;
-        let pct = (loaded * 100) / capacity;
+        // Compact single-line progress with colors.
+        // Saturated math: loaded can exceed capacity (eviction happens after
+        // the insert), and usize underflow in `bar_width - filled` used to
+        // allocate gigabytes and panic mid-render.
+        let bar_width = 15usize;
+        let filled = ((loaded * bar_width) / capacity).min(bar_width);
+        let empty = bar_width - filled;
+        let pct = ((loaded * 100) / capacity).min(100);
         
         // Build entire progress line in one string to avoid multiple eprint! calls
         let mut progress = String::with_capacity(100);
         progress.push('\r');
         progress.push_str(&format!("\x1b[32m{}\x1b[90m{}\x1b[0m {:>3}% ", 
-            "█".repeat(filled), "░".repeat(bar_width - filled), pct));
+            "█".repeat(filled), "░".repeat(empty), pct));
         progress.push_str(&format!("\x1b[36mb{:>2}\x1b[0m ", bid));
         progress.push_str(&format!("\x1b[90m{:.0}ms\x1b[0m ", expert_ms));
         progress.push_str(&format!("\x1b[33m{:.0}/{:.0}/{:.0}\x1b[0m ", disk_mbs, ram_mbs, pcie_mbs));
@@ -327,7 +334,6 @@ impl BarellmExpertProvider {
                 self.vram_used_mib,
             );
         }
-        eprintln!(); // Newline after progress complete
 
         Ok(())
     }
