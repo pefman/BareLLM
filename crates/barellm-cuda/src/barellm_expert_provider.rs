@@ -224,15 +224,18 @@ impl BarellmExpertProvider {
         let filled = (loaded * bar_width) / capacity;
         let pct = (loaded * 100) / capacity;
         
-        eprint!("\r\x1b[32m{}\x1b[0m\x1b[90m{}\x1b[0m {:>3}% {}", 
-            "█".repeat(filled), "░".repeat(bar_width - filled), pct,
-            format!("\x1b[36mb{:>2}\x1b[0m", bid)  // blue block id
-        );
-        eprint!(" \x1b[90m{:.0}ms\x1b[0m", expert_ms);  // gray timing
-        eprint!(" \x1b[33m{:.0}/{:.0}/{:.0}\x1b[0m", disk_mbs, ram_mbs, pcie_mbs);  // yellow speeds
-        eprint!(" \x1b[35m{}M\x1b[0m", vram_used_mib);  // magenta VRAM
-        eprint!("\x1b[K");  // clear to end of line
+        // Build entire progress line in one string to avoid multiple eprint! calls
+        let mut progress = String::with_capacity(100);
+        progress.push('\r');
+        progress.push_str(&format!("\x1b[32m{}\x1b[90m{}\x1b[0m {:>3}% ", 
+            "█".repeat(filled), "░".repeat(bar_width - filled), pct));
+        progress.push_str(&format!("\x1b[36mb{:>2}\x1b[0m ", bid));
+        progress.push_str(&format!("\x1b[90m{:.0}ms\x1b[0m ", expert_ms));
+        progress.push_str(&format!("\x1b[33m{:.0}/{:.0}/{:.0}\x1b[0m ", disk_mbs, ram_mbs, pcie_mbs));
+        progress.push_str(&format!("\x1b[35m{}M\x1b[0m\x1b[K", vram_used_mib));
         
+        // Single write + flush
+        eprint!("{}", progress);
         std::io::stderr().flush().unwrap();
     }
 
