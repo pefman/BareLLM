@@ -18,11 +18,12 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+use barellm_core::model::expert_cache::ExpertSlice;
 use barellm_core::model::loader::{
     mirror_hc_gamma, BlockWeights, KvProvider, LoadError, ModelConfig, PleConfig,
     PleRowSource, Result, TopWeights,
 };
-use barellm_core::quant::nvfp4::dequantize_row_nvfp4;
+use barellm_core::quant::nvfp4::{dequantize_row_nvfp4, NVFP4_BLOCK_BYTES, NVFP4_BLOCK_ELEMS};
 use barellm_gguf::name_map::expected_all_tensor_names;
 
 use barellm_container::metadata::BarellmMetadata;
@@ -322,6 +323,72 @@ impl BarellmLoadedModel {
         self.load_block_inner(bid, false)
     }
 
+    /// Read + dequantize ONE routed expert (gate/up/down) from the fused
+    /// NVFP4 tensors `blk.{bid}.ffn_{proj}_exps.weight` (task 1.3
+    /// route-then-fetch: the CPU decoder calls this only for the ids the
+    /// router selected, on host-cache misses).
+    ///
+    /// Offset math replicates the GPU provider's cold path
+    /// (`barellm-cuda/src/barellm_expert_provider.rs:115-123`,
+    /// `load_expert_cold`): the fused tensor is `n_experts` contiguous
+    /// per-expert NVFP4 blobs of `(n_ff*n_embd / 64) * 36` bytes each.
+    /// `.barellm` tensor offsets are ABSOLUTE file positions
+    /// (`BarellmFileReader` seeks to `info.offset` directly) — unlike GGUF,
+    /// where tensor offsets are data-region-relative. Dequantization is
+    /// row-local (`dequantize_row_nvfp4`), so a slice is byte-identical to
+    /// the eager path's chunk of the same tensor.
+    pub fn read_expert_slice(&self, bid: usize, eid: usize) -> Result<ExpertSlice> {
+        let n_experts = self.config.n_experts;
+        let n_ff = self.config.n_ff_expert;
+        let n_embd = self.config.n_embd;
+        if eid >= n_experts {
+            return Err(LoadError::BadValue {
+                key: format!("expert {bid}.{eid}"),
+                detail: format!("eid >= n_experts {n_experts}"),
+            });
+        }
+        let per_expert_elems = n_ff * n_embd;
+        if per_expert_elems % NVFP4_BLOCK_ELEMS != 0 {
+            return Err(LoadError::BadTensor {
+                name: format!("blk.{bid}.ffn_*_exps.weight"),
+                detail: format!(
+                    "per-expert elements {per_expert_elems} not divisible by NVFP4 block size {NVFP4_BLOCK_ELEMS}"
+                ),
+            });
+        }
+        let per_expert_bytes = (per_expert_elems / NVFP4_BLOCK_ELEMS) * NVFP4_BLOCK_BYTES;
+
+        let mut reader = self.reader.borrow_mut();
+        let mut slice = ExpertSlice {
+            gate: vec![0.0f32; per_expert_elems],
+            up: vec![0.0f32; per_expert_elems],
+            down: vec![0.0f32; per_expert_elems],
+        };
+        for (proj, dst) in [
+            ("gate", &mut slice.gate),
+            ("up", &mut slice.up),
+            ("down", &mut slice.down),
+        ] {
+            let name = format!("blk.{bid}.ffn_{proj}_exps.weight");
+            let off = {
+                let info = reader
+                    .tensor_info(&name)
+                    .ok_or_else(|| LoadError::MissingTensor(name.clone()))?;
+                if info.dtype != "NVFP4" {
+                    return Err(LoadError::BadTensor {
+                        name,
+                        detail: format!("dtype {} — expert slices are NVFP4-packed", info.dtype),
+                    });
+                }
+                info.offset + eid as u64 * per_expert_bytes as u64
+            };
+            let mut raw = vec![0u8; per_expert_bytes];
+            reader.read_bytes(off, &mut raw)?;
+            dequantize_row_nvfp4(dst, &raw, per_expert_elems);
+        }
+        Ok(slice)
+    }
+
     fn load_block_inner(&self, bid: usize, include_experts: bool) -> Result<BlockWeights> {
         // Capture config values without holding a borrow on self.
         let is_linear = self.config.layer_is_linear(bid);
@@ -619,4 +686,186 @@ pub fn load_vocab_from_barellm<P: AsRef<Path>>(
     }
 
     barellm_tok::vocab::from_parts(tok_info.tokens, tok_info.token_types, tok_info.merges)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use barellm_core::quant::nvfp4::quantize_row_nvfp4;
+    use barellm_core::test_helpers::det_f32s;
+    use std::io::{Read, Seek, SeekFrom};
+
+    /// A dummy `ModelConfig` for slice-math tests: only `n_experts`,
+    /// `n_ff_expert`, and `n_embd` are consulted by `read_expert_slice`.
+    fn slice_test_cfg(n_experts: usize, n_ff: usize, n_embd: usize) -> ModelConfig {
+        ModelConfig {
+            block_count: 1,
+            trunk_layers: 1,
+            nextn_predict_layers: 0,
+            context_length: 1024,
+            n_embd,
+            n_head: 16,
+            n_head_kv: 2,
+            key_length: 256,
+            value_length: 256,
+            rope_dim: 64,
+            rope_sections: [11, 11, 10],
+            theta: 1e7,
+            rms_eps: 1e-6,
+            n_experts,
+            top_k: 8,
+            n_ff_expert: n_ff,
+            n_ff_shared: n_ff,
+            ssm_conv_kernel: 4,
+            ssm_state: 128,
+            ssm_groups: 16,
+            ssm_dt_rank: 32,
+            ssm_inner: 4096,
+            full_attention_interval: 4,
+            hc_count: 4,
+            hc_lowrank: 256,
+            indexer_heads: 4,
+            indexer_key_dim: 128,
+            indexer_top_k: 2048,
+            recurrent_layers: vec![true],
+            compress_ratios: vec![0],
+        }
+    }
+
+    /// `read_expert_slice` offset math against a real synthetic `.barellm`
+    /// file: 2 experts × 3 projections fused into contiguous NVFP4 blobs.
+    /// Expert 0 carries small values, expert 1 large ones, so a stride bug
+    /// (eid 1 reading expert 0's bytes) cannot hide.
+    #[test]
+    fn expert_slice_offset_math() {
+        let n_experts = 2;
+        let n_ff = 64;
+        let n_embd = 128;
+        let per_elems = n_ff * n_embd; // 8192 → 128 NVFP4 blocks → 4608 B
+        let per_bytes = (per_elems / NVFP4_BLOCK_ELEMS) * NVFP4_BLOCK_BYTES;
+
+        // Expert payloads: expert 0 ∈ [0.05, 0.45), expert 1 ∈ [9.5, 9.9) —
+        // far apart after quantization.
+        let mut payloads = Vec::new();
+        for eid in 0..n_experts {
+            let base = if eid == 0 { 0.05 } else { 9.5 };
+            let x: Vec<f32> = det_f32s(per_elems, 0xE1D00 + eid as u64)
+                .iter()
+                .map(|v| base + v * 0.4)
+                .collect();
+            let mut bytes = vec![0u8; per_bytes];
+            quantize_row_nvfp4(&mut bytes, &x);
+            payloads.push((x, bytes));
+        }
+
+        // Write a minimal .barellm: the three fused expert tensors.
+        let path = std::env::temp_dir().join(format!(
+            "barellm_expert_slice_{}.barellm",
+            std::process::id()
+        ));
+        {
+            let mut w = barellm_container::BarellmWriter::new("t", "Qwen4Exp", "test", "MIT");
+            for proj in ["gate", "up", "down"] {
+                let mut stacked = Vec::new();
+                for eid in 0..n_experts {
+                    stacked.extend_from_slice(&payloads[eid].1);
+                }
+                w.add_tensor_auto(
+                    &format!("blk.0.ffn_{proj}_exps.weight"),
+                    vec![n_experts * per_elems],
+                    "NVFP4",
+                    stacked,
+                );
+            }
+            w.write(&path).expect("write synthetic barellm");
+        }
+
+        // Parse the file's own tensor table (offsets come from the writer).
+        let mut file = std::fs::File::open(&path).unwrap();
+        let mut header = [0u8; 32];
+        file.read_exact(&mut header).unwrap();
+        let meta_offset = u64::from_le_bytes(header[16..24].try_into().unwrap());
+        let meta_size = u64::from_le_bytes(header[24..32].try_into().unwrap()) as usize;
+        file.seek(SeekFrom::Start(meta_offset)).unwrap();
+        let mut meta_buf = vec![0u8; meta_size];
+        file.read_exact(&mut meta_buf).unwrap();
+        let metadata: barellm_container::metadata::BarellmMetadata =
+            serde_json::from_slice(&meta_buf).unwrap();
+        let mut tensors = HashMap::new();
+        for t in &metadata.tensors {
+            tensors.insert(
+                t.name.clone(),
+                BarellmTensorInfo {
+                    name: t.name.clone(),
+                    dtype: t.dtype.clone(),
+                    shape: t.shape.clone(),
+                    offset: t.offset,
+                    size: t.size,
+                },
+            );
+        }
+
+        let model = BarellmLoadedModel {
+            reader: std::cell::RefCell::new(BarellmFileReader {
+                file: file.try_clone().unwrap(),
+                tensors,
+            }),
+            config: slice_test_cfg(n_experts, n_ff, n_embd),
+            ple: PleConfig {
+                ple_layers: vec![],
+                ngram_size: 3,
+                heads_per_ngram: 8,
+                n_heads: 16,
+                conv_kernel: 4,
+                eos_token: 248_044,
+                image_token: 248_056,
+                embed_dim: 128,
+                multipliers: vec![1, 2, 3],
+                head_offsets: vec![0; 16],
+                head_vocab_sizes: vec![1; 16],
+            },
+            top: TopWeights::default(),
+            file_handle: file,
+        };
+
+        // Each expert's slice must equal the row-local dequant of ITS bytes
+        // (sourced independently from the writer's stacked payload), and the
+        // two experts must be distinguishable.
+        let mut first = None;
+        for eid in 0..n_experts {
+            let slice = model.read_expert_slice(0, eid).expect("read expert slice");
+            for (proj, got) in [
+                ("gate", &slice.gate),
+                ("up", &slice.up),
+                ("down", &slice.down),
+            ] {
+                let mut expect = vec![0.0f32; per_elems];
+                dequantize_row_nvfp4(&mut expect, &payloads[eid].1, per_elems);
+                assert_eq!(got, &expect, "expert {eid} {proj} slice mismatch");
+                // Quantization is lossy but local: values stay near source.
+                assert!(
+                    got.iter().all(|&v| v > -1.0 && v < 16.0),
+                    "expert {eid} {proj} value out of range"
+                );
+            }
+            // Stride probe: expert 1's gate must sit far above expert 0's.
+            if let Some(prev) = first.replace(slice.gate[0]) {
+                assert!(
+                    slice.gate[0] > prev + 5.0,
+                    "stride bug: expert 1 gate[0] {} vs expert 0 {}",
+                    slice.gate[0],
+                    prev
+                );
+            }
+        }
+
+        // Out-of-range eid is an error, not a garbage read.
+        assert!(model.read_expert_slice(0, n_experts).is_err());
+
+        let _ = std::fs::remove_file(&path);
+    }
 }

@@ -14,6 +14,8 @@
 // - llama-kv-cache.cpp:2112 (get_prev_tokens)
 // - models.h:14–20 (l2 norm order for GDN)
 
+use std::collections::{HashMap, HashSet};
+
 use crate::ops::{
     act::{sigmoid, silu, softplus},
     attention::attention_sel,
@@ -30,6 +32,7 @@ use crate::ops::{
     ssm_conv::ssm_conv_decode_step,
 };
 
+use super::expert_cache::{ExpertKey, ExpertSlice, HostExpertCache, Lookup};
 use super::loader::{BlockWeights, ModelConfig, PleConfig, PleRowSource, TopWeights};
 
 /// Errors from the decoder graph.
@@ -172,7 +175,20 @@ impl DecodeState {
 /// * `cfg` - Model configuration.
 /// * `ple_cfg` - PLE (Position-Learning Embedding) configuration.
 /// * `top` - Top weights (embedding + output head).
-/// * `blocks` - Per-block weights (41 blocks: 40 trunk + 1 nextn).
+/// * `load_block` - Per-trunk-layer block loader WITHOUT routed experts
+///   (the driver's `load_block_streaming`): norms, attention, router, and
+///   shared expert only. Called once per trunk layer; the block is used and
+///   dropped within its iteration, so a streaming driver feeds the non-
+///   expert weights (~170 MB per Qwen4 block) from disk without ever
+///   holding all 40 resident — the full model is ~120 GB (BF16) and does
+///   not fit in host RAM.
+/// * `fetch_expert` - On-demand routed-expert reader `(bid, eid) -> slice`
+///   (task 1.3 route-then-fetch): called ONLY for the ids the router
+///   selected, on host-cache misses. Each call is one NVMe read of exactly
+///   that expert's fused NVFP4 slice, dequantized to f32.
+/// * `expert_cache` - Host-LRU expert cache keyed by `(bid, eid)`; the
+///   decoder looks up before fetching and inserts on miss, so repeated
+///   tokens reuse resident experts instead of re-reading disk.
 /// * `ple_rows` - PLE table row source (bounded memory access).
 /// * `state` - Mutable decode state (updated in place).
 /// * `token` - Token to decode.
@@ -182,18 +198,18 @@ impl DecodeState {
 /// `Result<Vec<f32>>` - Logits `[vocab_size]`.
 /// Single-token decode across the whole trunk.
 ///
-/// `load_block` is called once per trunk layer with the block index and must
-/// return that layer's weights. The decoder uses each block only within its
-/// trunk iteration and drops it before the next, so a streaming driver (e.g.
-/// the CLI) can feed the ~3 GB per-block weights from disk without ever
-/// holding all 40 blocks resident — the full model is ~120 GB (BF16) and does
-/// not fit in host RAM. `top` (embedding + head) and the eager config stay
-/// resident; only per-block weights stream.
+/// `top` (embedding + head) and the eager config stay resident; only
+/// per-block weights and the routed experts the router actually selects
+/// stream. The MoE math (`router_topk` → `moe_forward`, ascending-k) is
+/// identical to the eager-read path — only the 248 unselected experts per
+/// block stop being read (~32× less expert IO).
 pub fn decode_token(
     cfg: &ModelConfig,
     ple_cfg: &PleConfig,
     top: &TopWeights,
     mut load_block: impl FnMut(usize) -> Result<BlockWeights>,
+    mut fetch_expert: impl FnMut(usize, usize) -> Result<ExpertSlice>,
+    expert_cache: &mut HostExpertCache,
     ple_rows: &dyn PleRowSource,
     state: &mut DecodeState,
     token: u32,
@@ -366,16 +382,46 @@ pub fn decode_token(
 
         let (ids, weights) = router_topk(&logits_router, cfg.top_k, None, 1.0);
 
-        // Expert slices.
-        let gate_slices: Vec<&[f32]> = blk
-            .gate_exps
-            .chunks_exact(cfg.n_ff_expert * cfg.n_embd)
-            .collect();
-        let up_slices: Vec<&[f32]> = blk.up_exps.chunks_exact(cfg.n_ff_expert * cfg.n_embd).collect();
-        let down_slices: Vec<&[f32]> = blk
-            .down_exps
-            .chunks_exact(cfg.n_embd * cfg.n_ff_expert)
-            .collect();
+        // Route-then-fetch (task 1.3): the block was loaded WITHOUT routed
+        // experts, so only the ids the router selected are read. Phase 1
+        // fills the host cache for this block's batch — a lookup hit is free,
+        // a miss is exactly one NVMe read of that expert's fused slice. The
+        // batch ids are `protect`ed so they are never evicted mid-fill.
+        let protect: HashSet<ExpertKey> = ids.iter().map(|&eid| (bid, eid)).collect();
+        // Degenerate cap < batch: `insert_ram` hands the slice back instead
+        // of storing it when every resident is protected. Keep it for direct
+        // use this block — correctness never depends on the cap.
+        let mut overflow: HashMap<usize, ExpertSlice> = HashMap::new();
+        for &eid in &ids {
+            let key = (bid, eid);
+            if expert_cache.lookup(key) == Lookup::Miss {
+                let slice = fetch_expert(bid, eid)?;
+                if let Err((_no_slot, returned)) = expert_cache.insert_ram(key, slice, &protect) {
+                    overflow.insert(eid, returned);
+                }
+            }
+        }
+
+        // Phase 2: immutable slices for `moe_forward`, indexed by expert id
+        // (its contract). Unselected ids keep empty dummies — only `ids`
+        // index the arrays, and the dense length satisfies `moe_forward`'s
+        // range assert. The slice VALUES are the eager path's: same f32
+        // bytes, same ascending-k math → bit-identical output (T1).
+        let mut gate_slices: Vec<&[f32]> = vec![&[]; cfg.n_experts];
+        let mut up_slices: Vec<&[f32]> = vec![&[]; cfg.n_experts];
+        let mut down_slices: Vec<&[f32]> = vec![&[]; cfg.n_experts];
+        for &eid in &ids {
+            let key = (bid, eid);
+            let slice = match expert_cache.ram_get(key) {
+                Some(s) => s,
+                None => overflow
+                    .get(&eid)
+                    .expect("routed expert must be resident or overflowed"),
+            };
+            gate_slices[eid] = &slice.gate;
+            up_slices[eid] = &slice.up;
+            down_slices[eid] = &slice.down;
+        }
 
         let shared = if !blk.sh_gate.is_empty() && !blk.sh_up.is_empty() && !blk.sh_down.is_empty() && !blk.ffn_gate_inp_shexp.is_empty() {
             Some(SharedExpert {
@@ -952,5 +998,379 @@ mod tests {
             (sig - silu).abs() > 1.0,
             "gate must differ sharply from silu"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 1.3 — route-then-fetch parity guard (T1 bit-exact).
+    //
+    // `decode_token` used to read every routed expert of every block eagerly
+    // (all 256 experts × 3 projections per block per token). The reorder
+    // routes first (the router weight is tiny and eager) and fetches only the
+    // top-k expert slices on demand through a host-LRU cache. The MoE math
+    // (`router_topk` → `moe_forward` ascending-k) is untouched, so the logits
+    // must be BIT-IDENTICAL across the reorder. `route_then_fetch_parity`
+    // pins the output as a golden — captured by RUNNING this code, never
+    // hand-written — and re-checks it after every change to the expert path.
+    //
+    // Selection pinning: `ffn_gate_inp` is all zeros → every one of the 256
+    // softmax probs is exactly 1/256 → the strict-`<` tie scan (topk.rs)
+    // picks ids [0..7] deterministically and the renorm gives each exactly
+    // 0.125. Only those 8 expert slices are ever read, so the synthetic
+    // block carries 8 experts instead of 256 (~100 MB instead of ~3 GB).
+    // -----------------------------------------------------------------------
+
+    /// Trunk config at real Qwen4 MoE geometry (n_embd 2048, hc 4, 256
+    /// experts, top-8, n_ff 512) with a `trunk`-block GDN trunk. `gdn_block`
+    /// hardcodes the Qwen4 GDN dims, so the GDN side cannot shrink.
+    fn parity_cfg(trunk: usize) -> ModelConfig {
+        let mut recurrent = vec![false; trunk + 1];
+        for b in 0..trunk {
+            recurrent[b] = (b + 1) % 4 != 0;
+        }
+        let mut ratios = vec![0u64; trunk + 1];
+        for b in 0..trunk {
+            if !recurrent[b] {
+                ratios[b] = 4;
+            }
+        }
+        ModelConfig {
+            block_count: trunk + 1,
+            trunk_layers: trunk,
+            nextn_predict_layers: 1,
+            context_length: 1_048_576,
+            n_embd: 2048,
+            n_head: 16,
+            n_head_kv: 2,
+            key_length: 256,
+            value_length: 256,
+            rope_dim: 64,
+            rope_sections: [11, 11, 10],
+            theta: 1e7,
+            rms_eps: 1e-6,
+            n_experts: 256,
+            top_k: 8,
+            n_ff_expert: 512,
+            n_ff_shared: 512,
+            ssm_conv_kernel: 4,
+            ssm_state: 128,
+            ssm_groups: 16,
+            ssm_dt_rank: 32,
+            ssm_inner: 4096,
+            full_attention_interval: 4,
+            hc_count: 4,
+            hc_lowrank: 256,
+            indexer_heads: 4,
+            indexer_key_dim: 128,
+            indexer_top_k: 2048,
+            recurrent_layers: recurrent,
+            compress_ratios: ratios,
+        }
+    }
+
+    /// PLE disabled (the reorder must not touch PLE; `load_block_streaming`
+    /// loads the same PLE weights, so skipping it here isolates the MoE path).
+    fn no_ple() -> PleConfig {
+        PleConfig {
+            ple_layers: vec![],
+            ngram_size: 3,
+            heads_per_ngram: 8,
+            n_heads: 16,
+            conv_kernel: 4,
+            eos_token: 248_044,
+            image_token: 248_056,
+            embed_dim: 128,
+            multipliers: vec![1, 2, 3],
+            head_offsets: vec![0; 16],
+            head_vocab_sizes: vec![1; 16],
+        }
+    }
+
+    /// A `PleRowSource` that is never consulted when `ple_layers` is empty.
+    struct NoPleRows;
+    impl PleRowSource for NoPleRows {
+        fn row_width(&self) -> usize {
+            128
+        }
+        fn row_count(&self) -> usize {
+            16
+        }
+        fn gather(&self, _rows: &[usize], out: &mut [f32]) {
+            out.fill(0.0);
+        }
+    }
+
+    /// Synthetic block weights at parity geometry, filled with deterministic
+    /// tame noise in [-0.5, 0.5). `ffn_gate_inp` is ALL ZEROS (pins the
+    /// router selection to ids [0..7]); the expert tensors carry only the 8
+    /// selectable slots; layouts are the post-transform ones `BlockWeights`
+    /// documents (norms already mirrored, qkv/beta fused rows in order).
+    fn synth_parity_block(bid: usize) -> BlockWeights {
+        use crate::test_helpers::det_f32s;
+        // gdn_block hardcodes the Qwen4 GDN dims (graph.rs:451-520).
+        const DIM: usize = 2048; // n_embd
+        const HC: usize = 4;
+        const LR: usize = 256; // hc_lowrank
+        const N_FF: usize = 512; // n_ff_expert == n_ff_shared
+        const N_SLOTS: usize = 8; // top_k — the only ids the zero router picks
+        let hc_dim = DIM * HC;
+
+        // Deterministic per-tensor seeds: a second splitmix64 stream so each
+        // tensor gets distinct values without per-element allocation.
+        let mut seed = 0x517cc1b7_27220a95u64 ^ ((bid as u64) << 32);
+        let mut next_seed = || {
+            seed = seed
+                .wrapping_mul(2862933555777941757)
+                .wrapping_add(3037000493);
+            seed
+        };
+        let mut fill = |n: usize| -> Vec<f32> {
+            let mut v = det_f32s(n, next_seed());
+            for x in v.iter_mut() {
+                *x -= 0.5;
+            }
+            v
+        };
+
+        let mut bw = BlockWeights {
+            hc_attn_norm: fill(hc_dim),
+            hc_ffn_norm: fill(hc_dim),
+            hc_attn_up: fill(hc_dim * LR),
+            hc_ffn_up: fill(hc_dim * LR),
+            hc_attn_down_inject: fill((LR + HC) * hc_dim),
+            hc_ffn_down_inject: fill((LR + HC) * hc_dim),
+            // All-zero router rows → all probs equal → ids [0..7] (tie scan).
+            ffn_gate_inp: vec![0.0; 256 * DIM],
+            ffn_gate_inp_shexp: fill(DIM),
+            gate_exps: fill(N_SLOTS * N_FF * DIM),
+            up_exps: fill(N_SLOTS * N_FF * DIM),
+            down_exps: fill(N_SLOTS * DIM * N_FF),
+            sh_gate: fill(N_FF * DIM),
+            sh_up: fill(N_FF * DIM),
+            sh_down: fill(DIM * N_FF),
+            ..Default::default()
+        };
+        // Both parity trunk blocks are GDN (bid < trunk, (bid+1) % 4 != 0).
+        bw.attn_qkv_gate = Some(fill(12288 * DIM));
+        bw.ssm_conv1d = Some(fill(8192 * 4));
+        bw.ssm_a = Some(fill(32));
+        bw.ssm_dt_bias = Some(fill(32));
+        bw.ssm_norm = Some(fill(128));
+        bw.ssm_out = Some(fill(DIM * 4096));
+        bw.ssm_beta_alpha = Some(fill(64 * DIM));
+        bw
+    }
+
+    /// Eager top weights at a small vocab (the golden stays embeddable).
+    fn parity_top(vocab: usize) -> TopWeights {
+        use crate::test_helpers::det_f32s;
+        const DIM: usize = 2048;
+        const HC: usize = 4;
+        const LR: usize = 256;
+        let mut seed = 0xd1b54b32_48b6_4924u64;
+        let mut next_seed = || {
+            seed = seed
+                .wrapping_mul(2862933555777941757)
+                .wrapping_add(3037000493);
+            seed
+        };
+        let mut fill = |n: usize| -> Vec<f32> {
+            let mut v = det_f32s(n, next_seed());
+            for x in v.iter_mut() {
+                *x -= 0.5;
+            }
+            v
+        };
+        TopWeights {
+            vocab_size: vocab,
+            token_embd: fill(vocab * DIM),
+            output: fill(vocab * DIM),
+            out_hc_norm: fill(DIM * HC),
+            out_hc_up: fill(DIM * LR),
+            out_hc_down: fill(LR * DIM),
+        }
+    }
+
+    /// Golden logit bit patterns for the single-block parity decode (token 3,
+    /// vocab 64) — captured by RUNNING the eager path (2026-12-18, pre-
+    /// reorder), bit-identical across repeat runs; never hand-written.
+    const PARITY_GOLDEN: [u32; 64] = [
+        0xbfd43963, 0x3cfa7399, 0xbf9f2979, 0xc0156327, 0xbfbb15e1, 0xbf945d9d, 0xbfa1f25a,
+        0x3e9c81a9, 0x3e132a54, 0x3e756537, 0x3e0fec5e, 0xbef1aeba, 0xbd1c2d47, 0x3e4d7224,
+        0x3ec9cd25, 0xbf0ad659, 0x3fd9704e, 0x3fc2d680, 0x3f61b2e1, 0x3ed86306, 0x3ff18686,
+        0x401d9e53, 0xbdf93260, 0x3f0611dc, 0xbeb861da, 0xbd46d0dd, 0xbfac00d8, 0x3f809934,
+        0x3f324ad2, 0xbfee2571, 0xbf823e6a, 0x3f7e50a2, 0x3fb2490e, 0x4029764d, 0xbd6a7596,
+        0xbf87c847, 0xbfc63d33, 0xbe81418b, 0xbee294ca, 0xbeecbead, 0xbf02ab8d, 0xbf8b1f7e,
+        0xbe15748c, 0x3e4a201d, 0xbf931229, 0xbd4aa744, 0x3f304924, 0xc004c449, 0xbda9c3d8,
+        0x3f9a6903, 0x3f023e6c, 0x3f19532f, 0xbfa35a0d, 0xbf927272, 0x3f7734cb, 0xbf6805dc,
+        0xbf5f9220, 0x3f4240de, 0x3f856e8d, 0xbfffdf97, 0xbf9c9b8e, 0x3f627372, 0x3f84e43e,
+        0xbe7ec3d3,
+    ];
+
+    /// One block's worth of synthesized expert bank: the 8 slots the zero
+    /// router selects, as owned `ExpertSlice`s (what `fetch_expert` serves —
+    /// the same f32 values the eager path read from `blk.*_exps`).
+    fn parity_expert_bank(bid: usize) -> Vec<ExpertSlice> {
+        const N_SLOTS: usize = 8;
+        const N_FF: usize = 512;
+        const DIM: usize = 2048;
+        let blk = synth_parity_block(bid);
+        let chunk = N_FF * DIM;
+        (0..N_SLOTS)
+            .map(|eid| ExpertSlice {
+                gate: blk.gate_exps[eid * chunk..(eid + 1) * chunk].to_vec(),
+                up: blk.up_exps[eid * chunk..(eid + 1) * chunk].to_vec(),
+                down: blk.down_exps[eid * chunk..(eid + 1) * chunk].to_vec(),
+            })
+            .collect()
+    }
+
+    /// A block with the routed-expert tensors cleared — exactly what
+    /// `load_block_streaming` returns (the bank serves them on demand).
+    fn strip_experts(mut blk: BlockWeights) -> BlockWeights {
+        blk.gate_exps.clear();
+        blk.up_exps.clear();
+        blk.down_exps.clear();
+        blk
+    }
+
+    /// Route-then-fetch parity guard: the reordered decode must reproduce
+    /// the eager path's logits BIT-FOR-BIT (T1). The golden was captured by
+    /// running the pre-reorder eager code; this test must keep passing
+    /// unchanged across every refactor of the expert path.
+    #[test]
+    fn route_then_fetch_parity() {
+        const VOCAB: usize = 64;
+        let cfg = parity_cfg(1);
+        let ple = no_ple();
+        let top = parity_top(VOCAB);
+        let bank = parity_expert_bank(0);
+        let blk = strip_experts(synth_parity_block(0));
+        let rows = NoPleRows;
+        let mut state = DecodeState::new(&cfg, &ple);
+        let mut cache = HostExpertCache::host(64);
+
+        let mut fetch = move |bid: usize, eid: usize| -> Result<ExpertSlice> {
+            assert_eq!(bid, 0, "single-block parity trunk");
+            assert!(eid < 8, "zero router must only select ids [0..7]");
+            Ok(bank[eid].clone())
+        };
+
+        let logits = decode_token(
+            &cfg,
+            &ple,
+            &top,
+            move |_| Ok(blk.clone()),
+            &mut fetch,
+            &mut cache,
+            &rows,
+            &mut state,
+            3,
+        )
+        .expect("parity decode");
+
+        assert_eq!(logits.len(), VOCAB);
+        let bits: Vec<u32> = logits.iter().map(|f| f.to_bits()).collect();
+        assert_eq!(
+            bits,
+            PARITY_GOLDEN.to_vec(),
+            "logit bits diverged from the captured eager-path golden"
+        );
+
+        // The fetch path did the work: 8 cold misses (one per routed
+        // expert), nothing else read, all 8 now resident.
+        let s = cache.stats();
+        assert_eq!(s.nvme_hits, 8, "exactly the 8 routed experts are read");
+        assert_eq!(s.ram_hits, 0);
+        assert_eq!(cache.ram_len(), 8);
+    }
+
+    /// Cache-under-pressure guard (Review Focus #3): an LRU cache smaller
+    /// than the distinct experts touched must evict — and the evicted-then-
+    /// refetched experts must come back byte-identical, so the output stays
+    /// bit-identical to the no-cache path (cap 0: every lookup misses, the
+    /// slice rides the overflow path, nothing is ever resident).
+    #[test]
+    fn expert_cache_eviction() {
+        const VOCAB: usize = 64;
+        const TOKENS: [u32; 2] = [5, 6];
+        let cfg = parity_cfg(2); // two GDN blocks → 16 distinct (bid, eid) keys
+        let ple = no_ple();
+        let top = parity_top(VOCAB);
+
+        // Expert banks per block; blocks stripped of experts for load_block.
+        let banks: Vec<Vec<ExpertSlice>> = (0..2).map(parity_expert_bank).collect();
+        let blocks: Vec<BlockWeights> =
+            (0..2).map(|b| strip_experts(synth_parity_block(b))).collect();
+
+        // Run A — the uncached reference: cap 0 disables the RAM tier, so
+        // every routed expert is re-fetched every token (overflow path).
+        let mut state_a = DecodeState::new(&cfg, &ple);
+        let mut cache_a = HostExpertCache::host(0);
+        let banks_a = banks.clone();
+        let blocks_a = blocks.clone();
+        let mut fetch_a =
+            move |bid: usize, eid: usize| -> Result<ExpertSlice> { Ok(banks_a[bid][eid].clone()) };
+        let mut load_a = move |bid: usize| -> Result<BlockWeights> { Ok(blocks_a[bid].clone()) };
+        let mut logits_a = Vec::new();
+        for &tok in &TOKENS {
+            logits_a.push(
+                decode_token(
+                    &cfg,
+                    &ple,
+                    &top,
+                    &mut load_a,
+                    &mut fetch_a,
+                    &mut cache_a,
+                    &NoPleRows,
+                    &mut state_a,
+                    tok,
+                )
+                .expect("uncached decode"),
+            );
+        }
+        // Cap 0 → all 16 keys per token miss; nothing is ever resident.
+        assert_eq!(cache_a.stats().nvme_hits, 32);
+        assert_eq!(cache_a.ram_len(), 0);
+
+        // Run B — the same decode under cache pressure: cap 10 < 16 keys.
+        let mut state_b = DecodeState::new(&cfg, &ple);
+        let mut cache_b = HostExpertCache::host(10);
+        let mut fetch_b =
+            move |bid: usize, eid: usize| -> Result<ExpertSlice> { Ok(banks[bid][eid].clone()) };
+        let mut logits_b = Vec::new();
+        for (i, &tok) in TOKENS.iter().enumerate() {
+            logits_b.push(
+                decode_token(
+                    &cfg,
+                    &ple,
+                    &top,
+                    |bid| Ok(blocks[bid].clone()),
+                    &mut fetch_b,
+                    &mut cache_b,
+                    &NoPleRows,
+                    &mut state_b,
+                    tok,
+                )
+                .expect("pressured decode"),
+            );
+            // The tier sits exactly at its cap — eviction actually happened.
+            assert_eq!(cache_b.ram_len(), 10, "after token {i}");
+        }
+        let s = cache_b.stats();
+        // Token 1 is 16 cold misses; token 2 must re-read the keys evicted
+        // in between, so strictly more than the cold-start count.
+        assert!(
+            s.nvme_hits > 16,
+            "evicted experts must be re-read (nvme hits: {})",
+            s.nvme_hits
+        );
+        assert!(s.ram_hits > 0, "some lookups must hit the cache");
+
+        // Bit-identical to the uncached path, token for token.
+        for (i, (a, b)) in logits_a.iter().zip(logits_b.iter()).enumerate() {
+            let ba: Vec<u32> = a.iter().map(|f| f.to_bits()).collect();
+            let bb: Vec<u32> = b.iter().map(|f| f.to_bits()).collect();
+            assert_eq!(ba, bb, "token {i}: cached output diverged from uncached");
+        }
     }
 }

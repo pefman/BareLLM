@@ -11,11 +11,59 @@
 //! Lookup accounting is one counter per level. A miss increments the NVMe
 //! counter; the caller then loads and [`ThreeLevelCache::insert_vram`] or
 //! [`ThreeLevelCache::insert_ram`].
+//!
+//! # Host tier as a standalone cache (task 1.3)
+//!
+//! The CPU route-then-fetch decoder uses the RAM tier on its own as a host
+//! LRU ([`HostExpertCache`]): the VRAM tier is disabled, dequantized
+//! [`ExpertSlice`]s are keyed by `(bid, eid)`, and a cold miss is an NVMe
+//! read of exactly that expert's fused slice.
 
 use std::collections::{HashMap, HashSet};
 
+use super::budget::expert_f32_bytes;
+use super::loader::ModelConfig;
+
 /// `(block, expert)` key. The cache itself does not interpret it.
 pub type ExpertKey = (usize, usize);
+
+/// One dequantized routed expert: `gate`/`up` are `[n_ff][n_embd]` and
+/// `down` is `[n_embd][n_ff]`, row-major f32 — exactly the slices
+/// [`crate::ops::moe::expert_ffn`] consumes. The CPU decoder dequantizes
+/// once per fetch (row-local [`crate::quant::nvfp4::dequantize_row_nvfp4`])
+/// and caches the f32 result, so a cache hit never re-dequantizes.
+#[derive(Debug, Clone)]
+pub struct ExpertSlice {
+    pub gate: Vec<f32>,
+    pub up: Vec<f32>,
+    pub down: Vec<f32>,
+}
+
+/// Host-RAM expert cache: the [`ThreeLevelCache`] RAM tier with the VRAM
+/// tier disabled (`V = ()` is never stored). LRU eviction drops the payload
+/// (next use is an NVMe miss) — bytes are never demoted further.
+pub type HostExpertCache = ThreeLevelCache<(), ExpertSlice>;
+
+impl ThreeLevelCache<(), ExpertSlice> {
+    /// Build a host-only cache with `ram_cap` expert slots.
+    pub fn host(ram_cap: usize) -> Self {
+        ThreeLevelCache::new(0, ram_cap)
+    }
+}
+
+/// Provisional host expert-cache byte budget (~2 GiB). Task 1.4 replaces
+/// this constant with the `budget::plan()` output; until then a fixed
+/// fraction of host RAM that leaves the trunk blocks, eager top weights,
+/// PLE streams, and allocator headroom untouched.
+pub const HOST_EXPERT_CACHE_BUDGET_BYTES: u64 = 2 << 30;
+
+/// Slot count for the provisional host expert cache at the given geometry:
+/// the budget divided by one resident expert's f32 bytes
+/// (`budget::expert_f32_bytes` — 12 MiB at Qwen4 geometry → 170 slots).
+pub fn host_expert_cache_slots(cfg: &ModelConfig) -> usize {
+    let per_expert = expert_f32_bytes(cfg.n_ff_expert, cfg.n_embd).max(1);
+    ((HOST_EXPERT_CACHE_BUDGET_BYTES / per_expert) as usize).max(1)
+}
 
 /// Which tier answered a lookup. `Miss` is the NVMe load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

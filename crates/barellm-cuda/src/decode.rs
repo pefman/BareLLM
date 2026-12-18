@@ -1030,11 +1030,27 @@ mod tests {
         // --- CPU golden ---
         let mut cpu_state = DecodeState::new(&cfg, &ple);
         let cpu_blocks = blocks.clone();
+        // Route-then-fetch (task 1.3): the CPU golden now runs through the
+        // on-demand expert path — the fetch closure serves the same
+        // synthesized slices the eager chunking used to read.
+        let mut cpu_fetch = |bid: usize, eid: usize| {
+            let blk = &cpu_blocks[bid];
+            let chunk = 16 * 2048; // n_ff_expert * n_embd (small_cfg)
+            Ok(barellm_core::model::expert_cache::ExpertSlice {
+                gate: blk.gate_exps[eid * chunk..(eid + 1) * chunk].to_vec(),
+                up: blk.up_exps[eid * chunk..(eid + 1) * chunk].to_vec(),
+                down: blk.down_exps[eid * chunk..(eid + 1) * chunk].to_vec(),
+            })
+        };
+        let mut cpu_cache =
+            barellm_core::model::expert_cache::HostExpertCache::host(cfg.n_experts);
         let cpu_logits = decode_token(
             &cfg,
             &ple,
             &top,
             |bid| Ok(cpu_blocks[bid].clone()),
+            &mut cpu_fetch,
+            &mut cpu_cache,
             &ple_rows,
             &mut cpu_state,
             token,

@@ -470,6 +470,9 @@ trait Decoder {
 
 /// CPU reference decoder: a thin wrapper over
 /// [`barellm_core::model::graph::decode_token`], the parity golden.
+/// Route-then-fetch (task 1.3): blocks stream WITHOUT routed experts; the
+/// router selects top-k and [`fetch_expert`] + [`expert_cache`] serve the
+/// selected slices (cold miss = one NVMe read per expert).
 struct CpuDecoder<'a> {
     config: &'a barellm_core::model::loader::ModelConfig,
     ple: &'a barellm_core::model::loader::PleConfig,
@@ -478,6 +481,11 @@ struct CpuDecoder<'a> {
         barellm_core::model::loader::BlockWeights,
         barellm_core::model::graph::GraphError,
     >,
+    fetch_expert: &'a mut dyn FnMut(usize, usize) -> std::result::Result<
+        barellm_core::model::expert_cache::ExpertSlice,
+        barellm_core::model::graph::GraphError,
+    >,
+    expert_cache: &'a mut barellm_core::model::expert_cache::HostExpertCache,
     ple_rows: &'a dyn barellm_core::model::loader::PleRowSource,
 }
 
@@ -492,6 +500,8 @@ impl<'a> Decoder for CpuDecoder<'a> {
             self.ple,
             self.top,
             &mut *self.load_block,
+            &mut *self.fetch_expert,
+            self.expert_cache,
             self.ple_rows,
             state,
             token,
@@ -811,10 +821,11 @@ fn gen_cmd(args: &[String]) -> i32 {
         }
     }
 
-    // Without the gpu feature these stay unread (the flags that require it
-    // error at parse time). `use_chat_template` is consumed below.
+    // Without the gpu feature `use_gpu` stays unread (the flags that require
+    // it error at parse time). `expert_cache` IS consumed below: on the CPU
+    // path it sizes the host-LRU expert cache (`--expert-cache N` = N slots).
     #[cfg(not(feature = "gpu"))]
-    let _ = (use_gpu, expert_cache);
+    let _ = use_gpu;
 
     // Load model — .barellm only.
     let is_barellm = shard1.ends_with(".barellm");
@@ -866,11 +877,14 @@ fn gen_cmd(args: &[String]) -> i32 {
     let ple_rows = ple_rows.unwrap();
 
     // Block loader: load_block takes &self (interior mutability via RefCell).
+    // Route-then-fetch (task 1.3): blocks stream WITHOUT routed experts —
+    // the router picks top-k and `fetch_expert`/`expert_cache` below serve
+    // the selected slices on demand (~32× less expert IO per token).
     let mut load_block = |bid: usize| -> std::result::Result<
         barellm_core::model::loader::BlockWeights,
         barellm_core::model::graph::GraphError,
     > {
-        model.load_block(bid).map_err(|e| {
+        model.load_block_streaming(bid).map_err(|e| {
             barellm_core::model::graph::GraphError::Other(format!(
                 "block {bid} load failed: {e}"
             ))
@@ -981,12 +995,35 @@ fn gen_cmd(args: &[String]) -> i32 {
                 },
             )
         } else {
-            // CPU decode path.
+            // CPU decode path: route-then-fetch experts (task 1.3). The
+            // host-LRU cache is sized from `--expert-cache N` (slots) or a
+            // conservative provisional budget; task 1.4 replaces the sizing
+            // with budget::plan().
+            let expert_slots = match expert_cache {
+                Some(n) => n,
+                None => {
+                    barellm_core::model::expert_cache::host_expert_cache_slots(&model.config)
+                }
+            };
+            let mut expert_cache =
+                barellm_core::model::expert_cache::HostExpertCache::host(expert_slots);
+            let mut fetch_expert = |bid: usize, eid: usize| -> std::result::Result<
+                barellm_core::model::expert_cache::ExpertSlice,
+                barellm_core::model::graph::GraphError,
+            > {
+                model.read_expert_slice(bid, eid).map_err(|e| {
+                    barellm_core::model::graph::GraphError::Other(format!(
+                        "expert {bid}.{eid} read failed: {e}"
+                    ))
+                })
+            };
             let mut decoder = CpuDecoder {
                 config: &model.config,
                 ple: &model.ple,
                 top: &model.top,
                 load_block: &mut load_block,
+                fetch_expert: &mut fetch_expert,
+                expert_cache: &mut expert_cache,
                 ple_rows: &ple_rows,
             };
             run_decode(
@@ -1005,11 +1042,35 @@ fn gen_cmd(args: &[String]) -> i32 {
         }
         #[cfg(not(feature = "gpu"))]
         {
+            // CPU decode path: route-then-fetch experts (task 1.3). The
+            // host-LRU cache is sized from `--expert-cache N` (slots) or a
+            // conservative provisional budget; task 1.4 replaces the sizing
+            // with budget::plan().
+            let expert_slots = match expert_cache {
+                Some(n) => n,
+                None => {
+                    barellm_core::model::expert_cache::host_expert_cache_slots(&model.config)
+                }
+            };
+            let mut expert_cache =
+                barellm_core::model::expert_cache::HostExpertCache::host(expert_slots);
+            let mut fetch_expert = |bid: usize, eid: usize| -> std::result::Result<
+                barellm_core::model::expert_cache::ExpertSlice,
+                barellm_core::model::graph::GraphError,
+            > {
+                model.read_expert_slice(bid, eid).map_err(|e| {
+                    barellm_core::model::graph::GraphError::Other(format!(
+                        "expert {bid}.{eid} read failed: {e}"
+                    ))
+                })
+            };
             let mut decoder = CpuDecoder {
                 config: &model.config,
                 ple: &model.ple,
                 top: &model.top,
                 load_block: &mut load_block,
+                fetch_expert: &mut fetch_expert,
+                expert_cache: &mut expert_cache,
                 ple_rows: &ple_rows,
             };
             run_decode(

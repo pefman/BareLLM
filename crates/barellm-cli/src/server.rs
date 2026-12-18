@@ -284,15 +284,35 @@ fn generate(engine: &Engine, prompt: &str, max_tokens: usize, temperature: f32, 
     };
 
     // On-demand block loader (borrows the shared model immutably; each block
-    // is dropped after use so only ~one block stays resident).
+    // is dropped after use so only ~one block stays resident). Route-then-
+    // fetch (task 1.3): blocks stream WITHOUT routed experts — the router
+    // picks top-k and the fetch closure + host-LRU cache below serve the
+    // selected slices (~32× less expert IO per token).
     let mut load_block = |bid: usize| -> Result<
         barellm_core::model::loader::BlockWeights,
         barellm_core::model::graph::GraphError,
     > {
-        model.load_block(bid).map_err(|e| {
+        model.load_block_streaming(bid).map_err(|e| {
             barellm_core::model::graph::GraphError::Other(format!("block {bid} load failed: {e}"))
         })
     };
+
+    // On-demand expert reader + per-request host-LRU cache (task 1.3).
+    // Provisional sizing: a conservative slot budget from the config; task
+    // 1.4 replaces it with the budget::plan() output.
+    let mut fetch_expert = |bid: usize, eid: usize| -> Result<
+        barellm_core::model::expert_cache::ExpertSlice,
+        barellm_core::model::graph::GraphError,
+    > {
+        model.read_expert_slice(bid, eid).map_err(|e| {
+            barellm_core::model::graph::GraphError::Other(format!(
+                "expert {bid}.{eid} read failed: {e}"
+            ))
+        })
+    };
+    let mut expert_cache = barellm_core::model::expert_cache::HostExpertCache::host(
+        barellm_core::model::expert_cache::host_expert_cache_slots(&model.config),
+    );
 
     // Prefill: feed every prompt token except the last to advance state; the
     // last token's logits seed generation.
@@ -305,6 +325,8 @@ fn generate(engine: &Engine, prompt: &str, max_tokens: usize, temperature: f32, 
             &model.ple,
             &model.top,
             &mut load_block,
+            &mut fetch_expert,
+            &mut expert_cache,
             &ple_rows,
             &mut state,
             id as u32,
@@ -322,6 +344,8 @@ fn generate(engine: &Engine, prompt: &str, max_tokens: usize, temperature: f32, 
         &model.ple,
         &model.top,
         &mut load_block,
+        &mut fetch_expert,
+        &mut expert_cache,
         &ple_rows,
         &mut state,
         last_id,
@@ -341,6 +365,8 @@ fn generate(engine: &Engine, prompt: &str, max_tokens: usize, temperature: f32, 
             &model.ple,
             &model.top,
             &mut load_block,
+            &mut fetch_expert,
+            &mut expert_cache,
             &ple_rows,
             &mut state,
             next,
