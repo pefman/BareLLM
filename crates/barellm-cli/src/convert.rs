@@ -494,14 +494,42 @@ fn extract_config_kv(config: &serde_json::Value) -> Result<serde_json::Value, St
         .ok_or("missing text_config.heads_per_ngram")?;
     let ple_conv_kernel = text.get("linear_conv_kernel_dim").and_then(|v| v.as_u64())
         .ok_or("missing text_config.linear_conv_kernel_dim")?;
-    let eos_token = config.get("image_token_id").and_then(|v| v.as_u64())
-        .or_else(|| text.get("bos_token_id").and_then(|v| v.as_u64()))
-        .ok_or("missing bos/eos token id")?;
+    // PLE hash cascade cutoff: `text_config.eos_token_id` — 248044 for
+    // Qwen4-35B-A3B. NOT the top-level `image_token_id` (248056, its own
+    // key below): HF's NGramEmbedding pads and resets its n-gram window at
+    // `config.eos_token_id` (modeling_qwen4_exp.py:1108, :1134/:1143,
+    // :1155), and the GGUF reference converter reads
+    // `hparams["eos_token_id"]` (qwen4exp.py:133-140). List form follows
+    // the HF modeling rule (first element, :1108); the converter's
+    // last-element rule (qwen4exp.py:136-137) diverges only for list-form
+    // eos, which this family does not have. The GGUF tokenizer eos
+    // (248046) is a different key — do not conflate (loader.rs
+    // `PleConfig::eos_token` contract, docs §8).
+    let eos_token = match text.get("eos_token_id") {
+        Some(serde_json::Value::Array(a)) => a.first().and_then(|v| v.as_u64()),
+        Some(v) => v.as_u64(),
+        None => None,
+    }.ok_or("missing text_config.eos_token_id")?;
     let image_token = config.get("image_token_id").and_then(|v| v.as_u64())
         .ok_or("missing image_token_id")?;
     let embed_per_layer = 128; // Hardcoded: qwen4exp.embedding_length_per_layer_input
-    
-    kv.insert("qwen4exp.ple.layers".to_string(), serde_json::json!([1]));
+
+    // `ple.layers` is 0-based; HF's `ple_layer_ids` is 1-based
+    // (qwen4exp.py:103-106: `ple_layers = [i - 1 for i in ple_layer_ids]`;
+    // HF matches with `layer_idx + 1 in ple_layer_ids`,
+    // modeling_qwen4_exp.py:1284). The reference skips the KV when empty;
+    // the engine's `PleConfig::from_kv` requires the key, so always write
+    // it ([] = no PLE layers).
+    let ple_layer_ids = text.get("ple_layer_ids").and_then(|v| v.as_array())
+        .ok_or("missing text_config.ple_layer_ids")?;
+    let ple_layers: Vec<u64> = ple_layer_ids
+        .iter()
+        .map(|v| {
+            let id = v.as_u64().ok_or("ple_layer_ids entries must be integers")?;
+            id.checked_sub(1).ok_or("ple_layer_ids entries are 1-based (>= 1)")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    kv.insert("qwen4exp.ple.layers".to_string(), serde_json::json!(ple_layers));
     kv.insert("qwen4exp.ple.ngram_size".to_string(), serde_json::json!(ngram_size));
     kv.insert("qwen4exp.ple.heads_per_ngram".to_string(), serde_json::json!(heads_per_ngram));
     kv.insert("qwen4exp.ple.conv_kernel".to_string(), serde_json::json!(ple_conv_kernel));
@@ -2013,6 +2041,107 @@ pub fn convert_safetensors_to_barellm(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug #4 regression: the PLE hash cascade cutoff is
+    /// `text_config.eos_token_id` (248044 for Qwen4-35B-A3B) — NOT the
+    /// top-level `image_token_id` (248056). HF's NGramEmbedding pads and
+    /// resets its n-gram window at `config.eos_token_id`
+    /// (modeling_qwen4_exp.py:1108, :1134/:1143, :1155); the GGUF
+    /// reference converter reads `hparams["eos_token_id"]`
+    /// (qwen4exp.py:133-140); the engine contract pins 248044 and warns
+    /// against conflating the tokenizer eos (loader.rs
+    /// `PleConfig::eos_token`). Also pins `ple.layers` derived from the
+    /// 1-based HF `ple_layer_ids` (qwen4exp.py:103-106: [2] → [1]).
+    /// Fixture mirrors the real checkpoint config shape.
+    #[test]
+    fn test_extract_config_kv_ple_eos_and_layers() {
+        let config = serde_json::json!({
+            "image_token_id": 248056,
+            "text_config": {
+                "num_hidden_layers": 40,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "hidden_size": 2048,
+                "hc_count": 4,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "max_position_embeddings": 1048576,
+                "rope_parameters": {"rope_theta": 10000000.0_f64, "mrope_section": [11, 11, 10]},
+                "moe_intermediate_size": 512,
+                "layer_types": [
+                    "linear_attention", "linear_attention",
+                    "linear_attention", "full_attention"
+                ],
+                "full_attention_interval": 4,
+                "ngram_size": 3,
+                "heads_per_ngram": 8,
+                "linear_conv_kernel_dim": 4,
+                "eos_token_id": 248044,
+                "ple_layer_ids": [2],
+            }
+        });
+        let kv = extract_config_kv(&config).expect("extract_config_kv failed");
+        assert_eq!(
+            kv.get("qwen4exp.ple.eos_token_id").and_then(|v| v.as_u64()),
+            Some(248_044),
+            "PLE eos must be text_config.eos_token_id, not image_token_id"
+        );
+        assert_eq!(
+            kv.get("qwen4exp.ple.image_token_id").and_then(|v| v.as_u64()),
+            Some(248_056),
+            "image_token_id stays its own key"
+        );
+        assert_eq!(
+            kv.get("qwen4exp.ple.layers")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().map(|x| x.as_u64()).collect::<Vec<_>>()),
+            Some(vec![Some(1)]),
+            "ple.layers is 0-based: HF ple_layer_ids [2] (1-based) → [1]"
+        );
+    }
+
+    /// List-form `eos_token_id` follows the HF modeling rule (first
+    /// element — modeling_qwen4_exp.py:1108). The GGUF converter's
+    /// last-element rule (qwen4exp.py:136-137) diverges only for
+    /// list-form eos, which this model family does not have.
+    #[test]
+    fn test_extract_config_kv_ple_eos_list_form() {
+        let mut config = serde_json::json!({
+            "image_token_id": 248056,
+            "text_config": {
+                "num_hidden_layers": 40,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "hidden_size": 2048,
+                "hc_count": 4,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "max_position_embeddings": 1048576,
+                "rope_parameters": {"rope_theta": 10000000.0_f64, "mrope_section": [11, 11, 10]},
+                "moe_intermediate_size": 512,
+                "layer_types": ["linear_attention"],
+                "full_attention_interval": 4,
+                "ngram_size": 3,
+                "heads_per_ngram": 8,
+                "linear_conv_kernel_dim": 4,
+                "eos_token_id": [248044, 248046],
+                "ple_layer_ids": [2],
+            }
+        });
+        let kv = extract_config_kv(&config).expect("extract_config_kv failed");
+        assert_eq!(
+            kv.get("qwen4exp.ple.eos_token_id").and_then(|v| v.as_u64()),
+            Some(248_044),
+            "list-form eos uses the HF first-element rule"
+        );
+        // Missing key fails loudly rather than silently picking another id.
+        config["text_config"].as_object_mut()
+            .unwrap().remove("eos_token_id");
+        let err = extract_config_kv(&config).unwrap_err();
+        assert!(err.contains("eos_token_id"), "error names the missing key: {err}");
+    }
 
     #[test]
     fn test_extract_block_id() {
