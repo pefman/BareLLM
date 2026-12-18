@@ -521,6 +521,21 @@ pub struct BarellmLoadedModel {
     gamma_cache: std::cell::RefCell<HashMap<(usize, usize), Vec<f32>>>,
 }
 
+/// Fold raw HF `A_log` into the decay parameter the GDN gate consumes:
+/// `−exp(A_log)`. Reference chain: the converter folds at conversion time
+/// (qwen.py:426-427 `-torch.exp(data_torch)`); the runtime multiplies the
+/// folded value as-is (qwen4exp.cpp:1141 `gate = mul(alpha_softplus, ssm_a)
+/// // -A_log.exp() * softplus`). `.barellm` stores HF-faithful raw A_log
+/// (convert.rs maps it with no transform), so the fold happens HERE at load
+/// — mirroring the hc-norm fold-at-load precedent. The GGUF path must NOT
+/// fold: shards ship pre-folded (barellm-gguf reads `blk.N.ssm_a` as-is).
+/// ULP note: f32 `exp` over the exact BF16 input may differ from the
+/// converter's torch fold chain by a few ULP — same class as every other
+/// runtime recombination.
+fn fold_a_log(raw: &[f32]) -> Vec<f32> {
+    raw.iter().map(|&v| -v.exp()).collect()
+}
+
 impl BarellmLoadedModel {
     /// Get tensor offset map for expert provider (tensor name → file offset).
     pub fn tensor_offsets(&self) -> HashMap<String, u64> {
@@ -689,7 +704,11 @@ impl BarellmLoadedModel {
         if is_linear {
             blk.attn_qkv_gate = Some(self.read_slot(bid, plan, slot::ATTN_QKV_GATE)?);
             blk.ssm_conv1d = Some(self.read_slot(bid, plan, slot::SSM_CONV1D)?);
-            blk.ssm_a = Some(self.read_slot(bid, plan, slot::SSM_A)?);
+            // .barellm stores raw HF A_log (convert.rs applies no fold);
+            // fold −exp at load (qwen.py:426-427; qwen4exp.cpp:1141 consumes
+            // the folded value as-is). GGUF shards ship pre-folded — that
+            // path reads as-is (barellm-gguf loader.rs).
+            blk.ssm_a = Some(fold_a_log(&self.read_slot(bid, plan, slot::SSM_A)?));
             blk.ssm_dt_bias = Some(self.read_slot(bid, plan, slot::SSM_DT_BIAS)?);
             blk.ssm_norm = Some(self.read_slot(bid, plan, slot::SSM_NORM)?);
             blk.ssm_out = Some(self.read_slot(bid, plan, slot::SSM_OUT)?);
@@ -1785,6 +1804,36 @@ mod tests {
             0x3fa14fb0, 0x4026ea63, 0x40885f35, 0xbeffd5c2, 0x40d40094, 0xbf869631, 0xbeb3423e, 0x3fd7af06,
         ],
     ];
+
+    /// The A_log fold must reproduce an independent Python reference
+    /// (`-math.exp(x)` over the exact f32 inputs, computed 2026-12-18 —
+    /// AGENTS.md cross-check rule; the loader's f32 `exp` vs the
+    /// converter's torch chain may differ by a few ULP, absorbed by the
+    /// 1e-6 relative bound). Inputs: the measured blk.0 `A_log[:8]` from
+    /// models/nvfp4-official (BF16-exact values; probe5 run, 2026-12-18).
+    #[test]
+    fn fold_a_log_matches_python_reference() {
+        let raw: Vec<f32> = vec![
+            4.0625, 4.875, -4.25, -3.0938, 2.9375, -0.052, -1.6719, -1.2109,
+        ];
+        let want = [
+            -58.119428, -130.974153, -0.014264234, -0.045329372, -18.868616, -0.94932887,
+            -0.18788973, -0.29792904,
+        ];
+        let got = fold_a_log(&raw);
+        assert_eq!(got.len(), want.len());
+        for (i, (&g, &wv)) in got.iter().zip(want.iter()).enumerate() {
+            let rel = ((g - wv) / wv).abs();
+            assert!(rel < 1e-6, "A_log fold [{i}]: got {g}, want ~{wv} (rel {rel})");
+        }
+        // Exact anchor: -exp(0) = -1 exactly.
+        assert_eq!(fold_a_log(&[0.0])[0], -1.0);
+        // Sign + monotonicity: exp > 0 ⇒ every folded value is negative, and
+        // a larger raw A_log folds to a more negative decay.
+        assert!(got.iter().all(|&v| v < 0.0));
+        let m = fold_a_log(&[-5.0, 0.0, 5.0]);
+        assert!(m[0] > m[1] && m[1] > m[2], "fold must be monotone: {m:?}");
+    }
 
     #[test]
     fn loader_cleanup_parity() {
