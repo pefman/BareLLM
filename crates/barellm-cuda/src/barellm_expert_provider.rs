@@ -12,6 +12,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::time::Instant;
 
 use barellm_core::model::loader::ModelConfig;
 use barellm_core::quant::nvfp4::dequantize_row_nvfp4;
@@ -58,6 +59,9 @@ pub struct BarellmExpertProvider {
     /// Stats counters.
     hits_vram: usize,
     hits_cold: usize,
+    
+    /// Estimated VRAM usage in MiB.
+    vram_used_mib: usize,
 }
 
 impl BarellmExpertProvider {
@@ -73,6 +77,7 @@ impl BarellmExpertProvider {
             vram_capacity,
             hits_vram: 0,
             hits_cold: 0,
+            vram_used_mib: 0,
         }
     }
 
@@ -177,7 +182,8 @@ impl BarellmExpertProvider {
         })
     }
 
-    /// Evict LRU entries until cache fits capacity.
+    /// Evict LRU entries until cache fits capacity. Never evict the
+    /// just-protected keys (they are about to be used by the current layer).
     fn evict_lru(&mut self, protect: &HashSet<ExpertKey>) {
         while self.vram_cache.len() >= self.vram_capacity {
             // Find first non-protected entry.
@@ -198,9 +204,39 @@ impl BarellmExpertProvider {
         }
     }
 
+    /// Render the single-line VRAM cache progress bar (carriage-return, no
+    /// newline) with per-transfer throughput metrics and VRAM usage.
+    fn render_progress(
+        loaded: usize,
+        capacity: usize,
+        bid: usize,
+        expert_ms: f64,
+        disk_mbs: f64,
+        ram_mbs: f64,
+        pcie_mbs: f64,
+        elapsed_s: f64,
+        vram_used_mib: usize,
+    ) {
+        const BAR_WIDTH: usize = 30;
+        let filled = ((loaded * BAR_WIDTH) / capacity).min(BAR_WIDTH);
+        let bar: String = std::iter::repeat('=')
+            .take(filled)
+            .chain(std::iter::repeat(' ').take(BAR_WIDTH - filled))
+            .collect();
+        let pct = ((loaded * 100) / capacity).min(100);
+        eprint!(
+            "\r  [{}/{}] VRAM experts: [{}] {:>3}% | blk {:>2} | {:>6.0}ms | disk {:>4.0}MB/s | dequant {:>4.0}MB/s | PCIe {:>5.0}MB/s | {:>5.1}s | weights: {:>4} MiB ",
+            loaded, capacity, bar, pct, bid, expert_ms, disk_mbs, ram_mbs, pcie_mbs, elapsed_s, vram_used_mib
+        );
+    }
+
     /// Ensure the batch of experts is VRAM-resident, fetching cold misses.
     pub fn ensure_vram(&mut self, bid: usize, ids: &[usize]) -> Result<()> {
-        let protect: HashSet<ExpertKey> = ids.iter().map(|&eid| (bid, eid)).collect();
+        let batch_start = Instant::now();
+        let n_ff = self.expert_ffn;
+        let n_embd = self.cfg.n_embd;
+        let per_expert_nvfp4_bytes = ((n_ff * n_embd) / 64) * 36; // NVFP4 size per matrix
+        let per_expert_f32_bytes = (n_ff * n_embd * 4) as u64; // f32 size per matrix
 
         // Check for cold misses.
         let mut cold_misses = Vec::new();
@@ -216,7 +252,7 @@ impl BarellmExpertProvider {
             for &eid in ids {
                 let key = (bid, eid);
                 self.hits_vram += 1;
-                // Move to front of LRU (find and remove existing entry).
+                // Move to front of LRU.
                 let mut new_order = VecDeque::new();
                 for existing_key in self.lru_order.drain(..) {
                     if existing_key != key {
@@ -229,22 +265,60 @@ impl BarellmExpertProvider {
             return Ok(());
         }
 
-        // Evict to make room.
+        // Evict once before loading the entire batch.
+        let protect: HashSet<ExpertKey> = ids.iter().map(|&e| (bid, e)).collect();
         self.evict_lru(&protect);
 
         // Load cold misses with progress reporting.
-        eprintln!("  block {}: loading {} experts...", bid, cold_misses.len());
-        for (idx, &eid) in cold_misses.iter().enumerate() {
-            self.hits_cold += 1;
+        for &eid in cold_misses.iter() {
+            let expert_start = Instant::now();
+
+            // Time the disk read + dequant.
+            let read_start = Instant::now();
             let (gate, up, down) = self.load_expert_cold(bid, eid)?;
+            let read_ms = read_start.elapsed().as_secs_f64() * 1000.0;
+
+            // Time the GPU upload.
+            let upload_start = Instant::now();
             let vram_expert = self.upload_expert(&gate, &up, &down)?;
+            let upload_ms = upload_start.elapsed().as_secs_f64() * 1000.0;
+
             let key = (bid, eid);
             self.vram_cache.insert(key, vram_expert);
             self.lru_order.push_front(key);
+            self.hits_cold += 1;
+            self.vram_used_mib += (per_expert_f32_bytes as usize * 3) / 1_048_576; // +12 MiB per expert
+
+            let expert_ms = expert_start.elapsed().as_secs_f64() * 1000.0;
+            let disk_mbs = if read_ms > 0.0 {
+                (per_expert_nvfp4_bytes as f64 * 3.0 / 1_048_576.0) / (read_ms / 1000.0)
+            } else {
+                0.0
+            };
+            let dequant_mbs = if read_ms > 0.0 {
+                (per_expert_f32_bytes as f64 * 3.0 / 1_048_576.0) / (read_ms / 1000.0)
+            } else {
+                0.0
+            };
+            let pcie_mbs = if upload_ms > 0.0 {
+                (per_expert_f32_bytes as f64 * 3.0 / 1_048_576.0) / (upload_ms / 1000.0)
+            } else {
+                0.0
+            };
             
-            eprint!("  [{}/{}] loading block {} expert {}\r", idx + 1, cold_misses.len(), bid, eid);
+            Self::render_progress(
+                self.vram_cache.len(),
+                self.vram_capacity,
+                bid,
+                expert_ms,
+                disk_mbs,
+                dequant_mbs,
+                pcie_mbs,
+                batch_start.elapsed().as_secs_f64(),
+                self.vram_used_mib,
+            );
         }
-        eprintln!(); // Newline after progress
+        eprintln!(); // Newline after progress complete
 
         Ok(())
     }

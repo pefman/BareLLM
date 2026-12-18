@@ -839,7 +839,10 @@ fn gen_cmd(args: &[String]) -> i32 {
             
             // Qwen4-35B expert FFN dimension from metadata.
             let expert_ffn = 512;
-            let vram_experts = expert_cache.unwrap_or(128); // Default: 128 experts in VRAM.
+            
+            // Model: 40 layers × 8 routed experts = 320 total. On RTX 5080 with
+            // ~14.5 GB free VRAM, we can fit ~960 experts (12 MB each). Use all 320.
+            let vram_experts = expert_cache.unwrap_or(1200);
             
             // Open file for expert provider (needs direct file access).
             let expert_file = match std::fs::File::open(shard1) {
