@@ -26,6 +26,8 @@ use barellm_gguf::reader::{GgufValue, Reader};
 use barellm_tok::gguf_kv::vocab_from_kv;
 use barellm_tok::vocab::Vocab;
 
+// GPU types are accessed via qualified barellm_cuda::* paths in the GPU decode block.
+
 const HELP: &str = "\
 barellm — from-scratch Rust inference engine for Qwen4-35B-A3B
 
@@ -447,24 +449,22 @@ impl<'a> Decoder for CpuDecoder<'a> {
 }
 
 /// GPU decode mirror. Experts come from one three-level cache (VRAM, then
-/// host RAM, then the GGUF shards). Only compiled under the `gpu` feature
-/// (the crate is an optional dependency, so without it this type does not
-/// exist and `--gpu` is rejected at parse time).
+/// host RAM, then reads NVFP4 experts from the .barellm file on cold misses.
+/// Only compiled under the `gpu` feature (the crate is an optional dependency,
+/// so without it this type does not exist and `--gpu` is rejected at parse time).
 #[cfg(feature = "gpu")]
 struct GpuDecoder<'a> {
     gpu: barellm_cuda::DecodeGpu,
     config: &'a barellm_core::model::loader::ModelConfig,
     ple: &'a barellm_core::model::loader::PleConfig,
     top: &'a barellm_core::model::loader::TopWeights,
-    /// Block loader typed to the GPU mirror's error (`DecodeError`). Resident
-    /// trunk blocks are served from RAM or VRAM; otherwise the closure reads
-    /// the shard.
+    /// Block loader typed to the GPU mirror's error (`DecodeError`).
     load_block: &'a mut dyn FnMut(usize) -> std::result::Result<
         barellm_core::model::loader::BlockWeights,
         barellm_cuda::DecodeError,
     >,
     ple_rows: &'a dyn barellm_core::model::loader::PleRowSource,
-    experts: barellm_cuda::TieredExpertProvider<'a>,
+    experts: barellm_cuda::BarellmExpertProvider,
 }
 
 #[cfg(feature = "gpu")]
@@ -629,9 +629,6 @@ fn gen_cmd(args: &[String]) -> i32 {
     let mut temp: f32 = 0.0;
     let mut use_gpu: Option<bool> = None; // None = auto-detect
     let mut expert_cache: Option<usize> = None; // None = memory budget
-    // Default 2 GiB: held back from measured free VRAM before trunk, n-gram
-    // and expert slots are carved out. `--reserve-vram` overwrites it.
-    let mut reserve_vram_gib: f64 = 2.0;
     let mut use_chat_template = false;
     let mut prompt_parts: Vec<&str> = Vec::new();
 
@@ -701,28 +698,6 @@ fn gen_cmd(args: &[String]) -> i32 {
                 }
                 i += 1;
             }
-            // --reserve-vram GIB (or bare number): VRAM held back from the
-            // unified memory budget (trunk, n-gram, expert slots).
-            "--reserve-vram" => {
-                match rest.get(i + 1) {
-                    Some(s) => {
-                        let cleaned = s.trim().to_lowercase();
-                        let num = cleaned.trim_end_matches("gib").trim();
-                        match num.parse::<f64>() {
-                            Ok(v) if v >= 0.0 => reserve_vram_gib = v,
-                            _ => {
-                                eprintln!("barellm gen: --reserve-vram needs a GiB number");
-                                return 1;
-                            }
-                        }
-                    }
-                    None => {
-                        eprintln!("barellm gen: --reserve-vram needs a GiB number");
-                        return 1;
-                    }
-                }
-                i += 2;
-            }
             "-h" | "--help" => {
                 print!("{GEN_USAGE}");
                 return 0;
@@ -784,34 +759,16 @@ fn gen_cmd(args: &[String]) -> i32 {
         }
     }
 
-    // Time a sequential read before the loader touches the shard, so the
-    // sample is not taken while the weight load is in flight. A failed probe
-    // is 0, which the budget treats as a slow disk.
-    #[cfg(feature = "gpu")]
-    let nvme_bps: u64 = if use_gpu {
-        barellm_core::model::budget::measure_sequential_read_bps(
-            std::path::Path::new(shard1),
-            32 * 1024 * 1024,
-        )
-        .unwrap_or(0)
-    } else {
-        0
-    };
-
     // Without the gpu feature these stay unread (the flags that require it
     // error at parse time). `use_chat_template` is consumed below.
     #[cfg(not(feature = "gpu"))]
-    let _ = (use_gpu, expert_cache, reserve_vram_gib);
+    let _ = (use_gpu, expert_cache);
 
-    // Load model — .barellm only. GPU paths are GGUF-only for now; if the
-    // user asks for GPU with a .barellm file, fall back to CPU.
+    // Load model — .barellm only.
     let is_barellm = shard1.ends_with(".barellm");
     if !is_barellm {
         eprintln!("barellm gen: only .barellm files are supported (got '{shard1}')");
         return 1;
-    }
-    if use_gpu {
-        eprintln!("barellm gen: GPU decode from .barellm not yet wired, using CPU");
     }
 
     eprintln!("barellm gen: loading .barellm file…");
@@ -822,6 +779,7 @@ fn gen_cmd(args: &[String]) -> i32 {
             return 1;
         }
     };
+    eprintln!("  loaded model config ({} layers, {} experts/layer)", model.config.trunk_layers, model.config.n_experts);
 
     // Tokenize the prompt — from embedded .barellm metadata.
     let vocab = match barellm_loader::load_vocab_from_barellm(shard1) {
@@ -831,6 +789,7 @@ fn gen_cmd(args: &[String]) -> i32 {
             return 1;
         }
     };
+    eprintln!("  loaded tokenizer ({} vocab entries)", vocab.id_to_token.len());
 
     // Apply chat template if --chat flag is set.
     let final_prompt = if use_chat_template {
@@ -866,33 +825,133 @@ fn gen_cmd(args: &[String]) -> i32 {
         })
     };
 
-    // Print the prompt echo, then stream generated tokens.
+    // Print the prompt echo, then stream generated tokens. Use stderr for
+    // status messages (eprintln) and stdout for generated text only.
+    eprintln!("{prompt}");
     use std::io::Write;
-    print!("{prompt}");
-    std::io::stdout().flush().ok();
 
     // Build the decoder and run the shared prefill + sample loop.
     let decode_result = {
-        let mut decoder = CpuDecoder {
-            config: &model.config,
-            ple: &model.ple,
-            top: &model.top,
-            load_block: &mut load_block,
-            ple_rows: &ple_rows,
-        };
-        run_decode(
-            &mut decoder,
-            &prompt_ids,
-            &vocab,
-            &mut state,
-            max_tokens,
-            temp,
-            seed,
-            |text| {
-                print!("{text}");
-                std::io::stdout().flush().ok();
-            },
-        )
+        #[cfg(feature = "gpu")]
+        if use_gpu {
+            // GPU decode path: wire .barellm through BarellmExpertProvider.
+            eprintln!("barellm gen: initializing GPU decode...");
+            
+            // Qwen4-35B expert FFN dimension from metadata.
+            let expert_ffn = 512;
+            let vram_experts = expert_cache.unwrap_or(128); // Default: 128 experts in VRAM.
+            
+            // Open file for expert provider (needs direct file access).
+            let expert_file = match std::fs::File::open(shard1) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("barellm gen: failed to open model for GPU experts: {e}");
+                    return 1;
+                }
+            };
+            
+            // Extract expert tensor offsets from the loaded model.
+            let tensor_info = model.tensor_offsets();
+            
+            let expert_provider = barellm_cuda::BarellmExpertProvider::new(
+                expert_file,
+                tensor_info,
+                model.config.clone(),
+                vram_experts,
+                expert_ffn,
+            );
+            
+            eprintln!("  preparing expert provider ({} expert cache, NVFP4 dequant)", vram_experts);
+
+            // Initialize GPU kernels. RTX 5080 has compute capability 12.0 (sm_120).
+            let gpu = match barellm_cuda::DecodeGpu::new("sm_120", 256) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("barellm gen: GPU initialization failed: {e}");
+                    return 1;
+                }
+            };
+
+            // Wrap the block loader to return DecodeError instead of GraphError.
+            let mut gpu_load_block = |bid: usize| -> std::result::Result<
+                barellm_core::model::loader::BlockWeights,
+                barellm_cuda::DecodeError,
+            > {
+                model.load_block(bid).map_err(|e| {
+                    barellm_cuda::DecodeError::Other(format!(
+                        "block {bid} load failed: {e}"
+                    ))
+                })
+            };
+
+            let mut decoder = GpuDecoder {
+                gpu,
+                config: &model.config,
+                ple: &model.ple,
+                top: &model.top,
+                load_block: &mut gpu_load_block,
+                ple_rows: &ple_rows,
+                experts: expert_provider,
+            };
+            run_decode(
+                &mut decoder,
+                &prompt_ids,
+                &vocab,
+                &mut state,
+                max_tokens,
+                temp,
+                seed,
+                |text| {
+                    print!("{text}");
+                    std::io::stdout().flush().ok();
+                },
+            )
+        } else {
+            // CPU decode path.
+            let mut decoder = CpuDecoder {
+                config: &model.config,
+                ple: &model.ple,
+                top: &model.top,
+                load_block: &mut load_block,
+                ple_rows: &ple_rows,
+            };
+            run_decode(
+                &mut decoder,
+                &prompt_ids,
+                &vocab,
+                &mut state,
+                max_tokens,
+                temp,
+                seed,
+                |text| {
+                    print!("{text}");
+                    std::io::stdout().flush().ok();
+                },
+            )
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let mut decoder = CpuDecoder {
+                config: &model.config,
+                ple: &model.ple,
+                top: &model.top,
+                load_block: &mut load_block,
+                ple_rows: &ple_rows,
+            };
+            run_decode(
+                &mut decoder,
+                &prompt_ids,
+                &vocab,
+                &mut state,
+                max_tokens,
+                temp,
+                seed,
+                |text| {
+                    print!("{text}");
+                    std::io::stdout().flush().ok();
+                },
+            )
+        }
     };
 
     match decode_result {
@@ -929,59 +988,6 @@ fn check_gpu_floor() -> std::result::Result<(), String> {
         return Err(msg);
     }
     Ok(())
-}
-
-/// Re-measure free VRAM and available RAM (the weight load has landed) and
-/// build the one memory plan. `nvme_bps` was sampled before the load.
-#[cfg(feature = "gpu")]
-fn make_gpu_plan(
-    model: &barellm_gguf::loader::LoadedModel,
-    reserve_vram_gib: f64,
-    ram_override: Option<usize>,
-    nvme_bps: u64,
-) -> std::result::Result<barellm_core::model::budget::MemoryPlan, String> {
-    use barellm_core::model::budget::{
-        estimate_trunk_bytes, expert_f32_bytes, kv_bytes_per_token, plan, read_linux_meminfo,
-        MachineSample, PlanInput, Workload,
-    };
-    let cuda = barellm_cuda::Cuda::init().map_err(|e| format!("CUDA init failed: {e}"))?;
-    let (free, total) = cuda
-        .mem_info()
-        .map_err(|e| format!("VRAM query failed: {e}"))?;
-    let (total_ram, avail_ram) = read_linux_meminfo()
-        .ok_or("could not read /proc/meminfo (MemTotal / MemAvailable)")?;
-    let machine = MachineSample {
-        total_vram_bytes: total as u64,
-        free_vram_bytes: free as u64,
-        total_ram_bytes: total_ram,
-        available_ram_bytes: avail_ram,
-        nvme_bytes_per_sec: nvme_bps,
-    };
-    let cfg = &model.config;
-    let ngram_bytes = model
-        .lazy
-        .get(b"per_layer_token_embd.weight")
-        .and_then(|t| t.n_bytes)
-        .unwrap_or(0);
-    let workload = Workload {
-        trunk_bytes: estimate_trunk_bytes(cfg, &model.ple.ple_layers, model.ple.conv_kernel),
-        ngram_bytes,
-        expert_bytes: expert_f32_bytes(cfg.n_ff_expert, cfg.n_embd),
-        expert_count: (cfg.trunk_layers as u64).saturating_mul(cfg.n_experts as u64),
-        experts_per_token: (cfg.trunk_layers as u64).saturating_mul(cfg.top_k as u64),
-        bytes_per_context_token: kv_bytes_per_token(cfg),
-        context_limit: cfg.context_length as u64,
-    };
-    let reserve = (reserve_vram_gib * (1024.0 * 1024.0 * 1024.0))
-        .round()
-        .max(0.0) as u64;
-    plan(&PlanInput {
-        machine: &machine,
-        workload: &workload,
-        reserve_vram_bytes: reserve,
-        ram_expert_slots_override: ram_override.map(|n| n as u64),
-    })
-    .map_err(|e| e.to_string())
 }
 
 /// `serve --help` usage.

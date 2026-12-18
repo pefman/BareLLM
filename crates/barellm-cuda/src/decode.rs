@@ -77,10 +77,22 @@ pub type Result<T> = std::result::Result<T, DecodeError>;
 /// The *shared* expert is NOT here: its weights (`sh_gate`/`sh_up`/`sh_down`/
 /// `ffn_gate_inp_shexp`) are per-block (loaded by `load_block`, not streamed),
 /// so the decode loop applies the shared-expert add straight from `blk`.
+#[derive(Debug)]
 pub struct BlockExperts<'a> {
     /// Routed experts indexed by expert id; `None` = not resident/fetched.
     /// Each `Some` holds `(gate, up, down)` row-major slices.
     pub routed: Vec<Option<(&'a [f32], &'a [f32], &'a [f32])>>,
+}
+
+/// MoE input for one token. `Dev` when every routed expert is in VRAM;
+/// `Host` when the batch is served from RAM (or from an ephemeral copy).
+#[derive(Debug)]
+pub enum MoEReady<'a> {
+    /// Host slices indexed by expert id. The decode function uploads them.
+    Host(BlockExperts<'a>),
+    /// Device pointers indexed by expert id. The decode function reads them
+    /// in place.
+    Dev(Vec<Option<crate::moe_forward::ExpertDev>>),
 }
 
 /// Supplies a block's expert weights for the decode forward. The router's
@@ -89,9 +101,6 @@ pub struct BlockExperts<'a> {
 /// 256. `&mut self` lets the provider lazily fetch + cache cold misses; the
 /// returned bundle borrows the provider and is consumed within the trunk-loop
 /// iteration (before the next `experts` call), so the borrow checker is happy.
-/// The production implementation pages experts from a
-/// [`GgufExpertSource`](crate::expert_source::GgufExpertSource) cold-miss path;
-/// the parity test supplies pre-built slices.
 pub trait ExpertProvider {
     /// Return the expert bundle for trunk block `bid`, ensuring the routed
     /// experts `ids` are available (fetching cold misses).
@@ -102,12 +111,8 @@ pub trait ExpertProvider {
     /// slices); the VRAM-resident provider overrides it to hand back device
     /// pointers kept on the GPU across tokens (only the activation shuttles).
     /// `decode_token_gpu` branches on the variant.
-    fn moe_ready(
-        &mut self,
-        bid: usize,
-        ids: &[usize],
-    ) -> Result<crate::expert_provider::MoEReady<'_>> {
-        Ok(crate::expert_provider::MoEReady::Host(self.experts(bid, ids)?))
+    fn moe_ready(&mut self, bid: usize, ids: &[usize]) -> Result<MoEReady<'_>> {
+        Ok(MoEReady::Host(self.experts(bid, ids)?))
     }
 }
 
@@ -350,7 +355,7 @@ where
         // path run the same parity kernels, so the arithmetic is identical.
         let moe_start = std::time::Instant::now();
         let mut ffn_out = match experts.moe_ready(bid, &ids)? {
-            crate::expert_provider::MoEReady::Host(bundle) => {
+            MoEReady::Host(bundle) => {
                 let expert_refs: Vec<Option<Expert<'_>>> = bundle
                     .routed
                     .iter()
@@ -364,7 +369,7 @@ where
                     .collect();
                 moe_forward_gpu(&gpu.moe, &ffn_mix.mixed, &expert_refs, &ids, &weights)?
             }
-            crate::expert_provider::MoEReady::Dev(dev_experts) => {
+            MoEReady::Dev(dev_experts) => {
                 moe_forward_gpu_dev(&gpu.moe, &ffn_mix.mixed, &dev_experts, &ids, &weights)?
             }
         };

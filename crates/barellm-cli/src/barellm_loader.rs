@@ -290,6 +290,28 @@ pub struct BarellmLoadedModel {
 }
 
 impl BarellmLoadedModel {
+    /// Get tensor offset map for expert provider (tensor name → file offset).
+    pub fn tensor_offsets(&self) -> HashMap<String, u64> {
+        // Borrow the reader to access tensor info.
+        let reader = self.reader.borrow();
+        // We can't enumerate all tensors from BarellmFileReader, so build offsets
+        // for the expert tensors we know about. This is a minimal interface for the
+        // GPU expert provider.
+        let mut offsets = HashMap::new();
+        
+        // Expert tensors: blk.{N}.ffn_{gate,up,down}_exps.weight for all blocks.
+        for bid in 0..self.config.trunk_layers {
+            for proj in &["gate", "up", "down"] {
+                let name = format!("blk.{bid}.ffn_{proj}_exps.weight");
+                if let Some(info) = reader.tensors.get(&name) {
+                    offsets.insert(name, info.offset);
+                }
+            }
+        }
+        
+        offsets
+    }
+
     /// Load one transformer block (eager, with routed experts).
     pub fn load_block(&self, bid: usize) -> Result<BlockWeights> {
         self.load_block_inner(bid, true)

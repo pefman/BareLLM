@@ -54,7 +54,7 @@ pub struct Expert<'a> {
 /// instead of uploading from host on every call. Only the activation vector
 /// shuttles. Dimensions are carried explicitly because a raw device pointer
 /// has no length.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct ExpertDev {
     /// Device pointer to the `[n_ff, n_embd]` row-major gate weights.
     pub gate: CUdeviceptr,

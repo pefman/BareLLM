@@ -1,0 +1,285 @@
+//! Bridge: .barellm on-disk experts → [`ExpertProvider`] implementation.
+//!
+//! Unlike the GGUF path (which streamed individual experts from disk per-token),
+//! .barellm fuses all 256 experts per tensor into one NVFP4 blob. This provider:
+//!   1. Dequantizes one expert's NVFP4 bytes to f32 on demand (CPU)
+//!   2. Uploads to VRAM with LRU eviction (bounded cache)
+//!   3. Returns VRAM-resident device pointers via `moe_ready`
+//!
+//! The cold-miss path reads 0.56 MB per expert (NVFP4), dequantizes to 12 MB f32,
+//! uploads to GPU, and caches. With ~2 GB VRAM budget, ~170 experts stay resident.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+
+use barellm_core::model::loader::ModelConfig;
+use barellm_core::quant::nvfp4::dequantize_row_nvfp4;
+
+use crate::decode::{BlockExperts, DecodeError, ExpertProvider, MoEReady, Result};
+use crate::device::{CudaError, DeviceBuf};
+use crate::moe_forward::ExpertDev;
+
+fn cuda_err(e: CudaError) -> DecodeError {
+    DecodeError::Cuda(e)
+}
+
+/// Expert weights as VRAM-resident device pointers.
+struct VramExpert {
+    gate: DeviceBuf<f32>,
+    up: DeviceBuf<f32>,
+    down: DeviceBuf<f32>,
+    n_ff: usize,
+    n_embd: usize,
+}
+
+/// LRU cache key: (block_id, expert_id).
+type ExpertKey = (usize, usize);
+
+/// .barellm expert provider with VRAM LRU cache.
+pub struct BarellmExpertProvider {
+    /// Open .barellm file (mmap would be better, but seek+read is simpler here).
+    file: File,
+
+    /// Expert tensor offsets from metadata: name → offset.
+    tensor_info: HashMap<String, u64>,
+
+    /// Model config (for n_experts, expert_ffn, embd dims).
+    cfg: ModelConfig,
+
+    /// Expert FFN dimension (from metadata or hardcoded for Qwen4-35B).
+    expert_ffn: usize,
+
+    /// VRAM-resident experts (LRU cache).
+    vram_cache: HashMap<ExpertKey, VramExpert>,
+    lru_order: VecDeque<ExpertKey>,
+    vram_capacity: usize,
+
+    /// Stats counters.
+    hits_vram: usize,
+    hits_cold: usize,
+}
+
+impl BarellmExpertProvider {
+    /// Create a new provider bound to an open .barellm file.
+    pub fn new(file: File, tensor_info: HashMap<String, u64>, cfg: ModelConfig, vram_capacity: usize, expert_ffn: usize) -> Self {
+        Self {
+            file,
+            tensor_info,
+            cfg,
+            expert_ffn,
+            vram_cache: HashMap::new(),
+            lru_order: VecDeque::new(),
+            vram_capacity,
+            hits_vram: 0,
+            hits_cold: 0,
+        }
+    }
+
+    /// Read and dequantize one expert's gate/up/down from .barellm.
+    fn load_expert_cold(&mut self, bid: usize, eid: usize) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let n_embd = self.cfg.n_embd;
+        let n_ff = self.expert_ffn;
+        let n_experts = self.cfg.n_experts;
+
+        if eid >= n_experts {
+            return Err(DecodeError::Other(format!("expert id {eid} >= n_experts {n_experts}")));
+        }
+
+        // Per-expert NVFP4 size: (n_ff*n_embd gate + n_ff*n_embd up + n_embd*n_ff down) / 2 elements per nibble.
+        // But in .barellm, each expert tensor is [n_experts, n_ff, n_embd] stored as NVFP4.
+        // Per-expert bytes = (n_experts * n_ff * n_embd * 2 bytes BF16) compressed to NVFP4 (~0.3 ratio).
+        // Actually from metadata: blk.0.ffn_gate_exps = 150,994,944 bytes for 256 experts.
+        // So per-expert = 150,994,944 / 256 = 589,824 bytes (NVFP4).
+        
+        // Calculate offsets for this expert's gate/up/down slices.
+        let gate_key = format!("blk.{bid}.ffn_gate_exps.weight");
+        let up_key = format!("blk.{bid}.ffn_up_exps.weight");
+        let down_key = format!("blk.{bid}.ffn_down_exps.weight");
+
+        let gate_offset_base = self.tensor_info.get(&gate_key).ok_or_else(|| {
+            DecodeError::Other(format!("tensor {gate_key} not found in metadata"))
+        })?;
+        let up_offset_base = self.tensor_info.get(&up_key).ok_or_else(|| {
+            DecodeError::Other(format!("tensor {up_key} not found in metadata"))
+        })?;
+        let down_offset_base = self.tensor_info.get(&down_key).ok_or_else(|| {
+            DecodeError::Other(format!("tensor {down_key} not found in metadata"))
+        })?;
+
+        // Expert slice: each tensor is [n_experts, n_ff, n_embd] NVFP4.
+        // NVFP4 canonical: 64 elements per block, 36 bytes (4 scale + 32 nibbles).
+        // Per-expert: n_ff * n_embd elements, (n_ff * n_embd / 64) * 36 bytes.
+        let per_expert_elems = n_ff * n_embd;
+        let per_expert_bytes = (per_expert_elems / 64) * 36;
+
+        let expert_gate_off = *gate_offset_base + (eid as u64) * (per_expert_bytes as u64);
+        let expert_up_off = *up_offset_base + (eid as u64) * (per_expert_bytes as u64);
+        let expert_down_off = *down_offset_base + (eid as u64) * (per_expert_bytes as u64);
+
+        // Read NVFP4 bytes for this expert.
+        let mut gate_nvfp4 = vec![0u8; per_expert_bytes];
+        let mut up_nvfp4 = vec![0u8; per_expert_bytes];
+        let mut down_nvfp4 = vec![0u8; per_expert_bytes];
+
+        self.file.seek(SeekFrom::Start(expert_gate_off)).map_err(|e| {
+            DecodeError::Other(format!("seek {gate_key}: {e}"))
+        })?;
+        self.file.read_exact(&mut gate_nvfp4).map_err(|e| {
+            DecodeError::Other(format!("read {gate_key}: {e}"))
+        })?;
+
+        self.file.seek(SeekFrom::Start(expert_up_off)).map_err(|e| {
+            DecodeError::Other(format!("seek {up_key}: {e}"))
+        })?;
+        self.file.read_exact(&mut up_nvfp4).map_err(|e| {
+            DecodeError::Other(format!("read {up_key}: {e}"))
+        })?;
+
+        self.file.seek(SeekFrom::Start(expert_down_off)).map_err(|e| {
+            DecodeError::Other(format!("seek {down_key}: {e}"))
+        })?;
+        self.file.read_exact(&mut down_nvfp4).map_err(|e| {
+            DecodeError::Other(format!("read {down_key}: {e}"))
+        })?;
+
+        // Dequantize to f32.
+        let mut gate_f32 = vec![0.0f32; per_expert_elems];
+        let mut up_f32 = vec![0.0f32; per_expert_elems];
+        let mut down_f32 = vec![0.0f32; per_expert_elems];
+
+        dequantize_row_nvfp4(&mut gate_f32, &gate_nvfp4, per_expert_elems);
+        dequantize_row_nvfp4(&mut up_f32, &up_nvfp4, per_expert_elems);
+        dequantize_row_nvfp4(&mut down_f32, &down_nvfp4, per_expert_elems);
+
+        Ok((gate_f32, up_f32, down_f32))
+    }
+
+    /// Upload expert weights to VRAM.
+    fn upload_expert(&self, gate: &[f32], up: &[f32], down: &[f32]) -> Result<VramExpert> {
+        let n_embd = self.cfg.n_embd;
+        let n_ff = self.expert_ffn;
+
+        let gate_buf = DeviceBuf::new(gate.len()).map_err(cuda_err)?;
+        let up_buf = DeviceBuf::new(up.len()).map_err(cuda_err)?;
+        let down_buf = DeviceBuf::new(down.len()).map_err(cuda_err)?;
+
+        gate_buf.upload(gate).map_err(cuda_err)?;
+        up_buf.upload(up).map_err(cuda_err)?;
+        down_buf.upload(down).map_err(cuda_err)?;
+
+        Ok(VramExpert {
+            gate: gate_buf,
+            up: up_buf,
+            down: down_buf,
+            n_ff,
+            n_embd,
+        })
+    }
+
+    /// Evict LRU entries until cache fits capacity.
+    fn evict_lru(&mut self, protect: &HashSet<ExpertKey>) {
+        while self.vram_cache.len() >= self.vram_capacity {
+            // Find first non-protected entry.
+            let to_evict = self
+                .lru_order
+                .iter()
+                .position(|k| !protect.contains(k))
+                .map(|pos| {
+                    self.lru_order.remove(pos).expect("LRU order in sync with cache")
+                });
+
+            if let Some(key) = to_evict {
+                self.vram_cache.remove(&key);
+            } else {
+                // All entries protected; can't evict.
+                break;
+            }
+        }
+    }
+
+    /// Ensure the batch of experts is VRAM-resident, fetching cold misses.
+    pub fn ensure_vram(&mut self, bid: usize, ids: &[usize]) -> Result<()> {
+        let protect: HashSet<ExpertKey> = ids.iter().map(|&eid| (bid, eid)).collect();
+
+        // Check for cold misses.
+        let mut cold_misses = Vec::new();
+        for &eid in ids {
+            let key = (bid, eid);
+            if !self.vram_cache.contains_key(&key) {
+                cold_misses.push(eid);
+            }
+        }
+
+        if cold_misses.is_empty() {
+            // All hits; just promote in LRU.
+            for &eid in ids {
+                let key = (bid, eid);
+                self.hits_vram += 1;
+                // Move to front of LRU (find and remove existing entry).
+                let mut new_order = VecDeque::new();
+                for existing_key in self.lru_order.drain(..) {
+                    if existing_key != key {
+                        new_order.push_back(existing_key);
+                    }
+                }
+                self.lru_order = new_order;
+                self.lru_order.push_front(key);
+            }
+            return Ok(());
+        }
+
+        // Evict to make room.
+        self.evict_lru(&protect);
+
+        // Load cold misses with progress reporting.
+        eprintln!("  block {}: loading {} experts...", bid, cold_misses.len());
+        for (idx, &eid) in cold_misses.iter().enumerate() {
+            self.hits_cold += 1;
+            let (gate, up, down) = self.load_expert_cold(bid, eid)?;
+            let vram_expert = self.upload_expert(&gate, &up, &down)?;
+            let key = (bid, eid);
+            self.vram_cache.insert(key, vram_expert);
+            self.lru_order.push_front(key);
+            
+            eprint!("  [{}/{}] loading block {} expert {}\r", idx + 1, cold_misses.len(), bid, eid);
+        }
+        eprintln!(); // Newline after progress
+
+        Ok(())
+    }
+}
+
+impl ExpertProvider for BarellmExpertProvider {
+    fn experts(&mut self, bid: usize, ids: &[usize]) -> Result<BlockExperts<'_>> {
+        // Default path: return empty BlockExperts (moe_ready overrides this).
+        // The decode loop calls moe_ready, not experts, for production.
+        self.ensure_vram(bid, ids)?;
+        // Return a dummy bundle; moe_ready will give real device pointers.
+        Ok(BlockExperts {
+            routed: vec![None; self.cfg.n_experts],
+        })
+    }
+
+    fn moe_ready(&mut self, bid: usize, ids: &[usize]) -> Result<MoEReady<'_>> {
+        self.ensure_vram(bid, ids)?;
+
+        // Build device pointer bundle.
+        let mut dev_experts: Vec<Option<ExpertDev>> = vec![None; self.cfg.n_experts];
+        for &eid in ids {
+            let key = (bid, eid);
+            let expert = self.vram_cache.get(&key).ok_or_else(|| {
+                DecodeError::Other(format!("expert {bid}/{eid} missing after ensure_vram"))
+            })?;
+            dev_experts[eid] = Some(ExpertDev {
+                gate: expert.gate.as_ptr(),
+                up: expert.up.as_ptr(),
+                down: expert.down.as_ptr(),
+                n_ff: expert.n_ff,
+                n_embd: expert.n_embd,
+            });
+        }
+
+        Ok(MoEReady::Dev(dev_experts))
+    }
+}
