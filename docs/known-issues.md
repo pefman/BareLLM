@@ -1,57 +1,67 @@
 # Known Issues
 
-## GPU Decode Produces Garbled Output (2026-12-17)
+## Garbled Decode Output — RESOLVED on CPU (2026-12-18)
 
-**Status**: GPU decode (BF16 and NVFP4) produces incoherent/repetitive output. GPU decode is currently GGUF-only; `.barellm` gen/serve paths fall back to CPU with informational message.
+**Status**: FIXED. The garbled-output campaign (runs 1–10) turned out NOT to
+be GPU-specific: a chain of loader/wiring bugs corrupted the residual stream
+on every path, CPU included. All four fixes are committed and the CPU path
+now produces coherent output.
 
-**Symptoms**:
-- BF16 "The capital of France is" → "答1" (nonsensical)
-- BF16 "Hello, my name is" → "MP cong standards standards standards surveyed回答ork" (repetitive garbage)
-- NVFP4 "Hello world" → " sensetung bare" (garbled)
-- Greedy decoding (temp=0) produces same garbled output
+**Root causes found and fixed** (details in git log + the SDD ledger):
+1. **todo #49** — GDN fold semantics: `.barellm` shipped raw HF `A_log`
+   (engine expects the folded `-exp` decay) and `ssm_norm` (the only
+   as-is gamma family) was fed through a `+1` fold at the norm site.
+2. **todo #50** — GDN V-head order: `.barellm` stored HF's GROUPED V-head
+   order but every consumer pairs v-head `h` with k-head `h % 16` (tiled);
+   only v-head 0 was paired correctly. Reordered at load.
+3. **todo #51** — PLE eos: converter read `image_token_id` (248056) instead
+   of `text_config.eos_token_id` (248044), corrupting the n-gram window
+   reset at the first prompt tokens.
+4. **todo #53** — hc lora axis order: every lora-family weight's hc axis
+   ships in HF's stream-major order (`s*n_embd + d`) while the engine
+   consumes dim-major (`d*hc + s`); gammas were mirrored at load but lora
+   weights were not. Mirrored at load in both loaders.
 
-**What works**:
-- Model loads successfully (3 shards, ~113 GB BF16)
-- GPU kernels initialize and run
-- VRAM fills correctly (~8.5 GB peak with `--vram-experts`)
-- Decode completes without errors/crashes
-- Tokens are generated (just not coherent text)
+**Verification**: run-11 (CPU, `"What is the capital of France?" --max-tokens
+32 --temp 0`): *"The capital of France is Paris. It serves as the country's
+primary political, cultural, and economic center and is one of the most
+populous cities in the"* — 32/32 tokens, clean exit, RSS flat 6.3 GiB.
 
-**`.barellm` context**: GPU decode is only wired for the legacy GGUF path. When using `.barellm` files, gen command prints:
-```
-GPU decode from .barellm not yet wired, using CPU
-```
-
-**Likely causes**:
-1. **Decode graph bug** — state update, position tracking, or expert routing may be wrong
-2. **Incomplete GPU mirror** — GPU decode may be missing correctness validation vs CPU golden
-3. **Tokenizer mismatch** — encoding/decoding might not round-trip correctly (now fixed with embedded tokenizer)
-4. **Sampling logic** — despite temp=0 greedy test, sampling might be broken
-
-**Next steps**:
-1. ~~Check if CPU decode produces better output~~ — CPU decode with `.barellm` works correctly (isolates GPU as the bug)
-2. ~~Verify tokenizer round-trip~~ — tokenizer is now embedded in `.barellm`, round-trip works
-3. Add debug logging to compare GPU decode state vs expected
-4. Review the GPU decode mirror implementation against llama.cpp reference
-5. Wire GPU decode for `.barellm` files (currently CPU-only)
-
-**Impact**: GPU decode infrastructure works (kernels, VRAM residency, expert streaming) but output quality is unusable. `.barellm` gen/serve uses CPU decode exclusively and produces correct output.
+**Remaining**: GPU-path verification (same fixes apply — the GPU decoder
+uploads the same `BlockWeights` — but the GPU host-RAM accumulation seen in
+runs 6/7/9 is still open below) and the GPU host-RAM balloon investigation.
 
 ---
 
-## CPU Reference Decode is the Default Path (2026-12-17)
+## GPU Host-RAM Accumulation During Decode (2026-12-18)
 
-**Status**: `barellm gen` and `barellm serve` now use `.barellm` files exclusively and **always decode on CPU**. GPU decode is only wired for GGUF (legacy path) and produces garbled output (see above). CPU decode is functional but slow (~2.5 minutes per token first token on dev hardware, then ~15-30 seconds per subsequent token).
+**Status**: OPEN. GPU runs (runs 6/7/9) show host RSS climbing during
+prefill (run-9: 10.3 → 21.9 GiB in ~20 s) — per-token-upload host
+accumulation in the expert/weight streaming path. The ×2 VRAM residency
+rule (weights.rs) is unsatisfiable on a 16 GB card (8.67 GB × 2 > ~15.9 GB
+free), so streaming is the only GPU path under the current design — and
+streaming accumulates host RAM. Watchdog protocol (12 GiB RSS cap, 20 GiB
+MemAvailable floor) kept the OpenCode server alive in every run; the cap
+must be met by bounding the accumulation, not by raising it. CPU decode
+is unaffected (RSS flat ~6.3 GiB). A diagnostic probe lives at
+`/tmp/opencode/gpu_balloon_probe.sh` (1 s RSS/VmPin/MemAvailable sampling,
+5 s smaps_rollup/pmap, 60 s cap).
 
-**Root cause**: The CPU block-streaming path loads each trunk block from disk on every token:
-- Per block: ~3 GB disk read (all expert tensors for that block)
-- 48 trunk blocks × ~3 GB/block ≈ 144 GB total disk reads for full decode
-- Each block is only kept resident for one decode step, then swapped
+---
 
-**Why this is still correct**: This streaming approach keeps memory bounded (~1 block + eager head weights ≈ 7 GB). The full model (~120 GB BF16) cannot fit in host RAM. We deliberately trade speed for memory viability.
+## CPU Reference Decode is the Default Path (2026-12-17, still accurate)
 
-**GPU path status**: `--gpu` flags still parse but `gen` prints "GPU decode from .barellm not yet wired, using CPU". GPU decode only works with GGUF files and produces garbled output (see GPU garbled output issue above).
+**Status**: `barellm gen` and `barellm serve` use `.barellm` files
+exclusively and decode on CPU by default; GPU decode is feature-gated
+(`--features gpu`) and auto-detected when the binary is built with it.
+CPU decode is CORRECT (see resolution above) but slow (~0.17 tok/s):
 
-**Workarounds**: None for now. CPU decode works correctly; it's just slow by design due to IO-bound block streaming. For target hardware (USB-stick machine or RTX 5090 32GB with basalt off), this is acceptable for short generations.
+**Why**: the block-streaming design re-reads the active trunk block from
+disk on every token (~3 GB/block × 48 trunk blocks per full decode) to keep
+memory bounded to ~1 block + ~4 GB eager head weights. The full model
+(~120 GB BF16 / ~63 GiB NVFP4) does not fit in host RAM. This is a
+deliberate speed-for-memory trade, not a bug.
 
-**If CPU speed matters**: Implement expert caching or LRU streaming for the CPU path (load only the 10 routed experts per block, not all 512). Would require significant refactor of `decode_token` / `BarellmLoadedModel::load_block`. Tracked as a future optimization, not a current issue.
+**If CPU speed matters**: GPU path (feature-gated) or expert caching/LRU
+streaming for the CPU path. Tracked as future optimization, not a current
+issue.
