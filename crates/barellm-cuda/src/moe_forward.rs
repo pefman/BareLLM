@@ -1,40 +1,66 @@
-//! GPU MoE forward — the routed-expert FFN, computed on the GPU with the host
-//! orchestration mirroring `barellm_core::ops::moe::moe_forward` (the CPU
-//! golden). This is the op that makes the Stage 3/4 expert-residency design
-//! meaningful: the big MoE experts are pulled on demand (VRAM cache + disk
-//! cold-miss via [`crate::moe::ExpertCache`] / [`crate::expert_source::GgufExpertSource`]),
+//! GPU MoE forward — the routed-expert FFN and the shared-expert FFN, computed
+//! on the GPU with the host orchestration mirroring `barellm_core::ops::moe::moe_forward`
+//! (the CPU golden). This is the op that makes the Stage 3/4 expert-residency
+//! design meaningful: the big MoE experts are pulled on demand (VRAM cache +
+//! disk cold-miss via [`crate::moe::ExpertCache`] / [`crate::expert_source::GgufExpertSource`]),
 //! and only the TOP_K routed experts run per token.
 //!
-//! ## Why host-orchestrated (for now)
-//! Every primitive here — [`gpu_matvec_f32`](crate::kernels::gpu_matvec_f32),
-//! [`gpu_swiglu_split`](crate::kernels::gpu_swiglu_split) — already has
-//! CPU-golden parity. [`moe_forward_gpu`] composes them exactly as the CPU
-//! `expert_ffn` does (gate matvec, up matvec, SwiGLU split, down matvec,
-//! weighted accumulate in ascending-slot order) but runs the matmuls on the
-//! GPU. Each `gpu_*` helper takes host slices and does its own upload/download,
-//! so this is host-orchestrated GPU compute: correct + parity-provable now,
-//! while the pure-device-resident form (fewer host transfers) is a later
-//! optimisation. The arithmetic is unchanged, so byte-for-byte parity with the
-//! CPU golden holds regardless.
+//! ## Fused top-k design (todo #36)
+//! The routed top-k forward used to be host-orchestrated end to end: every
+//! per-slot primitive ([`gpu_matvec_f32`](crate::kernels::gpu_matvec_f32),
+//! [`gpu_swiglu_split`](crate::kernels::gpu_swiglu_split)) did its own
+//! upload/download + D2H sync, so each of the top-k slots paid 4 launches +
+//! 4 syncs and every intermediate (g, u, h, e) round-tripped host↔device.
+//! The fused design (todo #36) keeps the per-slot launches — full
+//! single-kernel fusion is impractical: it would need all top-k experts'
+//! gate+up+down weights staged simultaneously (8 × 12 MiB on the verified
+//! geometry = 96 MiB/block of pinned staging held at once, and the per-slot
+//! staging reuse exists for a reason) — but it
+//!
+//! 1. keeps every intermediate device-resident across the slot loop (arena
+//!    scratch, held until the op's single sync), and
+//! 2. replaces the per-slot `e` downloads + the host accumulation loop with
+//!    ONE [`moe_accumulate`](crate::kernels::MOE_ACCUM_KERNEL_SRC) launch:
+//!    one thread per output element, j-serial ascending slot accumulation
+//!    (separate mul-then-add under `-fmad=false`), then ONE D2H sync for the
+//!    whole block.
+//!
+//! Per block on the verified geometry (n_embd=2048, n_ff=512, top-8): 32
+//! launches + 32 syncs + 8 host accumulate loops → 33 launches + 1 sync;
+//! D2H drops from 8·(3·n_ff + n_embd) = 28,672 floats to n_embd = 2048
+//! floats; the routed MAC count is unchanged (the matmuls are the same
+//! kernels on the same bytes). The arithmetic is bit-identical to the
+//! pre-#36 host-orchestrated path: same kernels, same operand bytes
+//! (D2H/H2D round-trips are bit-preserving copies), same ascending-j
+//! accumulation order — see `moe_forward_gpu` for the full argument.
+//!
+//! ## Shared expert (todo #36)
+//! [`shared_expert_ffn_gpu`] runs the shared term's gate scalar + FFN on GPU
+//! with the same parity kernels (the decode driver still applies the final
+//! weighted add after the routed sum, exactly as the CPU golden's tail does);
+//! see its doc for the parity-tier disclosure (matvecs Tier 1, SwiGLU /
+//! sigmoid Tier 2). The routed path stays independently parity-testable
+//! against `moe_forward`'s routed part.
 //!
 //! ## Determinism (AGENTS.md)
 //! Ascending-slot accumulation over the router's top-k ids (`out += w·e_j` in
-//! slot order), a 0.0 first slot (matches the C `cur_experts[0]` start), and
-//! the CPU's `swiglu = silu(gate)·up`. The matmuls are the same bit-exact
-//! Tier-1 kernels the CPU path uses. The shared-expert add (`out += sigmoid(
-//! score·x)·shared_ffn(x)`) is NOT applied here — that is the decode driver's
-//! job, composing this op with the shared expert separately (so the routed
-//! path stays independently parity-testable against `moe_forward`'s routed
-//! part).
+//! slot order): the fused kernel reproduces the CPU golden's order exactly —
+//! one thread per element `i`, the slot loop `j = 0..k` serial inside that
+//! thread, `acc` starting at 0.0 (matches the C `cur_experts[0]` start),
+//! separate mul-then-add (`-fmad=false`). NO atomics, NO parallel-j, NO
+//! tree/warp-shuffle reduction — those reorder slots (T3-forbidden). The
+//! matmuls are the same bit-exact Tier-1 kernels the CPU path uses; the
+//! SwiGLU is the GPU `swiglu_split` kernel (Tier 2, ULP budget — the GPU libm
+//! `expf` does not bit-match the CPU's exp, `gpu_transcendental_parity_probe`).
 //!
 //! Verified-from-source: expert layout `[n_experts, n_ff_expert, n_embd]` for
 //! gate/up, `[n_experts, n_embd, n_ff_expert]` for down (§9.5); `expert_ffn`
 //! = `h = swiglu_split(matvec(gate), matvec(up)); out = matvec(down, h)`
 //! (`barellm-core/src/ops/moe.rs`).
 
-use crate::device::{CudaError, ExecCtx};
-use crate::kernels::{gpu_matvec_f32, gpu_matvec_f32_dev, gpu_swiglu_split, Kernel};
-use crate::sys::CUdeviceptr;
+use crate::device::{CudaError, ExecCtx, Pinned, Scratch};
+use crate::kernels::Kernel;
+use crate::sys::{cudaGetLastError, CUDA_SUCCESS, CUdeviceptr};
 
 /// One routed expert's weights, resident-ready. The caller obtains these from
 /// the [`ExpertCache`](crate::moe::ExpertCache) (VRAM) after a fetch; we only
@@ -50,10 +76,9 @@ pub struct Expert<'a> {
 
 /// One routed expert's weights as **device pointers** (VRAM-resident). The
 /// gate/up/down tensors live on the GPU (held by the VRAM expert cache across
-/// tokens), so the matmuls read them in place via [`gpu_matvec_f32_dev`]
-/// instead of uploading from host on every call. Only the activation vector
-/// shuttles. Dimensions are carried explicitly because a raw device pointer
-/// has no length.
+/// tokens), so the matmuls read them in place instead of uploading from host
+/// on every call. Only the activation vector shuttles. Dimensions are carried
+/// explicitly because a raw device pointer has no length.
 #[derive(Clone, Copy, Debug)]
 pub struct ExpertDev {
     /// Device pointer to the `[n_ff, n_embd]` row-major gate weights.
@@ -68,30 +93,355 @@ pub struct ExpertDev {
     pub n_embd: usize,
 }
 
-/// The two compiled kernels a routed-expert forward needs (matvec for the
-/// projections, SwiGLU for the gated activation). Held together so the driver
-/// compiles them once and reuses them across every expert/token.
+/// One routed slot's weight operands, device-resident (todo #36): the fused
+/// core reads every weight in place. The host-expert entry point stages each
+/// matrix to an arena scratch copy first (guard kept until the op's single
+/// D2H sync); the dev-resident entry point passes the expert cache's pointers
+/// directly (no staging).
+struct SlotWeights {
+    /// Device pointer to the `[n_ff, n_embd]` row-major gate matrix.
+    gate: CUdeviceptr,
+    /// Device pointer to the `[n_ff, n_embd]` row-major up matrix.
+    up: CUdeviceptr,
+    /// Device pointer to the `[n_embd, n_ff]` row-major down matrix.
+    down: CUdeviceptr,
+    /// Rows of gate/up / columns of down (`n_ff`).
+    n_ff: usize,
+}
+
+/// The compiled kernels a routed-expert forward needs (matvec for the
+/// projections, SwiGLU for the gated activation) + the fused top-k
+/// accumulation kernel (todo #36). Held together so the driver compiles them
+/// once and reuses them across every expert/token.
 pub struct MoeKernels {
     /// Compiled `matvec_f32` (from [`MATVEC_KERNEL_SRC`](crate::kernels::MATVEC_KERNEL_SRC)).
     pub matvec: Kernel,
     /// Compiled `swiglu_split` (from [`SWIGLU_KERNEL_SRC`](crate::kernels::SWIGLU_KERNEL_SRC)).
     pub swiglu: Kernel,
+    /// Compiled `moe_accumulate` (from
+    /// [`MOE_ACCUM_KERNEL_SRC`](crate::kernels::MOE_ACCUM_KERNEL_SRC)): the
+    /// fused top-k accumulation (todo #36).
+    pub accum: Kernel,
     /// Thread-block size for the launches.
     pub block_dim: u32,
 }
 
 impl MoeKernels {
-    /// Compile both kernels for `arch`. Mirrors the kernels' own `load`
+    /// Compile all three kernels for `arch`. Mirrors the kernels' own `load`
     /// (`arch` is e.g. [`ARCH_BLACKWELL_5080`](crate::kernels::ARCH_BLACKWELL_5080)).
     pub fn new(arch: &str, block_dim: u32) -> Result<Self, CudaError> {
         let matvec = Kernel::load(crate::kernels::MATVEC_KERNEL_SRC, "matvec_f32", arch)?;
         let swiglu = Kernel::load(crate::kernels::SWIGLU_KERNEL_SRC, "swiglu_split", arch)?;
-        Ok(Self { matvec, swiglu, block_dim })
+        let accum = Kernel::load(crate::kernels::MOE_ACCUM_KERNEL_SRC, "moe_accumulate", arch)?;
+        Ok(Self {
+            matvec,
+            swiglu,
+            accum,
+            block_dim,
+        })
     }
 }
 
+// ---------------------------------------------------------------------------
+// Fused top-k plumbing (todo #36)
+// ---------------------------------------------------------------------------
+//
+// The fused wrappers below follow the ExecCtx op shape exactly (stage →
+// h2d_async on the exec stream → launch on ctx.stream_handle() → ONE sync
+// d2h_sync → give/unstage); the only difference from the single-op wrappers
+// in `crate::kernels` is that ONE op enqueues several launches and pays the
+// single host wait once at the end. All copies and launches go on the one
+// exec stream, so in-order issue = execution order and every data dependency
+// is preserved by stream ordering (the T2.5 ordering story, unchanged).
+// Guards (Scratch/Pinned) are held until after that single sync and returned
+// only then — the documented pool discipline; an error path drops them
+// best-effort (their Drop contracts: never leaked, reuse opportunity lost).
+
+/// Stage one host slice to the device (todo #36): pinned fill + async H2D on
+/// the exec stream — exactly the upload discipline of the weight operand in
+/// [`gpu_matvec_f32`](crate::kernels::gpu_matvec_f32) (same kernel, same
+/// bytes). Returns the device pointer; the scratch + pinned guards are pushed
+/// into the op's keepalive lists (returned only after the op's single D2H
+/// sync).
+fn stage_weight(
+    ctx: &ExecCtx,
+    src: &[f32],
+    ks: &mut Vec<Scratch>,
+    kp: &mut Vec<Pinned>,
+) -> Result<CUdeviceptr, CudaError> {
+    let nbytes = src.len() * std::mem::size_of::<f32>();
+    let d = ctx.scratch(nbytes)?;
+    let mut s = ctx.stage(nbytes)?;
+    s.fill(src);
+    ctx.h2d_async(&d, &s)?;
+    let ptr = d.ptr();
+    ks.push(d);
+    kp.push(s);
+    Ok(ptr)
+}
+
+/// Post-launch error check shared by every fused launch helper — mirrors the
+/// `cudaGetLastError` check in the single-op wrappers.
+fn launch_checked(kernel: &Kernel, grid_x: u32, block_dim: u32, args: &[*mut std::ffi::c_void], ctx: &ExecCtx, op: &'static str) -> Result<(), CudaError> {
+    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), args, ctx.stream_handle())?;
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError {
+            code: last,
+            message: "cudaGetLastError after launch".into(),
+            context: op,
+        });
+    }
+    Ok(())
+}
+
+/// Launch `matvec_f32` with all operands already device-resident (todo #36
+/// fused top-k): `a` is a device pointer (a staged host-weight copy or a
+/// VRAM-resident expert weight), `x_ptr` the staged activation, `y_ptr` the
+/// destination scratch slot. Grid/thread mapping and argument marshalling
+/// mirror [`gpu_matvec_f32`](crate::kernels::gpu_matvec_f32) exactly — same
+/// kernel, same launch shape; only the operand residence differs.
+#[allow(clippy::too_many_arguments)]
+fn launch_matvec(
+    kern: &Kernel,
+    a: CUdeviceptr,
+    m: usize,
+    k: usize,
+    x_ptr: CUdeviceptr,
+    y_ptr: CUdeviceptr,
+    block_dim: u32,
+    ctx: &ExecCtx,
+    op: &'static str,
+) -> Result<(), CudaError> {
+    // One thread per row: grid covers all m rows (gpu_matvec_f32's mapping).
+    let grid_x = ((m as u32) + block_dim - 1) / block_dim;
+    let mut aa: CUdeviceptr = a;
+    let mut ax: CUdeviceptr = x_ptr;
+    let mut ay: CUdeviceptr = y_ptr;
+    let mut am: i32 = m as i32;
+    let mut ak: i32 = k as i32;
+    let arg_ptrs: [*mut std::ffi::c_void; 5] = [
+        &mut aa as *mut CUdeviceptr as *mut _,
+        &mut ax as *mut CUdeviceptr as *mut _,
+        &mut ay as *mut CUdeviceptr as *mut _,
+        &mut am as *mut i32 as *mut _,
+        &mut ak as *mut i32 as *mut _,
+    ];
+    launch_checked(kern, grid_x, block_dim, &arg_ptrs, ctx, op)
+}
+
+/// Launch `swiglu_split` with all operands already device-resident (todo #36
+/// fused top-k). Grid/thread mapping mirrors
+/// [`gpu_swiglu_split`](crate::kernels::gpu_swiglu_split).
+#[allow(clippy::too_many_arguments)]
+fn launch_swiglu(
+    kern: &Kernel,
+    gate: CUdeviceptr,
+    up: CUdeviceptr,
+    out: CUdeviceptr,
+    n: usize,
+    block_dim: u32,
+    ctx: &ExecCtx,
+    op: &'static str,
+) -> Result<(), CudaError> {
+    let grid_x = ((n as u32) + block_dim - 1) / block_dim;
+    let mut agate: CUdeviceptr = gate;
+    let mut aup: CUdeviceptr = up;
+    let mut aout: CUdeviceptr = out;
+    let mut an: i32 = n as i32;
+    let arg_ptrs: [*mut std::ffi::c_void; 4] = [
+        &mut agate as *mut CUdeviceptr as *mut _,
+        &mut aup as *mut CUdeviceptr as *mut _,
+        &mut aout as *mut CUdeviceptr as *mut _,
+        &mut an as *mut i32 as *mut _,
+    ];
+    launch_checked(kern, grid_x, block_dim, &arg_ptrs, ctx, op)
+}
+
+/// Launch the `sigmoid` kernel (todo #36 shared gate scalar). Mirrors
+/// [`gpu_unary_activation`](crate::kernels::gpu_unary_activation)'s argument
+/// marshalling; the kernel source is the existing `SIGMOID_KERNEL_SRC`
+/// (verbatim — no new math).
+fn launch_sigmoid(
+    kern: &Kernel,
+    x: CUdeviceptr,
+    out: CUdeviceptr,
+    n: usize,
+    block_dim: u32,
+    ctx: &ExecCtx,
+    op: &'static str,
+) -> Result<(), CudaError> {
+    let grid_x = ((n as u32) + block_dim - 1) / block_dim;
+    let mut ax: CUdeviceptr = x;
+    let mut aout: CUdeviceptr = out;
+    let mut an: i32 = n as i32;
+    let arg_ptrs: [*mut std::ffi::c_void; 3] = [
+        &mut ax as *mut CUdeviceptr as *mut _,
+        &mut aout as *mut CUdeviceptr as *mut _,
+        &mut an as *mut i32 as *mut _,
+    ];
+    launch_checked(kern, grid_x, block_dim, &arg_ptrs, ctx, op)
+}
+
+/// Launch `moe_accumulate` (todo #36): grid/thread mapping + error style
+/// mirror the elementwise kernels; the j-serial accumulation lives in the
+/// kernel itself (see
+/// [`MOE_ACCUM_KERNEL_SRC`](crate::kernels::MOE_ACCUM_KERNEL_SRC)).
+#[allow(clippy::too_many_arguments)]
+fn launch_accumulate(
+    kern: &Kernel,
+    e: CUdeviceptr,
+    w: CUdeviceptr,
+    out: CUdeviceptr,
+    n_embd: usize,
+    k: usize,
+    block_dim: u32,
+    ctx: &ExecCtx,
+    op: &'static str,
+) -> Result<(), CudaError> {
+    // One thread per output element: grid covers all n_embd elements.
+    let grid_x = ((n_embd as u32) + block_dim - 1) / block_dim;
+    let mut ae: CUdeviceptr = e;
+    let mut aw: CUdeviceptr = w;
+    let mut aout: CUdeviceptr = out;
+    let mut ane: i32 = n_embd as i32;
+    let mut ak: i32 = k as i32;
+    let arg_ptrs: [*mut std::ffi::c_void; 5] = [
+        &mut ae as *mut CUdeviceptr as *mut _,
+        &mut aw as *mut CUdeviceptr as *mut _,
+        &mut aout as *mut CUdeviceptr as *mut _,
+        &mut ane as *mut i32 as *mut _,
+        &mut ak as *mut i32 as *mut _,
+    ];
+    launch_checked(kern, grid_x, block_dim, &arg_ptrs, ctx, op)
+}
+
+/// The fused top-k core (todo #36), shared by both residence entry points.
+/// Sequence on the one exec stream (issue order = execution order):
+///
+/// 1. stage `x` once — every gate/up matvec reads the same device copy;
+/// 2. per slot j (ascending): gate matvec → `g_j`, up matvec → `u_j`, SwiGLU
+///    → `h_j`, down matvec → `E[j·n_embd ..]` — every intermediate stays in
+///    arena scratch (no per-slot D2H);
+/// 3. stage the slot weights `w` (len k; missing entries → 0.0, the pre-#36
+///    host loop's `unwrap_or(0.0)` contract);
+/// 4. ONE `moe_accumulate` launch: `out[i] = Σ_j w_j·e_j[i]`, j-serial;
+/// 5. ONE D2H sync (`d2h_sync`), then every guard is given back / unstaged.
+///
+/// `keep_scratch`/`keep_pinned` carry the guards the caller already holds
+/// (host-expert weight copies); they are extended with the core's own slots
+/// and returned only after the sync — an error path drops them best-effort
+/// (the Scratch/Pinned Drop contracts: never leaked, reuse opportunity lost).
+///
+/// Caller contract: `x` non-empty, `slots` non-empty, every `n_ff` > 0.
+#[allow(clippy::too_many_arguments)]
+fn moe_forward_fused(
+    kern: &MoeKernels,
+    x: &[f32],
+    slots: &[SlotWeights],
+    weights: &[f32],
+    ctx: &ExecCtx,
+    mut keep_scratch: Vec<Scratch>,
+    mut keep_pinned: Vec<Pinned>,
+    op: &'static str,
+) -> Result<Vec<f32>, CudaError> {
+    let n_embd = x.len();
+    let k = slots.len();
+    let bd = kern.block_dim;
+    let nf4 = std::mem::size_of::<f32>();
+    let ne4 = n_embd * nf4;
+
+    // 1. Stage x once (shared by every gate/up matvec of every slot).
+    let dx = ctx.scratch(ne4)?;
+    let dx_ptr = dx.ptr();
+    let mut sx = ctx.stage(ne4)?;
+    sx.fill(x);
+    ctx.h2d_async(&dx, &sx)?;
+    keep_scratch.push(dx);
+    keep_pinned.push(sx);
+
+    // 2. Per-slot stages + launches (ascending slot order — the CPU golden's
+    //    `for (j, &id) in ids.iter().enumerate()` order).
+    let de = ctx.scratch(k * ne4)?; // packed E: [k][n_embd], slot j at row j
+    let de_ptr = de.ptr();
+    keep_scratch.push(de);
+    for (j, sw) in slots.iter().enumerate() {
+        let nff4 = sw.n_ff * nf4;
+        let dg = ctx.scratch(nff4)?;
+        let du = ctx.scratch(nff4)?;
+        let dh = ctx.scratch(nff4)?;
+        let (dg_ptr, du_ptr, dh_ptr) = (dg.ptr(), du.ptr(), dh.ptr());
+        keep_scratch.push(dg);
+        keep_scratch.push(du);
+        keep_scratch.push(dh);
+        // g = gate·x, u = up·x  (both `[n_ff]`), weights read in place.
+        launch_matvec(&kern.matvec, sw.gate, sw.n_ff, n_embd, dx_ptr, dg_ptr, bd, ctx, op)?;
+        launch_matvec(&kern.matvec, sw.up, sw.n_ff, n_embd, dx_ptr, du_ptr, bd, ctx, op)?;
+        // h = silu(g)·u  (`[n_ff]`).
+        launch_swiglu(&kern.swiglu, dg_ptr, du_ptr, dh_ptr, sw.n_ff, bd, ctx, op)?;
+        // e = down·h  (`[n_embd]`), into the packed E slot j.
+        launch_matvec(
+            &kern.matvec,
+            sw.down,
+            n_embd,
+            sw.n_ff,
+            dh_ptr,
+            de_ptr + j * ne4,
+            bd,
+            ctx,
+            op,
+        )?;
+    }
+
+    // 3. Stage the slot weights (k floats).
+    let wv: Vec<f32> = (0..k)
+        .map(|j| weights.get(j).copied().unwrap_or(0.0))
+        .collect();
+    let nw = k * nf4;
+    let dw = ctx.scratch(nw)?;
+    let dw_ptr = dw.ptr();
+    let mut swst = ctx.stage(nw)?;
+    swst.fill(&wv);
+    ctx.h2d_async(&dw, &swst)?;
+    keep_scratch.push(dw);
+    keep_pinned.push(swst);
+
+    // 4. ONE accumulation launch: out[i] = Σ_j w_j·e_j[i] (j-serial, the
+    //    pre-#36 host loop's order on the device).
+    let dout = ctx.scratch(ne4)?;
+    let dout_ptr = dout.ptr();
+    launch_accumulate(&kern.accum, de_ptr, dw_ptr, dout_ptr, n_embd, k, bd, ctx, op)?;
+
+    // 5. ONE D2H sync = the op's single host wait; drains the stream, so
+    //    every staged copy has completed and the guards can go back.
+    let mut out = vec![0.0f32; n_embd];
+    ctx.d2h_sync(&dout, &mut out)?;
+    keep_scratch.push(dout);
+    for s in keep_scratch {
+        ctx.give(s);
+    }
+    for p in keep_pinned {
+        ctx.unstage(p);
+    }
+    Ok(out)
+}
+
 /// GPU routed-expert MoE forward matching [`barellm_core::ops::moe::moe_forward`]'s
-/// routed (non-shared) part.
+/// routed (non-shared) part — fused top-k (todo #36): per-slot launches on the
+/// one exec stream with every intermediate device-resident, ONE
+/// `moe_accumulate` launch for the ascending-j slot accumulation, and ONE D2H
+/// sync for the whole block (instead of the pre-#36 4 launches + 4 syncs +
+/// host accumulation per slot).
+///
+/// Bit-identity with the pre-#36 host-orchestrated path (T1): same kernels
+/// (`matvec_f32`, `swiglu_split`) on the same operand bytes — the eliminated
+/// D2H/H2D round-trips of g/u/h/e are bit-preserving copies — and the same
+/// accumulation order: the fused kernel is one thread per output element with
+/// a serial ascending-j loop, `acc` starting at 0.0, separate mul-then-add
+/// under `-fmad=false` (the host loop's `out[i] += w·e[i]` semantics exactly;
+/// see [`MOE_ACCUM_KERNEL_SRC`](crate::kernels::MOE_ACCUM_KERNEL_SRC)). The
+/// `fused_routed_moe_bit_exact_vs_host_orchestrated` test pins this against
+/// the pre-#36 loop.
 ///
 /// - `x`: input activation `[n_embd]`.
 /// - `experts`: for each possible expert id, `Some(Expert{gate,up,down})` or
@@ -121,47 +471,72 @@ pub fn moe_forward_gpu(
         });
     }
     let n_embd = x.len();
-    let bd = kern.block_dim;
+    // No slots → zero-accumulate, no GPU work: the pre-#36 host loop's
+    // behavior for empty ids (out stays 0.0, matching the C `cur_experts[0]`
+    // start).
+    if ids.is_empty() {
+        return Ok(vec![0.0f32; n_embd]);
+    }
 
-    // Zero-accumulate, matching the C `cur_experts[0]` start (0.0 + w·e).
-    let mut out = vec![0.0f32; n_embd];
-
-    for (j, &id) in ids.iter().enumerate() {
+    // Resolve + shape-check every slot first (a missing expert errors before
+    // any staging; the pre-#36 loop resolved at the top of each iteration).
+    let mut slots: Vec<SlotWeights> = Vec::with_capacity(ids.len());
+    let mut keep_scratch: Vec<Scratch> = Vec::with_capacity(3 * ids.len());
+    let mut keep_pinned: Vec<Pinned> = Vec::with_capacity(3 * ids.len());
+    for &id in ids {
         let ex = experts.get(id).and_then(|o| o.as_ref()).ok_or_else(|| CudaError {
             code: -1,
             message: format!("moe_forward_gpu: expert {id} not resident/fetched"),
             context: "moe_forward_gpu",
         })?;
-
         let n_ff = ex.gate.len() / n_embd;
-        // g = gate·x, u = up·x  (both `[n_ff]`).
-        let g = gpu_matvec_f32(&kern.matvec, ex.gate, n_ff, n_embd, x, bd, ctx)?;
-        let u = gpu_matvec_f32(&kern.matvec, ex.up, n_ff, n_embd, x, bd, ctx)?;
-        // h = silu(g)·u  (`[n_ff]`).
-        let h = gpu_swiglu_split(&kern.swiglu, &g, &u, bd, ctx)?;
-        // e = down·h  (`[n_embd]`).
-        let e = gpu_matvec_f32(&kern.matvec, ex.down, n_embd, n_ff, &h, bd, ctx)?;
-
-        // out += w·e  (ascending slot order).
-        let w = weights.get(j).copied().unwrap_or(0.0);
-        for i in 0..n_embd {
-            out[i] += w * e[i];
+        assert_eq!(ex.gate.len(), n_ff * n_embd, "moe_forward_gpu: gate length");
+        assert_eq!(ex.up.len(), n_ff * n_embd, "moe_forward_gpu: up length");
+        assert_eq!(ex.down.len(), n_embd * n_ff, "moe_forward_gpu: down length");
+        if n_ff == 0 {
+            return Err(CudaError {
+                code: -1,
+                message: "moe_forward_gpu: n_ff is zero".into(),
+                context: "moe_forward_gpu",
+            });
         }
+        // Stage the slot's weights (host slices → arena scratch copies; the
+        // guards are held until the op's single D2H sync).
+        let gate = stage_weight(ctx, ex.gate, &mut keep_scratch, &mut keep_pinned)?;
+        let up = stage_weight(ctx, ex.up, &mut keep_scratch, &mut keep_pinned)?;
+        let down = stage_weight(ctx, ex.down, &mut keep_scratch, &mut keep_pinned)?;
+        slots.push(SlotWeights {
+            gate,
+            up,
+            down,
+            n_ff,
+        });
     }
 
-    Ok(out)
+    moe_forward_fused(
+        kern,
+        x,
+        &slots,
+        weights,
+        ctx,
+        keep_scratch,
+        keep_pinned,
+        "moe_forward_gpu",
+    )
 }
 
-/// GPU routed-expert MoE forward with **VRAM-resident** expert weights.
+/// GPU routed-expert MoE forward with **VRAM-resident** expert weights —
+/// fused top-k (todo #36), identical arithmetic to [`moe_forward_gpu`].
 ///
-/// Identical arithmetic to [`moe_forward_gpu`] (same kernels, same ascending-k
-/// matmuls, same ascending-slot accumulation, same SwiGLU), but the expert
-/// gate/up/down tensors are read **in place on the GPU** via their device
-/// pointers ([`gpu_matvec_f32_dev`]) instead of uploaded from host each call.
-/// This is what makes expert residency meaningful: an expert fetched once stays
-/// in VRAM (bounded LRU) and is reused across tokens, so only the small
-/// activation vector `x` (and the small `h`/`e` intermediates the kernels
-/// already manage) touches the host.
+/// Same kernels, same ascending-k matmuls, same j-serial ascending-slot
+/// accumulation, same SwiGLU, same single-sync shape as the host-slice entry
+/// point, but the expert gate/up/down tensors are read **in place on the GPU**
+/// via their device pointers (no per-call weight staging). This is what makes
+/// expert residency meaningful: an expert fetched once stays in VRAM (bounded
+/// LRU) and is reused across tokens, so only the small activation vector `x`
+/// (and the small `w` vector) touches the host. Residence does not perturb
+/// the arithmetic (pinned byte-for-byte by
+/// `gpu_matvec_dev_resident_weight_matches_cpu_golden`).
 ///
 /// - `x`: input activation `[n_embd]` (host).
 /// - `experts`: for each possible expert id, `Some(ExpertDev{ device ptrs,
@@ -190,41 +565,171 @@ pub fn moe_forward_gpu_dev(
         });
     }
     let n_embd = x.len();
-    let bd = kern.block_dim;
+    if ids.is_empty() {
+        return Ok(vec![0.0f32; n_embd]);
+    }
 
-    // Zero-accumulate, matching the C `cur_experts[0]` start (0.0 + w·e).
-    let mut out = vec![0.0f32; n_embd];
-
-    for (j, &id) in ids.iter().enumerate() {
+    // Resolve every slot first (same error semantics as the host entry).
+    let mut slots: Vec<SlotWeights> = Vec::with_capacity(ids.len());
+    for &id in ids {
         let ex = experts.get(id).and_then(|o| o.as_ref()).ok_or_else(|| CudaError {
             code: -1,
             message: format!("moe_forward_gpu_dev: expert {id} not resident/fetched"),
             context: "moe_forward_gpu_dev",
         })?;
-
-        let n_ff = ex.n_ff;
-        // g = gate·x, u = up·x  (both `[n_ff]`), weights read in place on GPU.
-        let g = gpu_matvec_f32_dev(&kern.matvec, ex.gate, n_ff, n_embd, x, bd, ctx)?;
-        let u = gpu_matvec_f32_dev(&kern.matvec, ex.up, n_ff, n_embd, x, bd, ctx)?;
-        // h = silu(g)·u  (`[n_ff]`).
-        let h = gpu_swiglu_split(&kern.swiglu, &g, &u, bd, ctx)?;
-        // e = down·h  (`[n_embd]`).
-        let e = gpu_matvec_f32_dev(&kern.matvec, ex.down, n_embd, n_ff, &h, bd, ctx)?;
-
-        // out += w·e  (ascending slot order).
-        let w = weights.get(j).copied().unwrap_or(0.0);
-        for i in 0..n_embd {
-            out[i] += w * e[i];
+        if ex.n_ff == 0 {
+            return Err(CudaError {
+                code: -1,
+                message: "moe_forward_gpu_dev: n_ff is zero".into(),
+                context: "moe_forward_gpu_dev",
+            });
         }
+        slots.push(SlotWeights {
+            gate: ex.gate,
+            up: ex.up,
+            down: ex.down,
+            n_ff: ex.n_ff,
+        });
     }
 
-    Ok(out)
+    moe_forward_fused(
+        kern,
+        x,
+        &slots,
+        weights,
+        ctx,
+        Vec::new(),
+        Vec::new(),
+        "moe_forward_gpu_dev",
+    )
+}
+
+/// GPU shared-expert FFN + gate scalar (todo #36): the shared term the decode
+/// driver adds after the routed sum — `out += sigmoid(score·x)·shared_ffn(x)`
+/// (the CPU golden `moe_forward`'s shared tail, applied last). Runs on GPU
+/// with the same parity kernels:
+///
+/// 1. `dot = matvec(score, 1, n_embd, x)` — score is `[n_embd]` (m=1);
+/// 2. `s = sigmoid(dot)` — one element (SIGMOID kernel);
+/// 3. `e2 = expert_ffn(x, gate, up, down)` — gate/up matvec (`[n_ff, n_embd]`),
+///    SwiGLU, down matvec (`[n_embd, n_ff]`): the same sequence the CPU
+///    [`expert_ffn`](barellm_core::ops::moe::expert_ffn) runs.
+///
+/// All six launches go on the one exec stream with ONE D2H sync: `s` is
+/// packed next to `e2` in the same scratch slot (the sigmoid writes it at
+/// element `n_embd`), so the download is a single `n_embd + 1`-float copy.
+/// Returns `(s, e2)` as host values; the final n_embd-sized weighted add
+/// `ffn_out[i] += s·e2[i]` stays on the host in the decode driver, exactly as
+/// the CPU golden's host-side tail does. Launch sequence mirrors the CPU
+/// golden's shared-tail order (score, sigmoid, gate, up, swiglu, down).
+///
+/// The shared weights are host slices: they are NOT in the resident weight
+/// set (`weights.rs` keeps `sh_gate`/`sh_up`/`sh_down`/`ffn_gate_inp_shexp`
+/// host-side in both residency modes — T2.3-verified), so they stage per call
+/// (12 MiB + 8 KiB per block on the verified geometry). This is the
+/// WeightSrc-Host discipline — there is no Dev variant to mirror because no
+/// resident copy exists.
+///
+/// # Determinism (task 2.8 risk (b))
+/// The matvecs are the Tier-1 bit-exact kernels (same source + operand bytes
+/// as the CPU golden's `matvec_f32`). `s` (sigmoid) and `e2`'s SwiGLU need
+/// `expf`: the repo's two-tier parity strategy (`kernels.rs` two-tier
+/// section; `gpu_transcendental_parity_probe` measured up to 2 ULP on `expf`)
+/// classifies both as Tier 2 — the GPU libm does not bit-match the CPU's
+/// exp. The pre-#36 CPU path computed both with the CPU's exp, so this move
+/// shifts `s`/`e2` by a ULP-class amount: the shared-expert MOVE is Tier 2
+/// (golden cross-check at the repo's existing tolerance), while the routed
+/// fusion is Tier 1 bit-exact (it already ran SwiGLU on GPU before #36, so
+/// its transcendentals are unchanged).
+#[allow(clippy::too_many_arguments)]
+pub fn shared_expert_ffn_gpu(
+    kern: &MoeKernels,
+    sigmoid: &Kernel,
+    x: &[f32],
+    score: &[f32],
+    gate: &[f32],
+    up: &[f32],
+    down: &[f32],
+    n_embd: usize,
+    n_ff: usize,
+    block_dim: u32,
+    ctx: &ExecCtx,
+) -> Result<(f32, Vec<f32>), CudaError> {
+    assert_eq!(x.len(), n_embd, "shared_expert_ffn_gpu: x length");
+    assert_eq!(score.len(), n_embd, "shared_expert_ffn_gpu: score length");
+    assert_eq!(gate.len(), n_ff * n_embd, "shared_expert_ffn_gpu: gate length");
+    assert_eq!(up.len(), n_ff * n_embd, "shared_expert_ffn_gpu: up length");
+    assert_eq!(down.len(), n_embd * n_ff, "shared_expert_ffn_gpu: down length");
+    if n_ff == 0 {
+        return Err(CudaError {
+            code: -1,
+            message: "shared_expert_ffn_gpu: n_ff is zero".into(),
+            context: "shared_expert_ffn_gpu",
+        });
+    }
+
+    let bd = block_dim;
+    let nf4 = std::mem::size_of::<f32>();
+    let ne4 = n_embd * nf4;
+    let nff4 = n_ff * nf4;
+    let op = "shared_expert_ffn_gpu";
+    let mut ks: Vec<Scratch> = Vec::with_capacity(10);
+    let mut kp: Vec<Pinned> = Vec::with_capacity(5);
+
+    // Stage x + the four host weight tensors (per-call; no resident copies
+    // exist for the shared tensors — see the doc above).
+    let dx_ptr = stage_weight(ctx, x, &mut ks, &mut kp)?;
+    let dscore_ptr = stage_weight(ctx, score, &mut ks, &mut kp)?;
+    let dgate_ptr = stage_weight(ctx, gate, &mut ks, &mut kp)?;
+    let dup_ptr = stage_weight(ctx, up, &mut ks, &mut kp)?;
+    let ddown_ptr = stage_weight(ctx, down, &mut ks, &mut kp)?;
+
+    // Intermediates: g/u/h (`[n_ff]` each), the scalar dot, and the packed
+    // accumulator slot dacc = [e2 (n_embd) | s (1)] — s and e2 download in
+    // ONE copy.
+    let dg = ctx.scratch(nff4)?;
+    let dg_ptr = dg.ptr();
+    ks.push(dg);
+    let du = ctx.scratch(nff4)?;
+    let du_ptr = du.ptr();
+    ks.push(du);
+    let dh = ctx.scratch(nff4)?;
+    let dh_ptr = dh.ptr();
+    ks.push(dh);
+    let ddot = ctx.scratch(nf4)?;
+    let ddot_ptr = ddot.ptr();
+    ks.push(ddot);
+    let dacc = ctx.scratch(ne4 + nf4)?;
+    let dacc_ptr = dacc.ptr();
+
+    // Launch sequence mirrors the CPU golden's shared-tail order.
+    launch_matvec(&kern.matvec, dscore_ptr, 1, n_embd, dx_ptr, ddot_ptr, bd, ctx, op)?;
+    launch_sigmoid(sigmoid, ddot_ptr, dacc_ptr + ne4, 1, bd, ctx, op)?;
+    launch_matvec(&kern.matvec, dgate_ptr, n_ff, n_embd, dx_ptr, dg_ptr, bd, ctx, op)?;
+    launch_matvec(&kern.matvec, dup_ptr, n_ff, n_embd, dx_ptr, du_ptr, bd, ctx, op)?;
+    launch_swiglu(&kern.swiglu, dg_ptr, du_ptr, dh_ptr, n_ff, bd, ctx, op)?;
+    launch_matvec(&kern.matvec, ddown_ptr, n_embd, n_ff, dh_ptr, dacc_ptr, bd, ctx, op)?;
+
+    // ONE D2H sync: e2 + s in a single copy.
+    let mut v = vec![0.0f32; n_embd + 1];
+    ctx.d2h_sync(&dacc, &mut v)?;
+    ks.push(dacc);
+    let s = v[n_embd];
+    let e2 = v[..n_embd].to_vec();
+    for sk in ks {
+        ctx.give(sk);
+    }
+    for pk in kp {
+        ctx.unstage(pk);
+    }
+    Ok((s, e2))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use barellm_core::ops::moe::moe_forward;
+    use crate::kernels::{gpu_matvec_f32, gpu_swiglu_split};
 
     /// Build a synthetic expert with deterministic weights. Leaked so the
     /// `Expert<'static>` lifetimes are trivial (test-only).
@@ -257,6 +762,40 @@ mod tests {
                 None
             }
         }
+    }
+
+    /// The pre-#36 host-orchestrated routed loop, verbatim (bf56c89's
+    /// `moe_forward_gpu` body): per-slot `gpu_matvec_f32` + `gpu_swiglu_split`
+    /// (each with its own upload/download/sync) + the host ascending-j
+    /// accumulation. Test-only reference for the fused path's bit-exactness.
+    fn host_orchestrated_reference(
+        kern: &MoeKernels,
+        x: &[f32],
+        experts: &[Option<Expert<'static>>],
+        ids: &[usize],
+        weights: &[f32],
+        ctx: &ExecCtx,
+    ) -> Result<Vec<f32>, CudaError> {
+        let n_embd = x.len();
+        let bd = kern.block_dim;
+        let mut out = vec![0.0f32; n_embd];
+        for (j, &id) in ids.iter().enumerate() {
+            let ex = experts.get(id).and_then(|o| o.as_ref()).ok_or_else(|| CudaError {
+                code: -1,
+                message: "reference: expert missing".into(),
+                context: "host_orchestrated_reference",
+            })?;
+            let n_ff = ex.gate.len() / n_embd;
+            let g = gpu_matvec_f32(&kern.matvec, ex.gate, n_ff, n_embd, x, bd, ctx)?;
+            let u = gpu_matvec_f32(&kern.matvec, ex.up, n_ff, n_embd, x, bd, ctx)?;
+            let h = gpu_swiglu_split(&kern.swiglu, &g, &u, bd, ctx)?;
+            let e = gpu_matvec_f32(&kern.matvec, ex.down, n_embd, n_ff, &h, bd, ctx)?;
+            let w = weights.get(j).copied().unwrap_or(0.0);
+            for i in 0..n_embd {
+                out[i] += w * e[i];
+            }
+        }
+        Ok(out)
     }
 
     /// GPU routed MoE == CPU `moe_forward` (routed, no shared) for a small
@@ -436,6 +975,297 @@ mod tests {
             assert!(
                 (a - b).abs() <= 1e-5 + 1e-5 * a.abs(),
                 "slot {i}: cpu {a} vs dev {b}"
+            );
+        }
+    }
+
+    /// The fused top-k path (todo #36) must be BIT-identical to the pre-#36
+    /// host-orchestrated sequence. Both run the same kernels on the same
+    /// operand bytes; the only differences are the transport (intermediates
+    /// stay device-resident; the eliminated D2H/H2D round-trips are
+    /// bit-preserving copies) and the accumulation (j-serial kernel vs host
+    /// loop — same order, same separate mul-then-add). This is the T1 proof
+    /// for the fusion: the perf change must not move bits. Covers both
+    /// residence entry points (host slices + VRAM-resident device pointers);
+    /// the dev comparison rides on the residency bit-exactness already pinned
+    /// by `gpu_matvec_dev_resident_weight_matches_cpu_golden`.
+    #[test]
+    fn fused_routed_moe_bit_exact_vs_host_orchestrated() {
+        let kern = match moe_kernels_or_skip() {
+            Some(k) => k,
+            None => return,
+        };
+        if crate::Cuda::init().is_err() {
+            eprintln!("fused bit-exact test skipped (no CUDA device)");
+            return;
+        }
+
+        let n_embd = 16;
+        let n_ff = 8;
+        let n_experts = 4;
+        let x: Vec<f32> = (0..n_embd).map(|i| i as f32 * 0.1 - 0.5).collect();
+        // 5 slots incl. a repeated expert (exercises the packed-E rows).
+        let id_list = [0usize, 2, 1, 3, 0];
+        let weights = [0.5f32, 0.25, 0.125, 0.0625, 0.0625];
+        let host_experts: Vec<Option<Expert<'static>>> = (0..n_experts)
+            .map(|e| Some(synth_expert(e, n_embd, n_ff)))
+            .collect();
+        let ctx = ExecCtx::new().expect("exec ctx");
+
+        // (1) Host-residence fused entry vs the pre-#36 host-orchestrated loop.
+        let fused = moe_forward_gpu(&kern, &x, &host_experts, &id_list, &weights, &ctx)
+            .expect("fused host-residence");
+        let reference =
+            host_orchestrated_reference(&kern, &x, &host_experts, &id_list, &weights, &ctx)
+                .expect("host-orchestrated reference");
+        assert_eq!(fused.len(), reference.len());
+        for (i, (&a, &b)) in fused.iter().zip(reference.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "host-residence fused vs reference at {i}: {a} vs {b}"
+            );
+        }
+
+        // (2) Dev-residence fused entry: same bytes, weights read in place.
+        let mut dev_experts: Vec<Option<ExpertDev>> = Vec::with_capacity(n_experts);
+        let mut keepalive: Vec<(
+            crate::device::DeviceBuf<f32>,
+            crate::device::DeviceBuf<f32>,
+            crate::device::DeviceBuf<f32>,
+        )> = Vec::with_capacity(n_experts);
+        for e in 0..n_experts {
+            let hx = host_experts[e].as_ref().unwrap();
+            let dg = crate::device::DeviceBuf::new(hx.gate.len()).expect("dev gate");
+            let du = crate::device::DeviceBuf::new(hx.up.len()).expect("dev up");
+            let dd = crate::device::DeviceBuf::new(hx.down.len()).expect("dev down");
+            dg.upload(hx.gate).expect("upload gate");
+            du.upload(hx.up).expect("upload up");
+            dd.upload(hx.down).expect("upload down");
+            keepalive.push((dg, du, dd));
+            dev_experts.push(Some(ExpertDev {
+                gate: keepalive[e].0.as_ptr(),
+                up: keepalive[e].1.as_ptr(),
+                down: keepalive[e].2.as_ptr(),
+                n_ff,
+                n_embd,
+            }));
+        }
+        let fused_dev = moe_forward_gpu_dev(&kern, &x, &dev_experts, &id_list, &weights, &ctx)
+            .expect("fused dev-residence");
+        for (i, (&a, &b)) in fused_dev.iter().zip(reference.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "dev-residence fused vs reference at {i}: {a} vs {b}"
+            );
+        }
+    }
+
+    /// `moe_accumulate` in isolation: bit-exact vs the host j-serial loop
+    /// (pure `+`,`*` → Tier 1). Exercises the packed `[k × n_embd]` layout,
+    /// the zero-start accumulator, and an `n_embd` that is not a multiple of
+    /// `block_dim` (the bounds guard).
+    #[test]
+    fn moe_accumulate_kernel_bit_exact_vs_host_loop() {
+        let kern = match moe_kernels_or_skip() {
+            Some(k) => k,
+            None => return,
+        };
+        if crate::Cuda::init().is_err() {
+            eprintln!("moe_accumulate test skipped (no CUDA device)");
+            return;
+        }
+        let ctx = ExecCtx::new().expect("exec ctx");
+        let n_embd = 37usize;
+        let k = 5usize;
+        let bd = kern.block_dim;
+        let nf4 = std::mem::size_of::<f32>();
+
+        // Deterministic LCG inputs (no external RNG), like the kernels.rs
+        // parity tests.
+        let mut state: u64 = 0xfeed_face_dead_beef;
+        let mut e = Vec::with_capacity(k * n_embd);
+        let mut w = Vec::with_capacity(k);
+        for _ in 0..(k * n_embd) {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            e.push(((state >> 33) as f32) / ((u32::MAX) as f32) * 2.0 - 1.0);
+        }
+        for _ in 0..k {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            w.push(((state >> 33) as f32) / ((u32::MAX) as f32) * 2.0 - 1.0);
+        }
+
+        // Host j-serial golden: acc = 0; per slot j ascending: out[i] += w·e.
+        let mut host_out = vec![0.0f32; n_embd];
+        for j in 0..k {
+            let wj = w[j];
+            for i in 0..n_embd {
+                host_out[i] += wj * e[j * n_embd + i];
+            }
+        }
+
+        // GPU: stage e/w, launch moe_accumulate, one D2H.
+        let ne4 = n_embd * nf4;
+        let de = ctx.scratch(k * ne4).expect("scratch e");
+        let mut se = ctx.stage(k * ne4).expect("stage e");
+        se.fill(&e);
+        ctx.h2d_async(&de, &se).expect("h2d e");
+        let dw = ctx.scratch(k * nf4).expect("scratch w");
+        let mut sw = ctx.stage(k * nf4).expect("stage w");
+        sw.fill(&w);
+        ctx.h2d_async(&dw, &sw).expect("h2d w");
+        let dout = ctx.scratch(ne4).expect("scratch out");
+
+        let mut ae: CUdeviceptr = de.ptr();
+        let mut aw: CUdeviceptr = dw.ptr();
+        let mut aout: CUdeviceptr = dout.ptr();
+        let mut ane: i32 = n_embd as i32;
+        let mut ak: i32 = k as i32;
+        let args: [*mut std::ffi::c_void; 5] = [
+            &mut ae as *mut CUdeviceptr as *mut _,
+            &mut aw as *mut CUdeviceptr as *mut _,
+            &mut aout as *mut CUdeviceptr as *mut _,
+            &mut ane as *mut i32 as *mut _,
+            &mut ak as *mut i32 as *mut _,
+        ];
+        let grid = ((n_embd as u32) + bd - 1) / bd;
+        kern.accum
+            .launch((grid, 1, 1), (bd, 1, 1), &args, ctx.stream_handle())
+            .expect("launch moe_accumulate");
+        let mut gpu_out = vec![0.0f32; n_embd];
+        ctx.d2h_sync(&dout, &mut gpu_out).expect("d2h");
+        ctx.give(de);
+        ctx.give(dw);
+        ctx.give(dout);
+        ctx.unstage(se);
+        ctx.unstage(sw);
+
+        for i in 0..n_embd {
+            assert_eq!(
+                gpu_out[i].to_bits(),
+                host_out[i].to_bits(),
+                "moe_accumulate at {i}: gpu {} vs host {}",
+                gpu_out[i],
+                host_out[i]
+            );
+        }
+    }
+
+    /// GPU shared-expert path == CPU shared tail (dot matvec + sigmoid +
+    /// `expert_ffn`), within the file's existing tolerance convention. The
+    /// matvecs are Tier-1 bit-exact; `s` (sigmoid) and `e2`'s SwiGLU are
+    /// Tier-2 (the GPU libm does not bit-match the CPU's exp — see the
+    /// wrapper's determinism doc), so a small relative budget, not
+    /// bit-exactness.
+    #[test]
+    fn shared_expert_gpu_matches_cpu_golden() {
+        let kern = match moe_kernels_or_skip() {
+            Some(k) => k,
+            None => return,
+        };
+        if crate::Cuda::init().is_err() {
+            eprintln!("shared expert test skipped (no CUDA device)");
+            return;
+        }
+        let sigmoid_k = match Kernel::load(
+            crate::kernels::SIGMOID_KERNEL_SRC,
+            "sigmoid",
+            crate::kernels::ARCH_BLACKWELL_5080,
+        ) {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("shared expert test skipped (sigmoid compile failed): {e}");
+                return;
+            }
+        };
+        let ctx = ExecCtx::new().expect("exec ctx");
+
+        let n_embd = 16usize;
+        let n_ff = 8usize;
+        // Deterministic synthetic weights (same generator style as
+        // synth_expert).
+        fn f(seed: usize, i: usize) -> f32 {
+            ((seed as f32) * 0.017 + (i as f32) * 0.0031 - 1.0).clamp(-2.0, 2.0)
+        }
+        let x: Vec<f32> = (0..n_embd).map(|i| i as f32 * 0.1 - 0.5).collect();
+        let score: Vec<f32> = (0..n_embd).map(|i| f(7, i)).collect();
+        let gate: Vec<f32> = (0..n_ff * n_embd).map(|i| f(1, i)).collect();
+        let up: Vec<f32> = (0..n_ff * n_embd).map(|i| f(2, i)).collect();
+        let down: Vec<f32> = (0..n_embd * n_ff).map(|i| f(3, i)).collect();
+
+        // CPU golden: the moe_forward shared tail, step by step.
+        let mut dot = [0.0f32; 1];
+        barellm_core::ops::matmul::matvec_f32(&score, 1, n_embd, &x, &mut dot);
+        let s_cpu = barellm_core::ops::act::sigmoid(dot[0]);
+        let mut e2_cpu = vec![0.0f32; n_embd];
+        barellm_core::ops::moe::expert_ffn(&mut e2_cpu, &x, &gate, &up, &down, n_embd, n_ff);
+
+        // GPU.
+        let (s_gpu, e2_gpu) = shared_expert_ffn_gpu(
+            &kern,
+            &sigmoid_k,
+            &x,
+            &score,
+            &gate,
+            &up,
+            &down,
+            n_embd,
+            n_ff,
+            kern.block_dim,
+            &ctx,
+        )
+        .expect("shared expert gpu");
+
+        // s: sigmoid output ∈ (0,1); ULP-class divergence (≤ ~2 ULP) — the
+        // file's relative-tolerance convention covers it with huge margin.
+        assert!(
+            (s_gpu - s_cpu).abs() <= 1e-5 + 1e-5 * s_cpu.abs(),
+            "gate scalar: cpu {s_cpu} vs gpu {s_gpu}"
+        );
+        // e2: same tolerance convention as the routed tests in this file.
+        assert_eq!(e2_cpu.len(), e2_gpu.len());
+        for (i, (&a, &b)) in e2_cpu.iter().zip(e2_gpu.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-5 + 1e-5 * a.abs(),
+                "e2 at {i}: cpu {a} vs gpu {b}"
+            );
+        }
+    }
+
+    /// Source-contract guard (todo #36, risk (a)): the accumulation kernel's
+    /// j-serial structure IS the determinism contract — one thread per output
+    /// element, the slot loop serial inside each thread, ascending j, separate
+    /// mul-then-add (`-fmad=false`). This pins the source text so a future
+    /// edit cannot silently reorder the accumulation: no atomics, no
+    /// parallel-j, no shared-memory/tree/warp reduction (the T3-forbidden
+    /// list). Runs CPU-side (no GPU needed) and counts toward the gate.
+    #[test]
+    fn moe_accumulate_kernel_source_is_j_serial() {
+        let src = crate::kernels::MOE_ACCUM_KERNEL_SRC;
+        // One thread per output element (the elementwise mapping).
+        assert!(
+            src.contains("int i = blockIdx.x * blockDim.x + threadIdx.x;"),
+            "moe_accumulate: elementwise thread mapping missing"
+        );
+        // Zero-start accumulator + ascending-j serial loop + separate mul-add.
+        assert!(
+            src.contains("float acc = 0.0f;"),
+            "moe_accumulate: zero-start acc missing"
+        );
+        assert!(
+            src.contains("for (int j = 0; j < k; ++j)"),
+            "moe_accumulate: ascending-j serial loop missing"
+        );
+        assert!(
+            src.contains("acc += w[j] * e["),
+            "moe_accumulate: mul-then-add accumulate missing"
+        );
+        // T3-forbidden constructs: none may appear.
+        for bad in ["atomic", "__syncthreads", "__shared__", "shfl"] {
+            assert!(
+                !src.contains(bad),
+                "moe_accumulate: T3-forbidden construct {bad:?} in kernel source"
             );
         }
     }

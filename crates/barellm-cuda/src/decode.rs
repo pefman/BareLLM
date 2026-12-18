@@ -26,7 +26,9 @@ use crate::kernels::{
     gpu_qk_norm_rope_batched, gpu_sigmoid, gpu_silu, gpu_softplus, gpu_ssm_conv_decode_step,
 };
 use crate::kv::{KvAppend, KvCacheManager};
-use crate::moe_forward::{Expert, MoeKernels, moe_forward_gpu, moe_forward_gpu_dev};
+use crate::moe_forward::{
+    Expert, MoeKernels, moe_forward_gpu, moe_forward_gpu_dev, shared_expert_ffn_gpu,
+};
 use crate::weights::{ResidencyState, ResolvedMat, ResidentBlockRefs};
 use barellm_core::model::graph::{DecodeState, GdnLayerState, GraphError};
 use barellm_core::model::loader::{BlockWeights, ModelConfig, PleConfig, PleRowSource, TopWeights};
@@ -488,11 +490,16 @@ where
             eprintln!("[TIMING] block {bid} MoE (experts + forward): {:.3}s", moe_elapsed.as_secs_f64());
         }
 
-        // Shared expert add (matches the CPU moe_forward tail): its weights are
-        // per-block (loaded by load_block, not streamed), so pull them straight
-        // from `blk`. out += sigmoid(score·x) · shared_ffn(x). One scalar gate +
-        // one expert FFN per token; kept on the CPU reference for parity
-        // (negligible). Guarded by non-empty, exactly as the CPU graph does.
+        // Shared expert add (todo #36, matches the CPU moe_forward tail): its
+        // weights are per-block (loaded by load_block, not streamed) and are
+        // NOT in the resident weight set — weights.rs keeps sh_gate/sh_up/
+        // sh_down/ffn_gate_inp_shexp host-side in both residency modes
+        // (T2.3-verified) — so the GPU wrapper stages them per call. The
+        // score dot, the gate scalar (sigmoid kernel), and the full expert
+        // FFN run on GPU (same parity kernels); only the final n_embd-sized
+        // weighted add stays on the host, exactly as the CPU golden's
+        // host-side tail does. Guarded by non-empty, exactly as the CPU
+        // graph does.
         if !blk.sh_gate.is_empty()
             && !blk.sh_up.is_empty()
             && !blk.sh_down.is_empty()
@@ -500,25 +507,19 @@ where
         {
             let n_embd = dim;
             let n_ff = blk.sh_gate.len() / n_embd;
-            let mut dot = [0.0f32; 1];
-            barellm_core::ops::matmul::matvec_f32(
+            let (s, e2) = shared_expert_ffn_gpu(
+                &gpu.moe,
+                &gpu.sigmoid,
+                &ffn_mix.mixed,
                 &blk.ffn_gate_inp_shexp,
-                1,
-                n_embd,
-                &ffn_mix.mixed,
-                &mut dot,
-            );
-            let s = barellm_core::ops::act::sigmoid(dot[0]);
-            let mut e2 = vec![0.0f32; n_embd];
-            barellm_core::ops::moe::expert_ffn(
-                &mut e2,
-                &ffn_mix.mixed,
                 &blk.sh_gate,
                 &blk.sh_up,
                 &blk.sh_down,
                 n_embd,
                 n_ff,
-            );
+                bd,
+                &gpu.exec,
+            )?;
             for i in 0..n_embd {
                 ffn_out[i] += s * e2[i];
             }

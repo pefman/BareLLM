@@ -41,7 +41,9 @@ pub use decode::{BlockExperts, DecodeError, DecodeGpu, ExpertProvider, MoEReady,
 pub use kv::{KvAppend, KvCacheManager};
 pub use device::{Cuda, CudaError, DeviceBuf, ExecCtx, Stream};
 pub use kernels::{Kernel, ARCH_BLACKWELL_5080};
-pub use moe_forward::{Expert, ExpertDev, MoeKernels, moe_forward_gpu, moe_forward_gpu_dev};
+pub use moe_forward::{
+    Expert, ExpertDev, MoeKernels, moe_forward_gpu, moe_forward_gpu_dev, shared_expert_ffn_gpu,
+};
 pub use residency::{VramPleRows, VramTrunk};
 pub use weights::{ResidencyState, ResolvedMat, ResidentBlockRefs, ResidentTopRefs};
 

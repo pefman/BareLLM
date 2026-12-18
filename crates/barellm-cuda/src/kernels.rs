@@ -1657,6 +1657,47 @@ pub fn gpu_softplus(kernel: &Kernel, x: &[f32], block_dim: u32, ctx: &ExecCtx) -
     gpu_unary_activation(kernel, x, block_dim, "gpu_softplus", ctx)
 }
 
+/// MoE top-k accumulation kernel source (todo #36): the fused routed-expert
+/// accumulate — `out[i] = Σ_j w[j]·e[j·n_embd + i]` over the top-k slots,
+/// where `e` is the packed `[k × n_embd]` block of per-slot expert outputs
+/// (slot j lives at row j) and `w` the per-slot routing weights. This is the
+/// fused replacement for the pre-#36 host loop (`out[i] += w_j·e_j[i]`,
+/// ascending j, zero-initialized `out`), run with the exact same arithmetic
+/// on the device:
+///
+/// - **One thread per output element `i`** — the elementwise thread mapping
+///   every other elementwise kernel here uses (`matvec_f32`, `swiglu_split`);
+/// - **j-serial ascending slot loop inside each thread** — slot j's
+///   contribution is added only after every slot < j, so the accumulation
+///   order is identical to the host loop's. NO atomics, NO parallel-j, NO
+///   tree/warp-shuffle reduction — those reorder slots (T3-forbidden);
+/// - **`acc` starts at 0.0f** — matches the host's zero-initialized `out`
+///   (0.0 + w₀·e₀ = w₀·e₀ bit-exactly; the C `cur_experts[0]` start);
+/// - **separate mul-then-add** — `acc += w[j] * e[...]` rounds twice under
+///   `-fmad=false` ([`nvrtc_compile_to_ptx`]), exactly like the host's
+///   `out[i] += w * e[i]` (Rust f32, no FMA contraction).
+///
+/// Tier 1 (bit-exact): only `+`, `*`, and a comparison — no transcendental.
+/// The `(size_t)` row-offset cast mirrors MATVEC_KERNEL_SRC's row indexing
+/// (`(size_t)i * (size_t)k`), keeping the offset arithmetic overflow-free.
+pub const MOE_ACCUM_KERNEL_SRC: &str = r#"
+extern "C" __global__ void moe_accumulate(
+    const float* __restrict__ e,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    int n_embd,
+    int k)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_embd) return;
+    float acc = 0.0f;
+    for (int j = 0; j < k; ++j) {
+        acc += w[j] * e[(size_t)j * (size_t)n_embd + i];
+    }
+    out[i] = acc;
+}
+"#;
+
 /// Rotary position embedding kernel source (parity with `apply_rotary`).
 ///
 /// Non-interleaved pairs `(i, i+half)` for `i in [0, half)`, where
