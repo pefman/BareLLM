@@ -217,17 +217,23 @@ impl BarellmExpertProvider {
         elapsed_s: f64,
         vram_used_mib: usize,
     ) {
-        const BAR_WIDTH: usize = 30;
-        let filled = ((loaded * BAR_WIDTH) / capacity).min(BAR_WIDTH);
-        let bar: String = std::iter::repeat('=')
-            .take(filled)
-            .chain(std::iter::repeat(' ').take(BAR_WIDTH - filled))
-            .collect();
-        let pct = ((loaded * 100) / capacity).min(100);
-        eprint!(
-            "\r  [{}/{}] VRAM experts: [{}] {:>3}% | blk {:>2} | {:>6.0}ms | disk {:>4.0}MB/s | dequant {:>4.0}MB/s | PCIe {:>5.0}MB/s | {:>5.1}s | weights: {:>4} MiB ",
-            loaded, capacity, bar, pct, bid, expert_ms, disk_mbs, ram_mbs, pcie_mbs, elapsed_s, vram_used_mib
+        use std::io::Write;
+        
+        // Compact single-line progress with colors
+        let bar_width = 15;
+        let filled = (loaded * bar_width) / capacity;
+        let pct = (loaded * 100) / capacity;
+        
+        eprint!("\r\x1b[32m{}\x1b[0m\x1b[90m{}\x1b[0m {:>3}% {}", 
+            "█".repeat(filled), "░".repeat(bar_width - filled), pct,
+            format!("\x1b[36mb{:>2}\x1b[0m", bid)  // blue block id
         );
+        eprint!(" \x1b[90m{:.0}ms\x1b[0m", expert_ms);  // gray timing
+        eprint!(" \x1b[33m{:.0}/{:.0}/{:.0}\x1b[0m", disk_mbs, ram_mbs, pcie_mbs);  // yellow speeds
+        eprint!(" \x1b[35m{}M\x1b[0m", vram_used_mib);  // magenta VRAM
+        eprint!("\x1b[K");  // clear to end of line
+        
+        std::io::stderr().flush().unwrap();
     }
 
     /// Ensure the batch of experts is VRAM-resident, fetching cold misses.
