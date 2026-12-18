@@ -244,19 +244,12 @@ impl BarellmExpertProvider {
         use std::io::Write;
         
         // Compact single-line progress with colors.
-        // Saturated math: loaded can exceed capacity (eviction happens after
-        // the insert), and usize underflow in `bar_width - filled` used to
-        // allocate gigabytes and panic mid-render.
         let bar_width = 15usize;
-        let filled = ((loaded * bar_width) / capacity).min(bar_width);
-        let empty = bar_width - filled;
-        let pct = ((loaded * 100) / capacity).min(100);
         
         // Build entire progress line in one string to avoid multiple eprint! calls
         let mut progress = String::with_capacity(100);
         progress.push('\r');
-        progress.push_str(&format!("\x1b[32m{}\x1b[90m{}\x1b[0m {:>3}% ", 
-            "█".repeat(filled), "░".repeat(empty), pct));
+        progress.push_str(&Self::progress_cap_segment(loaded, capacity, bar_width));
         progress.push_str(&format!("\x1b[36mb{:>2}\x1b[0m ", bid));
         progress.push_str(&format!("\x1b[90m{:.0}ms\x1b[0m ", expert_ms));
         progress.push_str(&format!("\x1b[33m{:.0}/{:.0}/{:.0}\x1b[0m ", disk_mbs, ram_mbs, pcie_mbs));
@@ -265,6 +258,38 @@ impl BarellmExpertProvider {
         // Single write + flush
         eprint!("{}", progress);
         std::io::stderr().flush().unwrap();
+    }
+
+    /// The bar + percent segment of the progress line (split out of
+    /// `render_progress` so the zero-capacity guard is unit-testable —
+    /// todo #66 fix round 1).
+    ///
+    /// `capacity == 0` is a legitimate sizing outcome (N3 ruling, todo
+    /// #66: free VRAM under the reserve → zero VRAM slots — the plan's
+    /// auto path can now emit 0 where the hand-rolled sizer could not):
+    /// the cache is then intentionally empty and the bar/pct would divide
+    /// by zero. Render an empty gray bar with an explicit "0 slots" hint
+    /// instead of panicking; the per-transfer metrics still flow.
+    ///
+    /// Saturated math for `capacity > 0`: loaded can exceed capacity
+    /// (eviction happens after the insert), and usize underflow in
+    /// `bar_width - filled` used to allocate gigabytes and panic
+    /// mid-render. For `capacity > 0` the segment is byte-identical to
+    /// the pre-guard inline format (pinned by
+    /// `progress_cap_segment_pins_the_pre_guard_format`).
+    fn progress_cap_segment(loaded: usize, capacity: usize, bar_width: usize) -> String {
+        if capacity == 0 {
+            return format!("\x1b[90m{}\x1b[0m 0 slots ", "░".repeat(bar_width));
+        }
+        let filled = ((loaded * bar_width) / capacity).min(bar_width);
+        let empty = bar_width - filled;
+        let pct = ((loaded * 100) / capacity).min(100);
+        format!(
+            "\x1b[32m{}\x1b[90m{}\x1b[0m {:>3}% ",
+            "█".repeat(filled),
+            "░".repeat(empty),
+            pct
+        )
     }
 
     /// Ensure the batch of experts is VRAM-resident, fetching cold misses.
@@ -484,5 +509,48 @@ mod tests {
         assert_eq!(provider.io_expert_bytes(), (per_bytes * 3 * 2) as u64);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    // -- zero-capacity progress guard (todo #66 fix round 1) -----------------
+
+    /// The N3 ruling (task 3) makes 0 VRAM slots a first-class AUTO output
+    /// (free VRAM under the reserve), and `--expert-cache 0` could always
+    /// reach the provider: on the first routed token the cold-miss loop
+    /// calls `render_progress`, whose bar/pct divide by `capacity` — a
+    /// panic in debug AND release (RED witness: "attempt to divide by
+    /// zero" at the bar math before the guard). The guard renders an
+    /// explicit "0 slots" hint instead; the stderr line is libtest-
+    /// captured, so the assertions are completion + the pure segment.
+    #[test]
+    fn render_progress_zero_capacity_does_not_panic() {
+        // Pre-guard these panicked at the bar/pct division (loaded 0 and
+        // loaded > 0 — a protected insert can land before the render).
+        BarellmExpertProvider::render_progress(0, 0, 3, 1.0, 2.0, 3.0, 4.0, 5.0, 6);
+        BarellmExpertProvider::render_progress(8, 0, 3, 1.0, 2.0, 3.0, 4.0, 5.0, 6);
+
+        // Sane output: an explicit slot hint, not a silent no-op and not
+        // a dangling percent.
+        let seg = BarellmExpertProvider::progress_cap_segment(4, 0, 15);
+        assert!(seg.contains("0 slots"), "{seg:?}");
+        assert!(!seg.contains('%'), "{seg:?}");
+    }
+
+    /// capacity > 0 is byte-identical to the pre-guard inline format:
+    /// 2 of 4 filled → 7 green blocks + 8 gray + right-aligned 50%; the
+    /// saturation clamp still applies past capacity.
+    #[test]
+    fn progress_cap_segment_pins_the_pre_guard_format() {
+        let seg = BarellmExpertProvider::progress_cap_segment(2, 4, 15);
+        let expected = format!(
+            "\x1b[32m{}\x1b[90m{}\x1b[0m {:>3}% ",
+            "█".repeat(7),
+            "░".repeat(8),
+            50usize
+        );
+        assert_eq!(seg, expected, "{seg:?}");
+
+        let over = BarellmExpertProvider::progress_cap_segment(100, 4, 15);
+        assert!(over.contains(&"█".repeat(15)), "{over:?}");
+        assert!(over.contains("100%"), "{over:?}");
     }
 }
