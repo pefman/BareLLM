@@ -8,3 +8,4 @@
 //! touch the decode loop directly.
 
 pub mod core;
+pub mod openai_chat;

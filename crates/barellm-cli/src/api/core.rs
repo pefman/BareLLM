@@ -45,6 +45,9 @@ pub struct ApiRequest {
     pub seed: u64,
     pub stop: Vec<String>,
     pub enable_thinking: bool,
+    /// `/v1/completions` raw-prompt path (Task 4 pin): tokenize the single
+    /// user message's content DIRECTLY, skipping the chat template.
+    pub raw_prompt: bool,
 }
 
 /// Why generation ended. Mapped to protocol-specific strings by the
@@ -673,13 +676,18 @@ impl Engine {
     /// Render + tokenize a request's messages. `ApiError::Config` on
     /// template failure or an empty tokenization (client-side problem).
     fn prepare(&self, req: &ApiRequest) -> Result<Vec<i32>, ApiError> {
-        let prompt = render(
-            &req.messages,
-            req.tools.as_deref(),
-            true,
-            req.enable_thinking,
-        )
-        .map_err(|e| ApiError::Config(format!("chat template render failed: {e}")))?;
+        let prompt = if req.raw_prompt {
+            // Completions = raw prompt path (pin, Task 4): the single
+            // user message's content is tokenized directly — no template
+            // chrome around it.
+            req.messages
+                .first()
+                .map(|m| m.content.clone())
+                .unwrap_or_default()
+        } else {
+            render(&req.messages, req.tools.as_deref(), true, req.enable_thinking)
+                .map_err(|e| ApiError::Config(format!("chat template render failed: {e}")))?
+        };
         let prompt_ids = self.vocab.encode(&prompt);
         if prompt_ids.is_empty() {
             return Err(ApiError::Config(
