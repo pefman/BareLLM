@@ -3,29 +3,29 @@
 //! Unlike the GGUF path (which streamed individual experts from disk per-token),
 //! .barellm fuses all 256 experts per tensor into one NVFP4 blob. This provider:
 //!   1. Serves a cold miss from the expert RAM tier ([`RamExpertTier`], todo
-//!      #69) when the expert is tier-resident, else from the file (today's path)
-//!   2. Dequantizes NVFP4 bytes to f32 on demand (CPU) — a layer's whole
-//!      cold-miss batch is submitted to the `ExpertWorkers` pool at once
-//!      (todo #70: intra-layer pipelining, pool-sized chunks; C4: workers
-//!      never touch CUDA), then the decode thread installs serially from
-//!      staging
-//!   3. Uploads to VRAM with LRU eviction (bounded cache)
-//!   4. Returns VRAM-resident device pointers via `moe_ready`
+//!      #69) when the expert is tier-resident, else from the file — the NVFP4
+//!      bytes are fetched VERBATIM from either source (todo #74: no CPU
+//!      dequant anywhere on this path; the epic design's §2.3 ruling — the
+//!      GPU dequantizes in registers, so the pre-#74 dequant worker pool is
+//!      retired with it)
+//!   2. Uploads the packed blobs to VRAM with LRU eviction (bounded cache)
+//!   3. Returns VRAM-resident device pointers via `moe_ready` — the fused
+//!      forward ([`crate::moe_forward`]) runs the in-register-dequant
+//!      `matvec_packed_nvfp4` kernel over them
 //!
-//! The cold-miss path reads 0.56 MB per expert (NVFP4), dequantizes to 12 MB f32,
-//! uploads to GPU, and caches. With ~2 GB VRAM budget, ~170 experts stay resident.
+//! The cold-miss path reads 0.56 MB per expert (NVFP4) and uploads exactly
+//! those bytes: ~1.7 MiB of VRAM per expert at the real geometry (the
+//! pre-#74 f32 shape charged 12), so the same VRAM budget holds ~7× more
+//! resident experts.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::sync::Arc;
 use std::time::Instant;
 
 use barellm_core::model::loader::ModelConfig;
-use barellm_core::quant::nvfp4::dequantize_row_nvfp4;
 
 use crate::decode::{BlockExperts, DecodeError, ExpertProvider, MoEReady, Result};
 use crate::device::{CudaError, DeviceBuf};
@@ -63,9 +63,9 @@ const N_PROJ: usize = 3;
 /// Per-expert slice = offset arithmetic within its tensor blob
 /// (`eid × per_expert_bytes` per matrix — the layout the provider's
 /// cold-read comments describe). C1: the tier stores the file's NVFP4 bytes
-/// VERBATIM — dequantization reuses `dequantize_row_nvfp4`, never
-/// reimplemented. C4: plain host memory, read-only after load — the worker
-/// pool touches no CUDA here (nor anywhere in this module's CPU paths).
+/// VERBATIM — and since todo #74 the provider copies those bytes VERBATIM
+/// into VRAM too (the GPU dequantizes in registers; no CPU dequant remains
+/// on any path). C4: plain host memory, read-only after load.
 pub struct RamExpertTier {
     /// Tier slot capacity (plan-sized — Task 3's `ram_tier_slots`, never
     /// hardcoded; A1).
@@ -182,186 +182,21 @@ impl RamExpertTier {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Parallel dequant worker pool (todo #69, C4: workers never touch CUDA).
-// ---------------------------------------------------------------------------
-
-/// Policy cap on the dequant worker pool — a policy constant, NOT a device
-/// constant (A1: no device names or per-card constants anywhere here).
-const MAX_DEQUANT_WORKERS: usize = 8;
-
-/// One dequant job: `(bid, eid)` → dequantize the three fused matrices from
-/// the tier's NVFP4 into the CALLER-PROVIDED output buffers. Plain host
-/// data only (Arc'd read-only tier + Vecs + reply channel) — C4: workers
-/// never touch CUDA.
-struct DequantJob {
-    tier: Arc<RamExpertTier>,
-    bid: usize,
-    eid: usize,
-    per_expert_elems: usize,
-    gate: Vec<f32>,
-    up: Vec<f32>,
-    down: Vec<f32>,
-    /// Per-job reply channel: results never reorder — each job's buffers
-    /// come back on its OWN channel (determinism: fixed job→buffer mapping).
-    reply: mpsc::Sender<(Vec<f32>, Vec<f32>, Vec<f32>)>,
-}
-
-/// Handle for one submitted job — [`Self::wait`] blocks until that job's
-/// buffers are filled. Collection happens in submission order (job i's
-/// result arrives on job i's handle only — no reordering).
-pub(crate) struct DequantHandle {
-    rx: mpsc::Receiver<(Vec<f32>, Vec<f32>, Vec<f32>)>,
-}
-
-impl DequantHandle {
-    pub(crate) fn wait(self) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
-        self.rx.recv().map_err(|_| {
-            DecodeError::Other("expert dequant worker pool died (job channel closed)".into())
-        })
-    }
-}
-
-/// Worker main loop: pull jobs off the shared queue until it closes,
-/// dequantize each job's three matrices into its caller-provided buffers,
-/// reply on the job's own channel. NO CUDA anywhere (C4) — plain host
-/// memory + the core `dequantize_row_nvfp4` (C1: reused, never
-/// reimplemented). A job's output depends only on its own inputs (tier
-/// slice + eid) — worker identity and scheduling never touch the
-/// arithmetic, so the pool is deterministic under any job→worker spread.
-fn worker_loop(queue: Arc<Mutex<mpsc::Receiver<DequantJob>>>) {
-    loop {
-        let mut job = {
-            // The lock is held only across `recv`: an idle worker waits ON
-            // the channel (inside the lock); whoever holds the lock drains
-            // the queue. Poison recovery: a panic in dequant/reply happens
-            // OUTSIDE this lock, so `into_inner` is unreachable in practice
-            // — defensive only.
-            let guard = queue.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.recv() {
-                Ok(job) => job,
-                Err(_) => break, // queue closed — pool teardown
-            }
-        };
-        let n = job.per_expert_elems;
-        dequantize_row_nvfp4(&mut job.gate, job.tier.nvfp4(job.bid, job.eid, PROJ_GATE), n);
-        dequantize_row_nvfp4(&mut job.up, job.tier.nvfp4(job.bid, job.eid, PROJ_UP), n);
-        dequantize_row_nvfp4(&mut job.down, job.tier.nvfp4(job.bid, job.eid, PROJ_DOWN), n);
-        // A send error means the caller abandoned the job (it stopped
-        // waiting) — the buffers die with the job; nothing to recover.
-        let _ = job.reply.send((job.gate, job.up, job.down));
-    }
-}
-
-/// Persistent CPU-side dequant worker pool: `min(available_parallelism,
-/// 8)` threads sharing one job queue. Workers dequantize NVFP4 → f32 with
-/// the SAME core dequantize (`dequantize_row_nvfp4` — C1) and NEVER touch
-/// CUDA (C4): every upload stays on the decode thread. Hand-rolled
-/// `std::thread` + `mpsc` only — zero new dependencies.
-pub(crate) struct ExpertWorkers {
-    /// The one job-queue sender. `Option` so [`Drop`] can close the queue
-    /// (a channel closes when its LAST sender drops) before joining.
-    tx: Option<mpsc::Sender<DequantJob>>,
-    handles: Vec<JoinHandle<()>>,
-}
-
-impl ExpertWorkers {
-    pub(crate) fn new() -> Self {
-        let size = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(MAX_DEQUANT_WORKERS);
-        let (tx, rx) = mpsc::channel::<DequantJob>();
-        let queue = Arc::new(Mutex::new(rx));
-        let mut handles = Vec::with_capacity(size);
-        for i in 0..size {
-            let queue = Arc::clone(&queue);
-            handles.push(
-                std::thread::Builder::new()
-                    .name(format!("barellm-dequant-{i}"))
-                    .spawn(move || worker_loop(queue))
-                    .expect("spawn dequant worker"),
-            );
-        }
-        Self { tx: Some(tx), handles }
-    }
-
-    /// Pool size — also the chunk size for todo #70's batched cold-miss
-    /// submissions: in-flight submitted jobs never exceed it (a job's
-    /// output buffers allocate AT SUBMIT time and stay resident until the
-    /// reply is collected). The cap is a policy constant, not a device
-    /// constant (A1).
-    pub(crate) fn pool_size(&self) -> usize {
-        self.handles.len()
-    }
-
-    /// Submit one dequant job: allocate the caller-side output buffers,
-    /// hand the job to the pool, return the handle. The caller MUST have
-    /// verified `tier.is_resident(bid, eid)` — the worker assumes it (the
-    /// tier's slice indexing panics on a violating job, which surfaces as
-    /// a closed reply channel, never as corrupted output).
-    pub(crate) fn submit(
-        &self,
-        tier: Arc<RamExpertTier>,
-        bid: usize,
-        eid: usize,
-        per_expert_elems: usize,
-    ) -> Result<DequantHandle> {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        let job = DequantJob {
-            tier,
-            bid,
-            eid,
-            per_expert_elems,
-            gate: vec![0.0f32; per_expert_elems],
-            up: vec![0.0f32; per_expert_elems],
-            down: vec![0.0f32; per_expert_elems],
-            reply: reply_tx,
-        };
-        self.tx
-            .as_ref()
-            .ok_or_else(|| {
-                DecodeError::Other("expert dequant worker pool died (job channel closed)".into())
-            })?
-            .send(job)
-            .map_err(|_| {
-                DecodeError::Other("expert dequant worker pool died (job channel closed)".into())
-            })?;
-        Ok(DequantHandle { rx: reply_rx })
-    }
-}
-
-impl Drop for ExpertWorkers {
-    fn drop(&mut self) {
-        // Closing the job queue ends every worker (recv → Err → exit);
-        // joining keeps teardown deterministic — a worker mid-job finishes
-        // it first, so no state is torn.
-        self.tx = None;
-        for h in self.handles.drain(..) {
-            let _ = h.join();
-        }
-    }
-}
-
-/// One staged cold miss of a submitted chunk (todo #70): a tier-resident
-/// expert's submitted pool job — with its submit instant, so the display
-/// rate times the job's latency (submit → reply) — or an inline
-/// file-fallback marker. Phase B ([`BarellmExpertProvider::ensure_vram`]'s
-/// install loop) consumes staged items in cold-miss order: collecting job
-/// i while jobs i+1.. dequant in parallel is the upload-vs-compute overlap
-/// the single-stream contract allows (M7: no cross-layer prefetch — the
-/// routing dependency forbids it).
-enum StagedFetch {
-    Job(usize, Instant, DequantHandle),
-    File(usize),
-}
-
-/// Expert weights as VRAM-resident device pointers.
+/// Expert weights as VRAM-resident device pointers — NVFP4-PACKED blobs
+/// (todo #74): each buffer holds the file's packed bytes verbatim (row-major
+/// `[rows][k]` blocks, 36 bytes per 64 elements; the fused forward's
+/// `matvec_packed_nvfp4` kernel derives the row stride from `k` and
+/// dequantizes in registers).
 struct VramExpert {
-    gate: DeviceBuf<f32>,
-    up: DeviceBuf<f32>,
-    down: DeviceBuf<f32>,
+    /// Packed gate blob (`[n_ff][n_embd]` NVFP4).
+    gate: DeviceBuf<u8>,
+    /// Packed up blob (`[n_ff][n_embd]` NVFP4).
+    up: DeviceBuf<u8>,
+    /// Packed down blob (`[n_embd][n_ff]` NVFP4).
+    down: DeviceBuf<u8>,
+    /// Rows of gate/up (`n_ff`).
     n_ff: usize,
+    /// Columns of gate/up / rows of down (`n_embd`).
     n_embd: usize,
 }
 
@@ -403,14 +238,11 @@ pub struct BarellmExpertProvider {
     /// expert tensors) — see [`Self::new`].
     io_expert_bytes: AtomicU64,
 
-    /// Expert RAM tier (todo #69): NVFP4-resident experts served by the
-    /// worker pool on cold misses; `None` = the plan sized 0 tier slots
-    /// (or no tier was attached) — every cold miss keeps today's file path.
+    /// Expert RAM tier (todo #69): NVFP4-resident experts copied VERBATIM
+    /// on cold misses (todo #74 — no CPU dequant); `None` = the plan sized
+    /// 0 tier slots (or no tier was attached) — every cold miss keeps
+    /// today's file-read path.
     tier: Option<Arc<RamExpertTier>>,
-
-    /// Persistent CPU-side dequant worker pool (todo #69, C4: workers
-    /// never touch CUDA — every upload stays on the decode thread).
-    workers: ExpertWorkers,
 }
 
 impl BarellmExpertProvider {
@@ -443,7 +275,6 @@ impl BarellmExpertProvider {
             vram_used_mib: 0,
             io_expert_bytes,
             tier: tier.map(Arc::new),
-            workers: ExpertWorkers::new(),
         }
     }
 
@@ -454,8 +285,11 @@ impl BarellmExpertProvider {
         self.io_expert_bytes.load(Ordering::Relaxed)
     }
 
-    /// Read and dequantize one expert's gate/up/down from .barellm.
-    fn load_expert_cold(&mut self, bid: usize, eid: usize) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+    /// Read one expert's gate/up/down NVFP4 blobs from .barellm — VERBATIM
+    /// packed bytes, no dequantization (todo #74: the VRAM cache installs
+    /// what the file holds; the fused forward dequantizes in registers).
+    /// Returns `(gate, up, down)` byte slices of `per_expert_bytes` each.
+    fn load_expert_cold(&mut self, bid: usize, eid: usize) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
         let n_embd = self.cfg.n_embd;
         let n_ff = self.expert_ffn;
         let n_experts = self.cfg.n_experts;
@@ -526,80 +360,37 @@ impl BarellmExpertProvider {
         self.io_expert_bytes
             .fetch_add((per_expert_bytes * 3) as u64, Ordering::Relaxed);
 
-        // Dequantize to f32.
-        let mut gate_f32 = vec![0.0f32; per_expert_elems];
-        let mut up_f32 = vec![0.0f32; per_expert_elems];
-        let mut down_f32 = vec![0.0f32; per_expert_elems];
-
-        dequantize_row_nvfp4(&mut gate_f32, &gate_nvfp4, per_expert_elems);
-        dequantize_row_nvfp4(&mut up_f32, &up_nvfp4, per_expert_elems);
-        dequantize_row_nvfp4(&mut down_f32, &down_nvfp4, per_expert_elems);
-
-        Ok((gate_f32, up_f32, down_f32))
+        // todo #74: return the packed bytes verbatim — the dequantize step
+        // is gone (design §2.3: the GPU dequantizes in registers).
+        Ok((gate_nvfp4, up_nvfp4, down_nvfp4))
     }
 
-    /// Submit half of the cold-miss routing (todo #70): tier-resident
-    /// `(bid, eid)` → submit a dequant job to the pool, return its handle;
-    /// otherwise `None` — the caller runs the file path inline. The tier
-    /// routing decision lives HERE: the single-expert seam (`fetch_cold`,
-    /// tests) and the batch loop ([`Self::stage_cold_chunk`]) share it, so
-    /// both fetch shapes route identically (C1).
-    fn submit_cold_tier(&self, bid: usize, eid: usize) -> Result<Option<DequantHandle>> {
+    /// Fetch one cold-miss expert's NVFP4 blobs VERBATIM — tier-resident →
+    /// RAM slice copy; otherwise the file read ([`Self::load_expert_cold`]).
+    /// This is the test seam the byte-identity pins run through; production
+    /// `ensure_vram` inlines the same routing (todo #74 retired the
+    /// pool-era `submit_cold_tier` seam that used to share it — the fetch
+    /// is now a few lines, and
+    /// `tier_fetch_is_byte_identical_to_file_read` pins that both sources
+    /// return identical bytes). Task 1 counters keep the disk residual
+    /// interpretable (the tier copy touches no file — G1).
+    #[cfg(test)]
+    fn fetch_cold(&mut self, bid: usize, eid: usize) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
         if let Some(tier) = self.tier.as_ref() {
             if tier.is_resident(bid, eid) {
-                return self
-                    .workers
-                    .submit(Arc::clone(tier), bid, eid, self.expert_ffn * self.cfg.n_embd)
-                    .map(Some);
+                return Ok((
+                    tier.nvfp4(bid, eid, PROJ_GATE).to_vec(),
+                    tier.nvfp4(bid, eid, PROJ_UP).to_vec(),
+                    tier.nvfp4(bid, eid, PROJ_DOWN).to_vec(),
+                ));
             }
-        }
-        Ok(None)
-    }
-
-    /// Fetch one cold-miss expert's dequantized weights — PHASE A of the
-    /// cold-miss fetch (todo #69 restructure; todo #70 lifts the submit
-    /// side of this seam into whole-chunk batches via
-    /// [`Self::stage_cold_chunk`], which shares this seam's routing via
-    /// [`Self::submit_cold_tier`]): tier-resident experts dequant CPU-side
-    /// on the worker pool from RAM; everything else keeps today's
-    /// file-read path (Task 1 counters keep the disk residual
-    /// interpretable — G1). Phase B (upload + LRU insert) stays on the
-    /// decode thread (C4). Production `ensure_vram` batches THROUGH this
-    /// seam's primitives; the serial composition itself is the parity
-    /// reference (tests).
-    #[cfg(test)]
-    fn fetch_cold(&mut self, bid: usize, eid: usize) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
-        if let Some(handle) = self.submit_cold_tier(bid, eid)? {
-            return handle.wait();
         }
         self.load_expert_cold(bid, eid)
     }
 
-    /// PHASE A of the batched cold-miss fetch (todo #70): stage one chunk
-    /// of cold misses — every tier-resident eid's dequant job is submitted
-    /// to the pool AT ONCE (workers dequant in parallel; per-job reply
-    /// channels keep results in submission order), file-fallback eids stay
-    /// inline markers. The caller chunks cold misses by pool size, so
-    /// in-flight submitted jobs (each holding ~12 MiB of caller-side
-    /// buffers from submit until reply collection) never exceed the pool
-    /// size — the staging bound. Returns staged items in cold-miss order;
-    /// phase B ([`Self::ensure_vram`]'s install loop) collects + installs
-    /// them in that order, so the install sequence equals the serial
-    /// per-expert shape's (C1: identical LRU end-state).
-    fn stage_cold_chunk(&mut self, bid: usize, chunk: &[usize]) -> Result<Vec<StagedFetch>> {
-        let mut staged = Vec::with_capacity(chunk.len());
-        for &eid in chunk {
-            let submit = Instant::now();
-            match self.submit_cold_tier(bid, eid)? {
-                Some(handle) => staged.push(StagedFetch::Job(eid, submit, handle)),
-                None => staged.push(StagedFetch::File(eid)),
-            }
-        }
-        Ok(staged)
-    }
-
-    /// Upload expert weights to VRAM.
-    fn upload_expert(&self, gate: &[f32], up: &[f32], down: &[f32]) -> Result<VramExpert> {
+    /// Upload one expert's NVFP4 blobs to VRAM — the packed bytes go up
+    /// VERBATIM (todo #74; the fused forward dequantizes in registers).
+    fn upload_expert(&self, gate: &[u8], up: &[u8], down: &[u8]) -> Result<VramExpert> {
         let n_embd = self.cfg.n_embd;
         let n_ff = self.expert_ffn;
 
@@ -715,7 +506,6 @@ impl BarellmExpertProvider {
         let n_ff = self.expert_ffn;
         let n_embd = self.cfg.n_embd;
         let per_expert_nvfp4_bytes = ((n_ff * n_embd) / 64) * 36; // NVFP4 size per matrix
-        let per_expert_f32_bytes = (n_ff * n_embd * 4) as u64; // f32 size per matrix
 
         // Check for cold misses.
         let mut cold_misses = Vec::new();
@@ -748,94 +538,86 @@ impl BarellmExpertProvider {
         let protect: HashSet<ExpertKey> = ids.iter().map(|&e| (bid, e)).collect();
         self.evict_lru(&protect);
 
-        // Load cold misses with progress reporting. Todo #70: INTRA-LAYER
-        // PIPELINING — phase A (`stage_cold_chunk`) submits each chunk's
-        // tier-resident misses to the pool as ONE batch (workers dequant
-        // in parallel); phase B installs serially from staging in
-        // cold-miss order: collect (or read the file inline), upload,
-        // insert the LRU entry, render — all on THIS thread (C4: every
-        // CUDA call stays on the decode thread). Chunks are pool-sized,
-        // so in-flight submitted jobs never exceed the pool size (the
-        // staging bound: a job's output buffers allocate AT SUBMIT time
-        // and stay resident until the reply is collected). Collecting job
-        // i while jobs i+1.. dequant in parallel is the upload-vs-compute
-        // overlap the single-stream contract allows; M7 forbids
-        // cross-layer prefetch/speculation (routing dependency). Install
-        // order == cold-miss order == the serial shape's order, so the
-        // LRU end-state is unchanged (C1).
-        let pool = self.workers.pool_size();
-        for chunk in cold_misses.chunks(pool) {
-            // Phase A — submit the chunk's tier-resident misses as one
-            // batch; file-fallback eids stay inline markers.
-            let staged = self.stage_cold_chunk(bid, chunk)?;
+        // Install cold misses SERIALLY in cold-miss order (todo #74):
+        // fetch the NVFP4 bytes VERBATIM (tier-resident → RAM slice copy;
+        // else the file read), upload, insert the LRU entry, render — all
+        // on THIS thread. The pre-#74 worker-pool pipelining (todo #69/#70)
+        // parallelized a CPU dequant that no longer exists (design §2.3:
+        // the GPU dequantizes in registers); what remains is fetch +
+        // upload — both memory movement — and M7 forbids cross-layer
+        // prefetch/speculation (routing dependency). Install order ==
+        // cold-miss order, so the LRU end-state is unchanged (C1).
+        for eid in cold_misses {
+            let expert_start = Instant::now();
 
-            // Phase B — install serially from staging, in submission
-            // (== cold-miss) order.
-            for item in staged {
-                let expert_start = Instant::now();
+            // Fetch — tier routing first (the same decision the `fetch_cold`
+            // test seam pins), NVFP4 bytes verbatim from either source. A
+            // tier copy touches no file (the io counter stays put — G1).
+            let tier_hit = match self.tier.as_ref() {
+                Some(t) => t.is_resident(bid, eid),
+                None => false,
+            };
+            let fetch_start = Instant::now();
+            let (gate, up, down) = if tier_hit {
+                let tier = self.tier.as_ref().expect("tier_hit implies a tier");
+                (
+                    tier.nvfp4(bid, eid, PROJ_GATE).to_vec(),
+                    tier.nvfp4(bid, eid, PROJ_UP).to_vec(),
+                    tier.nvfp4(bid, eid, PROJ_DOWN).to_vec(),
+                )
+            } else {
+                self.load_expert_cold(bid, eid)?
+            };
+            let fetch_ms = fetch_start.elapsed().as_secs_f64() * 1000.0;
 
-                // Phase A — fetch (collect): a tier job reports its
-                // latency (submit → reply — ≈ its dequant wall time, since
-                // chunks are pool-sized and their jobs start immediately);
-                // a file fallback times its inline read + dequant.
-                let (eid, gate, up, down, fetch_ms) = match item {
-                    StagedFetch::Job(eid, submit, handle) => {
-                        let (g, u, d) = handle.wait()?;
-                        (eid, g, u, d, submit.elapsed().as_secs_f64() * 1000.0)
-                    }
-                    StagedFetch::File(eid) => {
-                        let fetch_start = Instant::now();
-                        let (g, u, d) = self.load_expert_cold(bid, eid)?;
-                        (eid, g, u, d, fetch_start.elapsed().as_secs_f64() * 1000.0)
-                    }
-                };
+            // Install: time the GPU upload (packed bytes, verbatim).
+            let upload_start = Instant::now();
+            let vram_expert = self.upload_expert(&gate, &up, &down)?;
+            let upload_ms = upload_start.elapsed().as_secs_f64() * 1000.0;
 
-                // Phase B — install: time the GPU upload.
-                let upload_start = Instant::now();
-                let vram_expert = self.upload_expert(&gate, &up, &down)?;
-                let upload_ms = upload_start.elapsed().as_secs_f64() * 1000.0;
+            let key = (bid, eid);
+            self.vram_cache.insert(key, vram_expert);
+            self.lru_order.push_front(key);
+            self.hits_cold += 1;
+            // todo #74: charge the NVFP4 slot size (~1.7 MiB/expert at the
+            // real geometry — the pre-#74 f32 shape charged 12).
+            self.vram_used_mib += (per_expert_nvfp4_bytes as usize * 3) / 1_048_576;
 
-                let key = (bid, eid);
-                self.vram_cache.insert(key, vram_expert);
-                self.lru_order.push_front(key);
-                self.hits_cold += 1;
-                self.vram_used_mib += (per_expert_f32_bytes as usize * 3) / 1_048_576; // +12 MiB per expert
-
-                // Feed-health rates (operator display — format unchanged
-                // from the pre-tier shape; the rates are source-agnostic
-                // bytes/time of the fetch phase, disk-vs-RAM truth lives
-                // in the io-accounting line, which is the G1 signal).
-                // expert_ms is the marginal decode-thread cost (collect +
-                // upload); a batched tier job's dequant ran in parallel.
-                let expert_ms = expert_start.elapsed().as_secs_f64() * 1000.0;
-                let disk_mbs = if fetch_ms > 0.0 {
-                    (per_expert_nvfp4_bytes as f64 * 3.0 / 1_048_576.0) / (fetch_ms / 1000.0)
+            // Feed-health rates (operator display). Post-#74 every column
+            // is NVFP4 bytes/time — the dequant column's f32 bytes are
+            // gone: `disk_mbs` = the file-read rate, `ram_mbs` = the
+            // RAM-tier copy rate (a fetch is one or the other; the idle
+            // column reads 0), `pcie_mbs` = the upload rate. The
+            // io-accounting line stays the G1 signal. expert_ms is the
+            // marginal decode-thread cost (fetch + upload).
+            let expert_ms = expert_start.elapsed().as_secs_f64() * 1000.0;
+            let nvfp4_mib = (per_expert_nvfp4_bytes as f64 * 3.0) / 1_048_576.0;
+            let (disk_mbs, ram_mbs) = if fetch_ms > 0.0 {
+                if tier_hit {
+                    (0.0, nvfp4_mib / (fetch_ms / 1000.0))
                 } else {
-                    0.0
-                };
-                let dequant_mbs = if fetch_ms > 0.0 {
-                    (per_expert_f32_bytes as f64 * 3.0 / 1_048_576.0) / (fetch_ms / 1000.0)
-                } else {
-                    0.0
-                };
-                let pcie_mbs = if upload_ms > 0.0 {
-                    (per_expert_f32_bytes as f64 * 3.0 / 1_048_576.0) / (upload_ms / 1000.0)
-                } else {
-                    0.0
-                };
+                    (nvfp4_mib / (fetch_ms / 1000.0), 0.0)
+                }
+            } else {
+                (0.0, 0.0)
+            };
+            let pcie_mbs = if upload_ms > 0.0 {
+                nvfp4_mib / (upload_ms / 1000.0)
+            } else {
+                0.0
+            };
 
-                Self::render_progress(
-                    self.vram_cache.len(),
-                    self.vram_capacity,
-                    bid,
-                    expert_ms,
-                    disk_mbs,
-                    dequant_mbs,
-                    pcie_mbs,
-                    batch_start.elapsed().as_secs_f64(),
-                    self.vram_used_mib,
-                );
-            }
+            Self::render_progress(
+                self.vram_cache.len(),
+                self.vram_capacity,
+                bid,
+                expert_ms,
+                disk_mbs,
+                ram_mbs,
+                pcie_mbs,
+                batch_start.elapsed().as_secs_f64(),
+                self.vram_used_mib,
+            );
         }
 
         Ok(())
@@ -863,7 +645,7 @@ impl ExpertProvider for BarellmExpertProvider {
             let expert = self.vram_cache.get(&key).ok_or_else(|| {
                 DecodeError::Other(format!("expert {bid}/{eid} missing after ensure_vram"))
             })?;
-            dev_experts[eid] = Some(ExpertDev {
+            dev_experts[eid] = Some(ExpertDev::Packed {
                 gate: expert.gate.as_ptr(),
                 up: expert.up.as_ptr(),
                 down: expert.down.as_ptr(),
@@ -1026,12 +808,6 @@ mod tests {
     // byte-identity pin reuse the SAME core dequantize (C1 — never
     // reimplemented). GPU-free by design: file IO + CPU dequant + threads.
 
-    /// f32 bit-pattern view — the byte-for-byte comparison vehicle (a
-    /// faithful dequant must match BITS, not just values).
-    fn bits(v: &[f32]) -> Vec<u32> {
-        v.iter().map(|f| f.to_bits()).collect()
-    }
-
     /// Write a synthetic expert file: the three fused NVFP4 tensors
     /// (`blk.0.ffn_{gate,up,down}_exps.weight`), each n_experts contiguous
     /// per-expert blobs of `(n_ff*n_embd/64)*36` bytes, bytes det_f32s-
@@ -1065,15 +841,16 @@ mod tests {
         (tensor_info, per_bytes)
     }
 
-    /// The brief's Step-1 pin: for EVERY eid of a small synthetic model,
-    /// `tier_dequant(bid,eid) == file_dequant(bid,eid)` byte-for-byte — the
-    /// tier path (workers dequantizing the tier's NVFP4 slices through the
-    /// production `fetch_cold` wiring) vs today's file path
-    /// (`load_expert_cold`). Both dequantize via the core
-    /// `dequantize_row_nvfp4` (C1 reuse — the ONLY difference is the NVFP4
-    /// source), so the outputs must match to the bit.
+    /// The brief's Step-1 pin, todo #74 shape: for EVERY eid of a small
+    /// synthetic model, the tier fetch (`fetch_cold` — tier-resident →
+    /// slice copy) and the file path (`load_expert_cold` — verbatim NVFP4
+    /// read) return BYTE-IDENTICAL packed blobs: the VRAM cache installs
+    /// the file's NVFP4 bytes unchanged from either source (C1 — the
+    /// source is the only difference). Pre-#74 this pinned dequant-output
+    /// identity; the CPU dequant itself is gone (design §2.3 — the GPU
+    /// dequantizes in registers), so the pin moves to the bytes.
     #[test]
-    fn tier_dequant_is_byte_identical_to_file_dequant() {
+    fn tier_fetch_is_byte_identical_to_file_read() {
         let n_experts = 4usize;
         let n_ff = 64usize;
         let n_embd = 128usize;
@@ -1102,95 +879,14 @@ mod tests {
         );
 
         for eid in 0..n_experts {
-            // File path (today's): read + dequant via load_expert_cold.
-            let (fg, fu, fd) = provider.load_expert_cold(0, eid).expect("file cold load");
-            // Tier path: the production fetch wiring (tier lookup → worker
-            // submit → wait) — fetch_cold must route the resident expert to
-            // the RAM tier, not the file.
+            // File path: verbatim NVFP4 read via load_expert_cold.
+            let (fg, fu, fd) = provider.load_expert_cold(0, eid).expect("file cold read");
+            // Tier path: the production fetch wiring — fetch_cold must
+            // route the resident expert to the RAM tier, not the file.
             let (tg, tu, td) = provider.fetch_cold(0, eid).expect("tier fetch");
-            assert_eq!(bits(&fg), bits(&tg), "gate eid {eid} diverged");
-            assert_eq!(bits(&fu), bits(&tu), "up eid {eid} diverged");
-            assert_eq!(bits(&fd), bits(&td), "down eid {eid} diverged");
-        }
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    /// Worker-pool determinism (resolution #7): N jobs in → N identical
-    /// buffers out. Every job's output depends only on its own inputs
-    /// (tier slice + eid) — worker identity and scheduling never touch the
-    /// arithmetic; results return on per-job channels (no reordering). Pins:
-    /// (1) batch-submitted jobs (the Task 7 shape) all complete, in
-    /// submission order; (2) each buffer == direct `dequantize_row_nvfp4`
-    /// of the tier's slice; (3) repeat jobs for the same eid produce
-    /// identical buffers; (4) a SECOND pool produces identical buffers.
-    #[test]
-    fn worker_pool_n_jobs_in_n_identical_buffers_out() {
-        let n_experts = 4usize;
-        let n_ff = 64usize;
-        let n_embd = 128usize;
-        let per_elems = n_ff * n_embd;
-        let path = std::env::temp_dir().join(format!(
-            "barellm_tier_workers_{}.barellm",
-            std::process::id()
-        ));
-        let (tensor_info, _) = write_tier_file(&path, n_experts, n_ff, n_embd);
-        let mut file = File::open(&path).expect("open tier workers file");
-        let tier = Arc::new(
-            RamExpertTier::load(&mut file, &tensor_info, &io_test_cfg(n_experts, n_embd), n_ff, n_experts)
-                .expect("full tier load"),
-        );
-
-        let n_jobs = 16;
-        let run = |workers: &ExpertWorkers| -> Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> {
-            // Submit ALL jobs before collecting any result — jobs are in
-            // flight concurrently (any worker may take any job).
-            let handles: Vec<_> = (0..n_jobs)
-                .map(|i| {
-                    workers
-                        .submit(Arc::clone(&tier), 0, i % n_experts, per_elems)
-                        .expect("submit job")
-                })
-                .collect();
-            // Collect in SUBMISSION order — job i's buffers arrive on job
-            // i's handle (no reordering).
-            handles
-                .into_iter()
-                .map(|h| h.wait().expect("job result"))
-                .collect()
-        };
-
-        let workers_a = ExpertWorkers::new();
-        let run1 = run(&workers_a);
-        // (1) N jobs in → N buffers out.
-        assert_eq!(run1.len(), n_jobs);
-        // (2) every buffer == direct dequant of the tier's NVFP4 slice.
-        for (i, (g, u, d)) in run1.iter().enumerate() {
-            let eid = i % n_experts;
-            let mut g2 = vec![0.0f32; per_elems];
-            let mut u2 = vec![0.0f32; per_elems];
-            let mut d2 = vec![0.0f32; per_elems];
-            dequantize_row_nvfp4(&mut g2, tier.nvfp4(0, eid, 0), per_elems);
-            dequantize_row_nvfp4(&mut u2, tier.nvfp4(0, eid, 1), per_elems);
-            dequantize_row_nvfp4(&mut d2, tier.nvfp4(0, eid, 2), per_elems);
-            assert_eq!(bits(g), bits(&g2), "job {i} gate");
-            assert_eq!(bits(u), bits(&u2), "job {i} up");
-            assert_eq!(bits(d), bits(&d2), "job {i} down");
-        }
-        // (3) repeat jobs for the same eid → identical buffers.
-        for i in 0..n_jobs {
-            let eid = i % n_experts;
-            assert_eq!(bits(&run1[i].0), bits(&run1[eid].0), "job {i} gate repeat");
-            assert_eq!(bits(&run1[i].1), bits(&run1[eid].1), "job {i} up repeat");
-            assert_eq!(bits(&run1[i].2), bits(&run1[eid].2), "job {i} down repeat");
-        }
-        // (4) a second pool (fresh threads, fresh scheduling) → identical.
-        let workers_b = ExpertWorkers::new();
-        let run2 = run(&workers_b);
-        for i in 0..n_jobs {
-            assert_eq!(bits(&run1[i].0), bits(&run2[i].0), "pool B job {i} gate");
-            assert_eq!(bits(&run1[i].1), bits(&run2[i].1), "pool B job {i} up");
-            assert_eq!(bits(&run1[i].2), bits(&run2[i].2), "pool B job {i} down");
+            assert_eq!(fg, tg, "gate eid {eid} diverged");
+            assert_eq!(fu, tu, "up eid {eid} diverged");
+            assert_eq!(fd, td, "down eid {eid} diverged");
         }
 
         let _ = std::fs::remove_file(&path);
@@ -1259,12 +955,13 @@ mod tests {
             "the file fallback must attribute its reads"
         );
         // The fallback output is still byte-identical to the direct file
-        // path (fetch_cold must not alter the remainder's arithmetic).
-        let (fg, fu, fd) = provider.load_expert_cold(0, 3).expect("direct file load");
+        // path (fetch_cold must not alter the remainder's bytes — todo
+        // #74: packed blobs, verbatim).
+        let (fg, fu, fd) = provider.load_expert_cold(0, 3).expect("direct file read");
         let (tg, tu, td) = provider.fetch_cold(0, 3).expect("fetch fallback");
-        assert_eq!(bits(&fg), bits(&tg), "fallback gate");
-        assert_eq!(bits(&fu), bits(&tu), "fallback up");
-        assert_eq!(bits(&fd), bits(&td), "fallback down");
+        assert_eq!(fg, tg, "fallback gate");
+        assert_eq!(fu, tu, "fallback up");
+        assert_eq!(fd, td, "fallback down");
         // Out-of-range eid: validation still fires through the fallback.
         assert!(provider.fetch_cold(0, n_experts).is_err());
 
@@ -1314,309 +1011,80 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Pool sizing (resolution #12): `available_parallelism()` capped at
-    /// the policy constant 8 — never a device constant (A1).
+    /// todo #74: the VRAM cache installs NVFP4 slots — ensure_vram uploads
+    /// the file's packed bytes verbatim (no CPU dequant anywhere on the
+    /// path), the LRU order follows the cold-miss sequence, the MiB counter
+    /// charges the NVFP4 size (~1.7 MiB/expert at the real geometry — the
+    /// pre-#74 f32 shape charged 12), and moe_ready hands back
+    /// ExpertDev::Packed. gpu-gated: skips without a usable device.
     #[test]
-    fn expert_worker_pool_size_is_capped_at_eight() {
-        let workers = ExpertWorkers::new();
-        let size = workers.pool_size();
-        assert!((1..=8).contains(&size), "pool size {size} outside 1..=8");
-    }
+    fn ensure_vram_uploads_nvfp4_slots_and_keeps_lru_order() {
+        if crate::Cuda::init().is_err() {
+            eprintln!("ensure_vram nvfp4 test skipped (no CUDA device)");
+            return;
+        }
+        let n_experts = 4usize;
+        let n_ff = 512usize;
+        let n_embd = 2048usize;
+        let per_bytes = ((n_ff * n_embd) / 64) * 36; // 589,824 per matrix
+        let path = std::env::temp_dir().join(format!(
+            "barellm_vram_nvfp4_{}.barellm",
+            std::process::id()
+        ));
+        let (tensor_info, _) = write_tier_file(&path, n_experts, n_ff, n_embd);
 
-    // -- todo #70: intra-layer expert pipelining ------------------------------
-    //
-    // Resolution #8's core pin: pipelined (todo #70's chunked batch submit)
-    // vs serial (today's per-expert `fetch_cold`) fetch of the SAME routing
-    // sequence must produce identical MoE outputs AND an identical LRU
-    // install sequence. CPU-comparable by design (resolution #2): phase A
-    // (stage + collect) is pure CPU; the (CUDA) phase-B upload is not
-    // exercised here. The LRU end-state identity follows from the pinned
-    // install sequence: phase B's bookkeeping (evict → per-expert insert +
-    // promote + counters) is unchanged code — a deterministic function of
-    // (initial state, cold-miss sequence, staged sequence). Identical
-    // sequence + identical staged buffers ⇒ identical LRU end-state
-    // (eviction order/outcome) and identical MoE outputs.
+        // FULL tier + cache capacity 4: every cold miss is a tier copy,
+        // every slot fits.
+        let tier = RamExpertTier::load(
+            &mut File::open(&path).expect("open vram nvfp4 file"),
+            &tensor_info,
+            &io_test_cfg(n_experts, n_embd),
+            n_ff,
+            n_experts,
+        )
+        .expect("full tier load");
+        let mut provider = BarellmExpertProvider::new(
+            File::open(&path).expect("open vram nvfp4 file (provider)"),
+            tensor_info,
+            io_test_cfg(n_experts, n_embd),
+            4,
+            n_ff,
+            Some(tier),
+        );
 
-    /// The pipelined side of a todo #70 parity scenario: mirror
-    /// `ensure_vram`'s phase A over `batch` — chunk by pool size (the
-    /// in-flight staging bound: job output buffers allocate at submit time
-    /// and stay resident until collected), stage each chunk as ONE
-    /// submission batch, collect in cold-miss order (file fallbacks read
-    /// inline). Returns staged triples in install order. Mirrors the
-    /// production collect half without the upload — CPU-comparable
-    /// (resolution #2).
-    fn pipelined_fetch(
-        provider: &mut BarellmExpertProvider,
-        batch: &[usize],
-    ) -> Vec<(usize, Vec<f32>, Vec<f32>, Vec<f32>)> {
-        let pool = provider.workers.pool_size();
-        let mut out = Vec::with_capacity(batch.len());
-        for chunk in batch.chunks(pool) {
-            let staged = provider.stage_cold_chunk(0, chunk).expect("stage chunk");
-            for item in staged {
-                match item {
-                    StagedFetch::Job(eid, _, handle) => {
-                        let (g, u, d) = handle.wait().expect("pipelined job");
-                        out.push((eid, g, u, d));
-                    }
-                    StagedFetch::File(eid) => {
-                        let (g, u, d) = provider.load_expert_cold(0, eid).expect("file fallback");
-                        out.push((eid, g, u, d));
+        provider.ensure_vram(0, &[0, 1, 2, 3]).expect("ensure_vram");
+
+        // LRU: front = most recent → the cold-miss order reversed.
+        let order: Vec<_> = provider.lru_order.iter().copied().collect();
+        assert_eq!(order, vec![(0, 3), (0, 2), (0, 1), (0, 0)]);
+        // MiB counter: 4 × floor(3 × per_bytes / 1 MiB) = 4 × 1 MiB
+        // (1,769,472 B/expert — the pre-#74 f32 shape charged 12).
+        assert_eq!(provider.vram_used_mib, 4);
+        // Each slot holds the file's packed bytes verbatim.
+        for eid in 0..n_experts {
+            let v = provider.vram_cache.get(&(0, eid)).expect("resident");
+            assert_eq!(v.gate.len(), per_bytes, "gate blob eid {eid}");
+            assert_eq!(v.up.len(), per_bytes, "up blob eid {eid}");
+            assert_eq!(v.down.len(), per_bytes, "down blob eid {eid}");
+        }
+        // moe_ready → the packed variant, dimensions carried.
+        match provider.moe_ready(0, &[0, 1, 2, 3]).expect("moe_ready") {
+            MoEReady::Dev(devs) => {
+                for eid in 0..n_experts {
+                    match devs[eid] {
+                        Some(ExpertDev::Packed {
+                            n_ff: pf,
+                            n_embd: pe,
+                            ..
+                        }) => {
+                            assert_eq!((pf, pe), (n_ff, n_embd), "eid {eid} dims");
+                        }
+                        other => panic!("eid {eid}: expected Packed, got {other:?}"),
                     }
                 }
             }
+            other => panic!("expected Dev, got {other:?}"),
         }
-        out
-    }
-
-    /// The serial side: today's shape — one `fetch_cold` per cold miss
-    /// (tier-resident → pool submit+wait; remainder → file read).
-    fn serial_fetch(
-        provider: &mut BarellmExpertProvider,
-        batch: &[usize],
-    ) -> Vec<(usize, Vec<f32>, Vec<f32>, Vec<f32>)> {
-        batch
-            .iter()
-            .map(|&eid| {
-                let (g, u, d) = provider.fetch_cold(0, eid).expect("serial fetch");
-                (eid, g, u, d)
-            })
-            .collect()
-    }
-
-    /// Literal "identical MoE outputs" (resolution #8): run the CPU golden
-    /// `moe_forward` (barellm-core) over one path's staged weights — same
-    /// input x, same routing ids/weights both sides. Table slots for eids
-    /// outside `ids` are never read (moe_forward indexes by id), so the
-    /// placeholder is inert.
-    fn moe_output(
-        staged: &[(usize, Vec<f32>, Vec<f32>, Vec<f32>)],
-        x: &[f32],
-        ids: &[usize],
-        weights: &[f32],
-        n_experts: usize,
-    ) -> Vec<f32> {
-        let empty: &[f32] = &[];
-        let mut gate: Vec<&[f32]> = vec![empty; n_experts];
-        let mut up: Vec<&[f32]> = vec![empty; n_experts];
-        let mut down: Vec<&[f32]> = vec![empty; n_experts];
-        for (eid, g, u, d) in staged {
-            gate[*eid] = g;
-            up[*eid] = u;
-            down[*eid] = d;
-        }
-        let mut out = vec![0.0f32; x.len()];
-        barellm_core::ops::moe::moe_forward(&mut out, x, &gate, &up, &down, ids, weights, None);
-        out
-    }
-
-    /// Assert the two paths staged the same sequence: same length, same
-    /// eid per position (== the cold-miss sequence — the input to phase
-    /// B's unchanged LRU bookkeeping), byte-identical buffers per
-    /// position.
-    fn assert_same_staged(p: &[(usize, Vec<f32>, Vec<f32>, Vec<f32>)], s: &[(usize, Vec<f32>, Vec<f32>, Vec<f32>)], batch: &[usize]) {
-        assert_eq!(p.len(), batch.len(), "pipelined staged count");
-        assert_eq!(s.len(), batch.len(), "serial staged count");
-        for i in 0..batch.len() {
-            assert_eq!(p[i].0, batch[i], "pipelined install order pos {i}");
-            assert_eq!(s[i].0, batch[i], "serial install order pos {i}");
-            assert_eq!(bits(&p[i].1), bits(&s[i].1), "gate pos {i}");
-            assert_eq!(bits(&p[i].2), bits(&s[i].2), "up pos {i}");
-            assert_eq!(bits(&p[i].3), bits(&s[i].3), "down pos {i}");
-        }
-    }
-
-    /// Resolution #8 core pin (full tier): a 16-expert batch — longer than
-    /// the pool cap (8), so chunked on ANY machine — routed through the
-    /// pipelined chunked fetch vs the serial per-expert fetch: identical
-    /// staged buffers per position, identical install order (== the
-    /// cold-miss sequence phase B's LRU bookkeeping consumes), identical
-    /// CPU MoE outputs, identical IO counters (a tier hit reads no file).
-    #[test]
-    fn pipelined_batch_fetch_matches_serial_full_tier() {
-        use barellm_core::test_helpers::det_f32s;
-        let n_experts = 16usize;
-        let n_ff = 64usize;
-        let n_embd = 128usize;
-        let path = std::env::temp_dir().join(format!(
-            "barellm_pipe_full_{}.barellm",
-            std::process::id()
-        ));
-        let (tensor_info, _per_bytes) = write_tier_file(&path, n_experts, n_ff, n_embd);
-
-        // FULL tier: every expert resident → every cold miss is a pool job.
-        // Both providers load their own tier from the same file.
-        let make = || {
-            let t = RamExpertTier::load(
-                &mut File::open(&path).expect("open pipe full file"),
-                &tensor_info,
-                &io_test_cfg(n_experts, n_embd),
-                n_ff,
-                n_experts,
-            )
-            .expect("full tier");
-            BarellmExpertProvider::new(
-                File::open(&path).expect("open pipe full file (provider)"),
-                tensor_info.clone(),
-                io_test_cfg(n_experts, n_embd),
-                8,
-                n_ff,
-                Some(t),
-            )
-        };
-        let mut provider_p = make();
-        let mut provider_s = make();
-
-        // Reversed batch (≠ submission-order assumption), longer than the
-        // pool cap (8) → chunked on any machine.
-        let batch: Vec<usize> = (0..n_experts).rev().collect();
-
-        let io_p = provider_p.io_expert_bytes();
-        let io_s = provider_s.io_expert_bytes();
-        let p = pipelined_fetch(&mut provider_p, &batch);
-        let s = serial_fetch(&mut provider_s, &batch);
-
-        assert_same_staged(&p, &s, &batch);
-
-        // Literal MoE output identity (CPU golden over both sides' weights).
-        let x = det_f32s(n_embd, 0xF00D_B00D);
-        let ids = &batch[..8];
-        let weights = det_f32s(ids.len(), 0xE11CE);
-        assert_eq!(
-            bits(&moe_output(&p, &x, ids, &weights, n_experts)),
-            bits(&moe_output(&s, &x, ids, &weights, n_experts)),
-            "MoE outputs diverged"
-        );
-
-        // IO attribution: a full tier reads no file during fetch — neither
-        // shape moves the counter past startup attribution.
-        assert_eq!(provider_p.io_expert_bytes(), io_p, "pipelined tier hit moved IO");
-        assert_eq!(provider_s.io_expert_bytes(), io_s, "serial tier hit moved IO");
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    /// Resolution #8 core pin (partial tier — the mixed batch): eids
-    /// interleaving tier-resident and file-fallback fetch through BOTH
-    /// shapes must produce identical staged buffers in identical order —
-    /// the order across inline file reads and pooled jobs follows the
-    /// cold-miss sequence — plus identical IO attribution (each fallback
-    /// moves the counter by exactly 3 × per_bytes, in both shapes).
-    #[test]
-    fn pipelined_batch_fetch_mixed_tier_and_file_matches_serial() {
-        use barellm_core::test_helpers::det_f32s;
-        let n_experts = 16usize;
-        let n_ff = 64usize;
-        let n_embd = 128usize;
-        let per_elems = n_ff * n_embd;
-        let per_bytes = (per_elems / 64) * 36;
-        let path = std::env::temp_dir().join(format!(
-            "barellm_pipe_mixed_{}.barellm",
-            std::process::id()
-        ));
-        let (tensor_info, _pb) = write_tier_file(&path, n_experts, n_ff, n_embd);
-
-        // Tier slots = 8 of 16 → bid-major prefix: eids 0..7 resident.
-        let make = || {
-            let t = RamExpertTier::load(
-                &mut File::open(&path).expect("open pipe mixed file"),
-                &tensor_info,
-                &io_test_cfg(n_experts, n_embd),
-                n_ff,
-                8,
-            )
-            .expect("partial tier");
-            BarellmExpertProvider::new(
-                File::open(&path).expect("open pipe mixed file (provider)"),
-                tensor_info.clone(),
-                io_test_cfg(n_experts, n_embd),
-                8,
-                n_ff,
-                Some(t),
-            )
-        };
-        let mut provider_p = make();
-        let mut provider_s = make();
-
-        // Interleaved resident/fallback eids, spread across chunks.
-        let batch = vec![9, 2, 12, 0, 15, 5, 10, 7, 1, 13, 3, 11, 6, 14, 4, 8];
-
-        let io_p0 = provider_p.io_expert_bytes();
-        let io_s0 = provider_s.io_expert_bytes();
-        let p = pipelined_fetch(&mut provider_p, &batch);
-        let s = serial_fetch(&mut provider_s, &batch);
-
-        assert_same_staged(&p, &s, &batch);
-
-        // IO attribution identity: both shapes read the file for exactly
-        // the fallback eids (8 of 16) — same delta, same bytes.
-        let fallbacks = batch.iter().filter(|&&e| e >= 8).count();
-        assert_eq!(fallbacks, 8);
-        assert_eq!(
-            provider_p.io_expert_bytes() - io_p0,
-            (fallbacks * per_bytes * 3) as u64,
-            "pipelined fallback attribution"
-        );
-        assert_eq!(
-            provider_s.io_expert_bytes() - io_s0,
-            (fallbacks * per_bytes * 3) as u64,
-            "serial fallback attribution"
-        );
-
-        // Literal MoE output identity (CPU golden over both sides' weights).
-        let x = det_f32s(n_embd, 0xF00D_B00D);
-        let ids = &batch[..8];
-        let weights = det_f32s(ids.len(), 0xE11CE);
-        assert_eq!(
-            bits(&moe_output(&p, &x, ids, &weights, n_experts)),
-            bits(&moe_output(&s, &x, ids, &weights, n_experts)),
-            "MoE outputs diverged"
-        );
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    /// Fetch-level duplicate preservation: a batch with repeated ids stages
-    /// one entry per occurrence in cold-miss order (no dedup) — the serial
-    /// shape's behavior the restructure must not change (ensure_vram's
-    /// cold-miss scan pushes one entry per occurrence; phase B is
-    /// untouched).
-    #[test]
-    fn pipelined_batch_fetch_preserves_duplicate_ids() {
-        let n_experts = 4usize;
-        let n_ff = 64usize;
-        let n_embd = 128usize;
-        let path = std::env::temp_dir().join(format!(
-            "barellm_pipe_dup_{}.barellm",
-            std::process::id()
-        ));
-        let (tensor_info, _per_bytes) = write_tier_file(&path, n_experts, n_ff, n_embd);
-
-        let make = || {
-            let t = RamExpertTier::load(
-                &mut File::open(&path).expect("open pipe dup file"),
-                &tensor_info,
-                &io_test_cfg(n_experts, n_embd),
-                n_ff,
-                n_experts,
-            )
-            .expect("full tier");
-            BarellmExpertProvider::new(
-                File::open(&path).expect("open pipe dup file (provider)"),
-                tensor_info.clone(),
-                io_test_cfg(n_experts, n_embd),
-                8,
-                n_ff,
-                Some(t),
-            )
-        };
-        let mut provider_p = make();
-        let mut provider_s = make();
-
-        let batch = vec![2, 2, 0, 2, 3];
-        let p = pipelined_fetch(&mut provider_p, &batch);
-        let s = serial_fetch(&mut provider_s, &batch);
-        assert_same_staged(&p, &s, &batch);
 
         let _ = std::fs::remove_file(&path);
     }

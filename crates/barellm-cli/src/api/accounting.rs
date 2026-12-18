@@ -10,7 +10,7 @@
 //! | `top_host_bytes` | 4 × the five `TopWeights` f32 buffers (charged in every placement arm) |
 //! | `trunk_vram_bytes` | `resident_vram_bytes` — the GPU-consumed trunk subset + top logits/hc mixes |
 //! | `ngram_bytes` | PLE rows struct: `row_count × row_bytes` (BF16) |
-//! | `expert_bytes` | `expert_f32_bytes(n_ff_expert, n_embd)` — the VRAM cache's format |
+//! | `expert_bytes` | `expert_nvfp4_bytes(n_ff_expert, n_embd)` — the VRAM cache's format (NVFP4 since todo #74) |
 //! | `ram_expert_bytes` | the RAM tier's NVFP4 format: `3 × (n_ff·n_embd / 64) × 36` |
 //! | `expert_count` | `trunk_layers × n_experts` |
 //! | `experts_per_token` | `trunk_layers × top_k` |
@@ -18,11 +18,12 @@
 //! | `context_limit` | `cfg.context_length` |
 //!
 //! The sizing side ([`size_run`] in `api::core`) consumes the result;
-//! Task 11 flips `expert_bytes` to the NVFP4 resident format.
+//! todo #74 flipped `expert_bytes` to the NVFP4 resident format (the same
+//! helper as `ram_expert_bytes` — both tiers store packed blobs now), so
+//! the planner's VRAM slot count grows ~7× at the Qwen4 geometry.
 
 use barellm_core::model::budget::{
-    estimate_trunk_bytes, expert_f32_bytes, kv_bytes_per_token, ngram_resident_bytes,
-    resident_vram_bytes, Workload,
+    estimate_trunk_bytes, kv_bytes_per_token, ngram_resident_bytes, resident_vram_bytes, Workload,
 };
 use barellm_core::model::loader::PleRowSource;
 use barellm_core::quant::nvfp4::{NVFP4_BLOCK_BYTES, NVFP4_BLOCK_ELEMS};
@@ -76,8 +77,11 @@ pub(crate) fn build_workload(model: &BarellmLoadedModel) -> Workload {
                 + top.out_hc_down.len()) as u64,
         trunk_vram_bytes: resident_vram_bytes(cfg, top),
         ngram_bytes,
-        // The VRAM cache's f32 format; Task 11 flips this to NVFP4.
-        expert_bytes: expert_f32_bytes(cfg.n_ff_expert, cfg.n_embd),
+        // todo #74: the VRAM cache's format IS NVFP4 now — the provider
+        // installs packed blobs and the fused forward dequantizes in
+        // registers, so the planner charges the packed per-expert size
+        // (slot count grows ~7× vs the f32 era at the Qwen4 geometry).
+        expert_bytes: expert_nvfp4_bytes(cfg.n_ff_expert, cfg.n_embd),
         ram_expert_bytes: expert_nvfp4_bytes(cfg.n_ff_expert, cfg.n_embd),
         expert_count: (cfg.trunk_layers * cfg.n_experts) as u64,
         experts_per_token: (cfg.trunk_layers * cfg.top_k) as u64,
@@ -193,7 +197,11 @@ mod tests {
             );
             assert_eq!(w.trunk_vram_bytes, resident_vram_bytes(cfg, &model.top));
             assert_eq!(w.top_host_bytes, 0); // default (empty) top buffers
-            assert_eq!(w.expert_bytes, expert_f32_bytes(cfg.n_ff_expert, cfg.n_embd));
+            // todo #74: the VRAM cache's format IS the NVFP4 one now —
+            // `expert_bytes` and `ram_expert_bytes` derive from the same
+            // helper (the formats coincide; the fields stay separate per
+            // the planner's two-tier accounting).
+            assert_eq!(w.expert_bytes, expert_nvfp4_bytes(cfg.n_ff_expert, cfg.n_embd));
             assert_eq!(
                 w.ram_expert_bytes,
                 expert_nvfp4_bytes(cfg.n_ff_expert, cfg.n_embd)
@@ -252,5 +260,87 @@ mod tests {
     fn per_expert_byte_goldens() {
         assert_eq!(expert_f32_bytes(512, 2048), 12_582_912);
         assert_eq!(expert_nvfp4_bytes(512, 2048), 1_769_472);
+    }
+
+    /// todo #74 format switch, end to end: (a) the REAL derivation —
+    /// `build_workload` on a synthetic model — emits the NVFP4 per-expert
+    /// size for `expert_bytes` (the VRAM cache stores packed blobs; the
+    /// f32 era is over), and (b) the planner's response: the same machine
+    /// and workload with only `expert_bytes` changed format grow the VRAM
+    /// slot count ~7× (12,582,912 → 1,769,472 B/slot at the Qwen4
+    /// geometry), while the RAM tier side is untouched. Slot counts are
+    /// GENERATED values (run, not hand-computed): usable VRAM = 14 GiB
+    /// (reserve 0, trunk/ngram 0 — the planner charges nothing before the
+    /// expert cache), slots = floor(usable / expert_bytes) capped by
+    /// expert_count.
+    #[test]
+    fn expert_bytes_switch_grows_plan_vram_slots() {
+        use barellm_core::model::budget::{plan, Consumer, MachineSample, NVME_SLOW_BPS, PlanInput};
+
+        // (a) The real derivation switched format.
+        let model = synthetic_model(
+            accounting_cfg(2, 64),
+            accounting_ple(),
+            None,
+            TopWeights::default(),
+        );
+        let w = build_workload(&model);
+        let cfg = &model.config;
+        assert_eq!(w.expert_bytes, expert_nvfp4_bytes(cfg.n_ff_expert, cfg.n_embd));
+        assert_ne!(
+            w.expert_bytes,
+            expert_f32_bytes(cfg.n_ff_expert, cfg.n_embd),
+            "the f32 format must be gone"
+        );
+
+        // (b) The planner's response to the switch: Qwen4-geometry slot
+        //     sizes on a dev-box-like sample, f32 vs NVFP4.
+        let machine = MachineSample {
+            total_vram_bytes: 16 << 30,
+            free_vram_bytes: 14 << 30,
+            total_ram_bytes: 64 << 30,
+            available_ram_bytes: 48 << 30,
+            nvme_bytes_per_sec: NVME_SLOW_BPS,
+        };
+        let run = |expert_bytes: u64| {
+            plan(&PlanInput {
+                consumer: Consumer::Gpu,
+                machine: &machine,
+                workload: &Workload {
+                    trunk_bytes: 0,
+                    top_host_bytes: 0,
+                    trunk_vram_bytes: 0,
+                    ngram_bytes: 0,
+                    expert_bytes,
+                    ram_expert_bytes: expert_nvfp4_bytes(512, 2048),
+                    expert_count: 10_240, // 40 trunk layers × 256 experts
+                    experts_per_token: 320,
+                    bytes_per_context_token: 47_400,
+                    context_limit: 1_048_576,
+                },
+                reserve_vram_bytes: 0,
+                ram_expert_slots_override: None,
+            })
+            .expect("floor passes")
+        };
+        let plan_f32 = run(expert_f32_bytes(512, 2048));
+        let plan_nvfp4 = run(expert_nvfp4_bytes(512, 2048));
+
+        // GENERATED pins (floor(14 GiB / bytes-per-slot), uncapped at this
+        // geometry): the NVFP4 cache fits ~7.1× more slots on the same VRAM.
+        assert_eq!(plan_f32.vram_expert_slots, 1194);
+        assert_eq!(plan_nvfp4.vram_expert_slots, 8495);
+        assert!(
+            plan_nvfp4.vram_expert_slots > plan_f32.vram_expert_slots * 6,
+            "expected ~7× growth: {} vs {}",
+            plan_nvfp4.vram_expert_slots,
+            plan_f32.vram_expert_slots
+        );
+        // The RAM tier side is untouched by the switch (its format was
+        // already NVFP4 — todo #69).
+        assert_eq!(
+            plan_f32.ram_expert_slots, plan_nvfp4.ram_expert_slots,
+            "the switch must not move the RAM tier"
+        );
     }
 }

@@ -98,7 +98,11 @@ pub enum MoEReady<'a> {
     /// Host slices indexed by expert id. The decode function uploads them.
     Host(BlockExperts<'a>),
     /// Device pointers indexed by expert id. The decode function reads them
-    /// in place.
+    /// in place. Since todo #74 the VRAM cache holds NVFP4-packed blobs
+    /// (`ExpertDev::Packed` — the fused forward dequantizes in registers);
+    /// `ExpertDev::F32` remains the pre-#74 shape, kept as the parity
+    /// reference. `moe_forward_gpu_dev` dispatches per slot, so the branch
+    /// here is format-agnostic either way.
     Dev(Vec<Option<crate::moe_forward::ExpertDev>>),
 }
 
@@ -114,10 +118,11 @@ pub trait ExpertProvider {
     fn experts(&mut self, bid: usize, ids: &[usize]) -> Result<BlockExperts<'_>>;
 
     /// MoE input for one token, either host slices or **VRAM-resident device
-    /// pointers** (n_ff/n_embd carried). Default defers to [`experts`] (host
-    /// slices); the VRAM-resident provider overrides it to hand back device
-    /// pointers kept on the GPU across tokens (only the activation shuttles).
-    /// `decode_token_gpu` branches on the variant.
+    /// pointers** (n_ff/n_embd carried; NVFP4-packed since todo #74 — the
+    /// fused forward dequantizes in registers). Default defers to [`experts`]
+    /// (host slices); the VRAM-resident provider overrides it to hand back
+    /// device pointers kept on the GPU across tokens (only the activation
+    /// shuttles). `decode_token_gpu` branches on the variant.
     fn moe_ready(&mut self, bid: usize, ids: &[usize]) -> Result<MoEReady<'_>> {
         Ok(MoEReady::Host(self.experts(bid, ids)?))
     }

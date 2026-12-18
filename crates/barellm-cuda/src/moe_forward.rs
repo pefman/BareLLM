@@ -42,6 +42,18 @@
 //! sigmoid Tier 2). The routed path stays independently parity-testable
 //! against `moe_forward`'s routed part.
 //!
+//! ## Packed VRAM cache (todo #74)
+//! The VRAM expert cache stores NVFP4-PACKED blobs, not dequantized f32
+//! (~7× denser: 1,769,472 vs 12,582,912 B/slot at the Qwen4 geometry). The
+//! fused core picks the matvec kernel per slot from each
+//! [`ExpertDev`](ExpertDev) variant: `F32` slots run `matvec_f32`, `Packed`
+//! slots run `matvec_packed_nvfp4` (task 10's bit-exact in-register-dequant
+//! primitive). The op order around the matmuls is UNCHANGED (same x
+//! staging, same SwiGLU, same j-serial accumulation, one D2H sync), so the
+//! packed path is bit-exact against the f32 shape on the same weights —
+//! pinned by `gpu_routed_moe_packed_dev_matches_cpu_golden` (plus the CPU
+//! golden at the file's tolerance convention).
+//!
 //! ## Determinism (AGENTS.md)
 //! Ascending-slot accumulation over the router's top-k ids (`out += w·e_j` in
 //! slot order): the fused kernel reproduces the CPU golden's order exactly —
@@ -79,34 +91,81 @@ pub struct Expert<'a> {
 /// tokens), so the matmuls read them in place instead of uploading from host
 /// on every call. Only the activation vector shuttles. Dimensions are carried
 /// explicitly because a raw device pointer has no length.
+///
+/// The operand FORMAT (todo #74): `Packed` is the VRAM cache's shape today —
+/// NVFP4 blobs the fused forward dequantizes IN REGISTERS
+/// ([`MATVEC_PACKED_NVFP4_KERNEL_SRC`](crate::kernels::MATVEC_PACKED_NVFP4_KERNEL_SRC),
+/// task 10's bit-exact primitive). `F32` is the pre-#74 dequantized shape,
+/// kept as a parity pin: the packed path is bit-exact against it
+/// (`gpu_routed_moe_packed_dev_matches_cpu_golden`).
 #[derive(Clone, Copy, Debug)]
-pub struct ExpertDev {
-    /// Device pointer to the `[n_ff, n_embd]` row-major gate weights.
-    pub gate: CUdeviceptr,
-    /// Device pointer to the `[n_ff, n_embd]` row-major up weights.
-    pub up: CUdeviceptr,
-    /// Device pointer to the `[n_embd, n_ff]` row-major down weights.
-    pub down: CUdeviceptr,
-    /// Rows of gate/up (`n_ff`).
-    pub n_ff: usize,
-    /// Columns of gate/up / rows of down (`n_embd`).
-    pub n_embd: usize,
+pub enum ExpertDev {
+    /// Dequantized f32 weights (pre-#74 VRAM cache shape).
+    F32 {
+        /// Device pointer to the `[n_ff, n_embd]` row-major gate weights.
+        gate: CUdeviceptr,
+        /// Device pointer to the `[n_ff, n_embd]` row-major up weights.
+        up: CUdeviceptr,
+        /// Device pointer to the `[n_embd, n_ff]` row-major down weights.
+        down: CUdeviceptr,
+        /// Rows of gate/up (`n_ff`).
+        n_ff: usize,
+        /// Columns of gate/up / rows of down (`n_embd`).
+        n_embd: usize,
+    },
+    /// NVFP4-packed weights (todo #74 VRAM cache shape): each pointer
+    /// addresses a row-major packed blob — gate/up `[n_ff][n_embd]`, down
+    /// `[n_embd][n_ff]` — where every row owns `ceil(k/64)` 36-byte blocks
+    /// (4 UE4M3 sub-block scales + 32 packed E2M1 nibbles). The kernel
+    /// derives the row stride from `k`; a partial trailing block is caller
+    /// zero-padded (the [`gpu_matvec_packed_nvfp4`] operand contract).
+    Packed {
+        /// Device pointer to the packed gate blob (`[n_ff][n_embd]`).
+        gate: CUdeviceptr,
+        /// Device pointer to the packed up blob (`[n_ff][n_embd]`).
+        up: CUdeviceptr,
+        /// Device pointer to the packed down blob (`[n_embd][n_ff]`).
+        down: CUdeviceptr,
+        /// Rows of gate/up (`n_ff`).
+        n_ff: usize,
+        /// Columns of gate/up / rows of down (`n_embd`).
+        n_embd: usize,
+    },
+}
+
+/// Which format a slot's operand pointers address (todo #74): the fused core
+/// picks the matvec kernel per slot from this discriminator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotFormat {
+    /// Dequantized f32 matrices → `matvec_f32`.
+    F32,
+    /// NVFP4-packed row-major blobs → `matvec_packed_nvfp4` (in-register
+    /// dequant; the kernel derives the row stride from `k`).
+    Packed,
 }
 
 /// One routed slot's weight operands, device-resident (todo #36): the fused
 /// core reads every weight in place. The host-expert entry point stages each
 /// matrix to an arena scratch copy first (guard kept until the op's single
 /// D2H sync); the dev-resident entry point passes the expert cache's pointers
-/// directly (no staging).
+/// directly (no staging). The `format` discriminator (todo #74) selects the
+/// matvec kernel per slot: the host entry always stages f32 (`SlotFormat::F32`);
+/// the dev entry carries whatever shape the VRAM cache holds (NVFP4-packed
+/// since #74, f32 kept as the parity reference).
 struct SlotWeights {
-    /// Device pointer to the `[n_ff, n_embd]` row-major gate matrix.
+    /// Device pointer to the `[n_ff, n_embd]` row-major gate matrix
+    /// (f32) or packed blob (NVFP4 — format per `format`).
     gate: CUdeviceptr,
-    /// Device pointer to the `[n_ff, n_embd]` row-major up matrix.
+    /// Device pointer to the `[n_ff, n_embd]` row-major up matrix
+    /// (f32) or packed blob (NVFP4 — format per `format`).
     up: CUdeviceptr,
-    /// Device pointer to the `[n_embd, n_ff]` row-major down matrix.
+    /// Device pointer to the `[n_embd, n_ff]` row-major down matrix
+    /// (f32) or packed blob (NVFP4 — format per `format`).
     down: CUdeviceptr,
     /// Rows of gate/up / columns of down (`n_ff`).
     n_ff: usize,
+    /// Operand format — selects the matvec kernel (todo #74).
+    format: SlotFormat,
 }
 
 /// The compiled kernels a routed-expert forward needs (matvec for the
@@ -116,6 +175,11 @@ struct SlotWeights {
 pub struct MoeKernels {
     /// Compiled `matvec_f32` (from [`MATVEC_KERNEL_SRC`](crate::kernels::MATVEC_KERNEL_SRC)).
     pub matvec: Kernel,
+    /// Compiled `matvec_packed_nvfp4` (from
+    /// [`MATVEC_PACKED_NVFP4_KERNEL_SRC`](crate::kernels::MATVEC_PACKED_NVFP4_KERNEL_SRC)):
+    /// the in-register-dequant matvec over NVFP4-packed weights (todo #73/
+    /// #74 — the fused core runs it for packed VRAM-cache slots).
+    pub matvec_packed: Kernel,
     /// Compiled `swiglu_split` (from [`SWIGLU_KERNEL_SRC`](crate::kernels::SWIGLU_KERNEL_SRC)).
     pub swiglu: Kernel,
     /// Compiled `moe_accumulate` (from
@@ -127,14 +191,20 @@ pub struct MoeKernels {
 }
 
 impl MoeKernels {
-    /// Compile all three kernels for `arch`. Mirrors the kernels' own `load`
+    /// Compile all kernels for `arch`. Mirrors the kernels' own `load`
     /// (`arch` is e.g. [`ARCH_BLACKWELL_5080`](crate::kernels::ARCH_BLACKWELL_5080)).
     pub fn new(arch: &str, block_dim: u32) -> Result<Self, CudaError> {
         let matvec = Kernel::load(crate::kernels::MATVEC_KERNEL_SRC, "matvec_f32", arch)?;
+        let matvec_packed = Kernel::load(
+            crate::kernels::MATVEC_PACKED_NVFP4_KERNEL_SRC,
+            "matvec_packed_nvfp4",
+            arch,
+        )?;
         let swiglu = Kernel::load(crate::kernels::SWIGLU_KERNEL_SRC, "swiglu_split", arch)?;
         let accum = Kernel::load(crate::kernels::MOE_ACCUM_KERNEL_SRC, "moe_accumulate", arch)?;
         Ok(Self {
             matvec,
+            matvec_packed,
             swiglu,
             accum,
             block_dim,
@@ -374,14 +444,24 @@ fn moe_forward_fused(
         keep_scratch.push(dg);
         keep_scratch.push(du);
         keep_scratch.push(dh);
+        // Kernel selection per slot format (todo #74): f32 slots run
+        // `matvec_f32`, packed slots run `matvec_packed_nvfp4` (in-register
+        // dequant). The two kernels share the launch shape and argument
+        // marshalling exactly (ptr, ptr, ptr, i32 m, i32 k — the packed one
+        // derives its row stride from k internally), so `launch_matvec`
+        // serves both; only the kernel object differs.
+        let mk = match sw.format {
+            SlotFormat::F32 => &kern.matvec,
+            SlotFormat::Packed => &kern.matvec_packed,
+        };
         // g = gate·x, u = up·x  (both `[n_ff]`), weights read in place.
-        launch_matvec(&kern.matvec, sw.gate, sw.n_ff, n_embd, dx_ptr, dg_ptr, bd, ctx, op)?;
-        launch_matvec(&kern.matvec, sw.up, sw.n_ff, n_embd, dx_ptr, du_ptr, bd, ctx, op)?;
+        launch_matvec(mk, sw.gate, sw.n_ff, n_embd, dx_ptr, dg_ptr, bd, ctx, op)?;
+        launch_matvec(mk, sw.up, sw.n_ff, n_embd, dx_ptr, du_ptr, bd, ctx, op)?;
         // h = silu(g)·u  (`[n_ff]`).
         launch_swiglu(&kern.swiglu, dg_ptr, du_ptr, dh_ptr, sw.n_ff, bd, ctx, op)?;
         // e = down·h  (`[n_embd]`), into the packed E slot j.
         launch_matvec(
-            &kern.matvec,
+            mk,
             sw.down,
             n_embd,
             sw.n_ff,
@@ -510,6 +590,9 @@ pub fn moe_forward_gpu(
             up,
             down,
             n_ff,
+            // The host entry always stages f32 slices (todo #74: packed
+            // slots exist only on the dev-resident path).
+            format: SlotFormat::F32,
         });
     }
 
@@ -539,8 +622,11 @@ pub fn moe_forward_gpu(
 /// `gpu_matvec_dev_resident_weight_matches_cpu_golden`).
 ///
 /// - `x`: input activation `[n_embd]` (host).
-/// - `experts`: for each possible expert id, `Some(ExpertDev{ device ptrs,
-///   n_ff, n_embd })` or `None`. Must be `Some` for every id in `ids`.
+/// - `experts`: for each possible expert id, `Some(ExpertDev::F32{ device
+///   ptrs, n_ff, n_embd })`, `Some(ExpertDev::Packed{ ... })` (NVFP4 blobs —
+///   todo #74's VRAM cache shape; the fused core dequantizes in registers),
+///   or `None`. Must be `Some` for every id in `ids`. The format is per-slot:
+///   the fused kernel is selected from each variant, so mixed caches work.
 /// - `ids`: router top-k expert ids (slot order).
 /// - `weights`: per-slot routing weight (used as-is, matching the CPU golden).
 ///
@@ -570,6 +656,9 @@ pub fn moe_forward_gpu_dev(
     }
 
     // Resolve every slot first (same error semantics as the host entry).
+    // The format dispatch is per-slot (todo #74): the fused core picks the
+    // matvec kernel from each slot's `SlotFormat`, so a mixed cache (f32 +
+    // packed slots) runs correctly too.
     let mut slots: Vec<SlotWeights> = Vec::with_capacity(ids.len());
     for &id in ids {
         let ex = experts.get(id).and_then(|o| o.as_ref()).ok_or_else(|| CudaError {
@@ -577,7 +666,25 @@ pub fn moe_forward_gpu_dev(
             message: format!("moe_forward_gpu_dev: expert {id} not resident/fetched"),
             context: "moe_forward_gpu_dev",
         })?;
-        if ex.n_ff == 0 {
+        // Destructure by value (ExpertDev is Copy): the format decides the
+        // slot's matvec kernel.
+        let (gate, up, down, n_ff, format) = match *ex {
+            ExpertDev::F32 {
+                gate,
+                up,
+                down,
+                n_ff,
+                ..
+            } => (gate, up, down, n_ff, SlotFormat::F32),
+            ExpertDev::Packed {
+                gate,
+                up,
+                down,
+                n_ff,
+                ..
+            } => (gate, up, down, n_ff, SlotFormat::Packed),
+        };
+        if n_ff == 0 {
             return Err(CudaError {
                 code: -1,
                 message: "moe_forward_gpu_dev: n_ff is zero".into(),
@@ -585,10 +692,11 @@ pub fn moe_forward_gpu_dev(
             });
         }
         slots.push(SlotWeights {
-            gate: ex.gate,
-            up: ex.up,
-            down: ex.down,
-            n_ff: ex.n_ff,
+            gate,
+            up,
+            down,
+            n_ff,
+            format,
         });
     }
 
@@ -1049,7 +1157,7 @@ mod tests {
             du.upload(hx.up).expect("upload up");
             dd.upload(hx.down).expect("upload down");
             keepalive.push((dg, du, dd));
-            dev_experts.push(Some(ExpertDev {
+            dev_experts.push(Some(ExpertDev::F32 {
                 gate: keepalive[e].0.as_ptr(),
                 up: keepalive[e].1.as_ptr(),
                 down: keepalive[e].2.as_ptr(),
@@ -1143,7 +1251,7 @@ mod tests {
             du.upload(hx.up).expect("upload up");
             dd.upload(hx.down).expect("upload down");
             keepalive.push((dg, du, dd));
-            dev_experts.push(Some(ExpertDev {
+            dev_experts.push(Some(ExpertDev::F32 {
                 gate: keepalive[e].0.as_ptr(),
                 up: keepalive[e].1.as_ptr(),
                 down: keepalive[e].2.as_ptr(),
@@ -1525,6 +1633,192 @@ mod tests {
                     g.to_bits(),
                     c.to_bits(),
                     "packed matvec m={m} k={k} at row {i}: gpu={g} cpu={c}"
+                );
+            }
+        }
+    }
+
+    /// Quantize one synthetic expert's gate/up/down into NVFP4-packed
+    /// blobs (todo #74 test helper): rows packed through the REAL CPU
+    /// quantize path (`quantize_row_nvfp4`) — no hand-written bytes.
+    /// gate/up are `[n_ff]` rows of `k = n_embd`; down is `[n_embd]` rows
+    /// of `k = n_ff`. Each row owns `ceil(k/64)` 36-byte blocks; a partial
+    /// trailing block stays zeroed (the golden's n=100 fixture pattern —
+    /// it dequantizes to +0.0 on both sides). Weight values mirror
+    /// `synth_expert`'s generator (same seeds/flat indices), so the packed
+    /// and f32 goldens differ only by quantization loss.
+    fn synth_packed_expert(id: usize, n_embd: usize, n_ff: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        use barellm_core::quant::nvfp4::{quantize_row_nvfp4, NVFP4_BLOCK_BYTES, NVFP4_BLOCK_ELEMS};
+        fn f(seed: usize, i: usize) -> f32 {
+            ((seed as f32) * 0.017 + (i as f32) * 0.0031 - 1.0).clamp(-2.0, 2.0)
+        }
+        let pack = |rows: usize, k: usize, seed_off: usize| -> Vec<u8> {
+            let row_stride = k.div_ceil(NVFP4_BLOCK_ELEMS) * NVFP4_BLOCK_BYTES;
+            let mut bits = vec![0u8; rows * row_stride];
+            for i in 0..rows {
+                let w: Vec<f32> = (0..k).map(|j| f(id + seed_off, i * k + j)).collect();
+                let nq = quantize_row_nvfp4(&mut bits[i * row_stride..(i + 1) * row_stride], &w);
+                assert_eq!(nq, k / NVFP4_BLOCK_ELEMS, "row {i}: whole blocks only");
+            }
+            bits
+        };
+        (
+            pack(n_ff, n_embd, 0),
+            pack(n_ff, n_embd, 1000),
+            pack(n_embd, n_ff, 2000),
+        )
+    }
+
+    /// Dequantize a packed row-major matrix (`rows × k`) back to f32 —
+    /// the golden's operand side (row-local `dequantize_row_nvfp4`, the
+    /// C1 reuse; the same decomposition the task-10 parity test runs).
+    fn dequant_packed_matrix(bits: &[u8], rows: usize, k: usize) -> Vec<f32> {
+        use barellm_core::quant::nvfp4::{
+            dequantize_row_nvfp4, NVFP4_BLOCK_BYTES, NVFP4_BLOCK_ELEMS,
+        };
+        let row_stride = k.div_ceil(NVFP4_BLOCK_ELEMS) * NVFP4_BLOCK_BYTES;
+        let mut out = vec![0.0f32; rows * k];
+        for i in 0..rows {
+            dequantize_row_nvfp4(
+                &mut out[i * k..(i + 1) * k],
+                &bits[i * row_stride..(i + 1) * row_stride],
+                k,
+            );
+        }
+        out
+    }
+
+    /// Packed fused MoE (todo #74): `moe_forward_gpu_dev` over NVFP4-packed
+    /// device blobs == the CPU `moe_forward` golden over the same blobs'
+    /// CPU-dequantized weights (the file's tolerance convention: matvecs
+    /// Tier 1 bit-exact, SwiGLU Tier 2), AND bit-exact (to_bits) against
+    /// the same fused call with the dequantized weights uploaded as f32
+    /// (`ExpertDev::F32`): the VRAM-cache format switch must not move
+    /// bits — task 10's packed matvec is bit-exact per projection and the
+    /// fused loop around it is unchanged, so the whole chain is. Cases:
+    /// whole blocks at a small geometry, and the real expert projection
+    /// shape (n_ff × n_embd = 512 × 2048). gpu-gated: skips without a
+    /// usable device.
+    #[test]
+    fn gpu_routed_moe_packed_dev_matches_cpu_golden() {
+        let kern = match moe_kernels_or_skip() {
+            Some(k) => k,
+            None => return,
+        };
+        if crate::Cuda::init().is_err() {
+            eprintln!("packed fused MoE test skipped (no CUDA device)");
+            return;
+        }
+        let ctx = ExecCtx::new().expect("exec ctx");
+        let n_experts = 4usize;
+        let id_list = [0usize, 2usize];
+        let weights = [0.7f32, 0.3f32];
+
+        for &(n_embd, n_ff) in &[(64usize, 64usize), (2048usize, 512usize)] {
+            // Quantize every expert through the CPU path; the forward
+            // resolves only the routed ids (the rest stay None).
+            let packed: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = (0..n_experts)
+                .map(|e| synth_packed_expert(e, n_embd, n_ff))
+                .collect();
+            let deq: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = packed
+                .iter()
+                .map(|(g, u, d)| {
+                    (
+                        dequant_packed_matrix(g, n_ff, n_embd),
+                        dequant_packed_matrix(u, n_ff, n_embd),
+                        dequant_packed_matrix(d, n_embd, n_ff),
+                    )
+                })
+                .collect();
+            let x: Vec<f32> = (0..n_embd).map(|i| i as f32 * 0.1 - 0.5).collect();
+
+            // CPU golden over the dequantized weights.
+            let gate_slices: Vec<&[f32]> = (0..n_experts).map(|e| deq[e].0.as_slice()).collect();
+            let up_slices: Vec<&[f32]> = (0..n_experts).map(|e| deq[e].1.as_slice()).collect();
+            let down_slices: Vec<&[f32]> = (0..n_experts).map(|e| deq[e].2.as_slice()).collect();
+            let mut cpu_out = vec![0.0f32; n_embd];
+            moe_forward(
+                &mut cpu_out,
+                &x,
+                &gate_slices,
+                &up_slices,
+                &down_slices,
+                &id_list,
+                &weights,
+                None,
+            );
+
+            // Both device-resident shapes: f32 (the pre-#74 cache format,
+            // the bit-exactness reference) and NVFP4-packed (todo #74).
+            let mut f32_experts: Vec<Option<ExpertDev>> = vec![None; n_experts];
+            let mut packed_experts: Vec<Option<ExpertDev>> = vec![None; n_experts];
+            let mut f32_keepalive: Vec<(
+                crate::device::DeviceBuf<f32>,
+                crate::device::DeviceBuf<f32>,
+                crate::device::DeviceBuf<f32>,
+            )> = Vec::with_capacity(id_list.len());
+            let mut packed_keepalive: Vec<(
+                crate::device::DeviceBuf<u8>,
+                crate::device::DeviceBuf<u8>,
+                crate::device::DeviceBuf<u8>,
+            )> = Vec::with_capacity(id_list.len());
+            for &e in id_list.iter() {
+                let (fg, fu, fd) = &deq[e];
+                let dg = crate::device::DeviceBuf::new(fg.len()).expect("dev gate f32");
+                let du = crate::device::DeviceBuf::new(fu.len()).expect("dev up f32");
+                let dd = crate::device::DeviceBuf::new(fd.len()).expect("dev down f32");
+                dg.upload(fg).expect("upload gate f32");
+                du.upload(fu).expect("upload up f32");
+                dd.upload(fd).expect("upload down f32");
+                f32_experts[e] = Some(ExpertDev::F32 {
+                    gate: dg.as_ptr(),
+                    up: du.as_ptr(),
+                    down: dd.as_ptr(),
+                    n_ff,
+                    n_embd,
+                });
+                f32_keepalive.push((dg, du, dd));
+
+                let (pg, pu, pd) = &packed[e];
+                let bg = crate::device::DeviceBuf::<u8>::new(pg.len()).expect("dev gate packed");
+                let bu = crate::device::DeviceBuf::<u8>::new(pu.len()).expect("dev up packed");
+                let bd = crate::device::DeviceBuf::<u8>::new(pd.len()).expect("dev down packed");
+                bg.upload(pg).expect("upload gate packed");
+                bu.upload(pu).expect("upload up packed");
+                bd.upload(pd).expect("upload down packed");
+                packed_experts[e] = Some(ExpertDev::Packed {
+                    gate: bg.as_ptr(),
+                    up: bu.as_ptr(),
+                    down: bd.as_ptr(),
+                    n_ff,
+                    n_embd,
+                });
+                packed_keepalive.push((bg, bu, bd));
+            }
+
+            let f32_out =
+                moe_forward_gpu_dev(&kern, &x, &f32_experts, &id_list, &weights, &ctx)
+                    .expect("f32 dev-resident fused");
+            let packed_out =
+                moe_forward_gpu_dev(&kern, &x, &packed_experts, &id_list, &weights, &ctx)
+                    .expect("packed dev-resident fused");
+
+            // (1) Bit-exact vs the f32 dev-resident path: the format
+            //     switch must not move bits (same kernels' op orders, same
+            //     operand values, unchanged fused loop).
+            for (i, (&a, &b)) in packed_out.iter().zip(f32_out.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "n_embd={n_embd} n_ff={n_ff}: packed vs f32 dev at {i}: {a} vs {b}"
+                );
+            }
+            // (2) CPU golden within the file's tolerance convention (the
+            //     matvecs are Tier 1; the SwiGLU is Tier 2, inputs tame).
+            for (i, (&a, &b)) in packed_out.iter().zip(cpu_out.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-5 + 1e-5 * a.abs(),
+                    "n_embd={n_embd} n_ff={n_ff}: cpu {a} vs packed gpu {b} at {i}"
                 );
             }
         }
