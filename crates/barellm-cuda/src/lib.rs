@@ -8,7 +8,9 @@
 //!   crate — keeps the repo's zero-external-deps + offline-build rule,
 //!   mirroring how llama.cpp/basalt links the toolkit directly).
 //! - [`device`]: safe wrappers — [`Cuda`] context init/query, RAII
-//!   [`DeviceBuf`] (alloc/free/copy), and [`Stream`] for overlapping work.
+//!   [`DeviceBuf`] (alloc/free/copy), [`Stream`], and [`ExecCtx`] (todo #33:
+//!   one exec stream + scratch arena + pinned staging pools shared by the
+//!   decode ops).
 //! - [`moe`]: MoE expert VRAM residency — non-expert weights resident, the
 //!   ~8 active experts pulled from a host-RAM backing store on demand
 //!   (llama.cpp style: disk is a one-time load, not per-token streaming).
@@ -35,7 +37,7 @@ pub mod weights;
 
 pub use barellm_expert_provider::BarellmExpertProvider;
 pub use decode::{BlockExperts, DecodeError, DecodeGpu, ExpertProvider, MoEReady, decode_token_gpu};
-pub use device::{Cuda, CudaError, DeviceBuf, Stream};
+pub use device::{Cuda, CudaError, DeviceBuf, ExecCtx, Stream};
 pub use kernels::{Kernel, ARCH_BLACKWELL_5080};
 pub use moe_forward::{Expert, ExpertDev, MoeKernels, moe_forward_gpu, moe_forward_gpu_dev};
 pub use residency::{VramPleRows, VramTrunk};

@@ -19,6 +19,7 @@
 #![allow(non_camel_case_types, non_snake_case)]
 
 use std::ffi::c_void;
+use std::os::raw::c_uint;
 
 /// CUDA return code. `0` == `cudaSuccess`. Mirrors `cudaError_t` (i32).
 pub type cudaError_t = i32;
@@ -66,8 +67,10 @@ unsafe extern "C" {
     pub fn cudaMalloc(devPtr: *mut CUdeviceptr, size: usize) -> cudaError_t;
     /// Free device memory previously returned by `cudaMalloc`.
     pub fn cudaFree(devPtr: CUdeviceptr) -> cudaError_t;
-    /// Fill device memory with a constant byte value.
-    pub fn cudaMemset(devPtr: CUdeviceptr, value: i32, count: usize) -> cudaError_t;
+    /// Fill device memory with a constant byte value. Mirrors the C prototype
+    /// `cudaMemset(void *devPtr, int value, size_t count)` exactly
+    /// (cuda_runtime_api.h, CUDA 13.5, :6957).
+    pub fn cudaMemset(devPtr: *mut c_void, value: i32, count: usize) -> cudaError_t;
     /// Copy between host and device. Mirrors the C prototype
     /// `cudaMemcpy(void* dst, const void* src, size_t count, cudaMemcpyKind kind)`
     /// exactly: `dst` is the *destination* (host or device, per `kind`) and
@@ -89,6 +92,17 @@ unsafe extern "C" {
         kind: cudaMemcpyKind,
         stream: CUDAStream,
     ) -> cudaError_t;
+    /// Allocate `size` bytes of page-locked (pinned) host memory. Mirrors the
+    /// C prototype `cudaHostAlloc(void **pHost, size_t size, unsigned int flags)`
+    /// exactly (cuda_runtime_api.h, CUDA 13.5, :5067). `flags = 0` is
+    /// `cudaHostAllocDefault` (cuda_runtime.h:528: "This flag's value is
+    /// defined to be 0"). Pinned memory is what makes `cudaMemcpyAsync` H2D
+    /// truly asynchronous (todo #33 staging buffers).
+    pub fn cudaHostAlloc(ptr: *mut *mut c_void, size: usize, flags: c_uint) -> cudaError_t;
+    /// Free page-locked host memory from `cudaHostAlloc`. Mirrors the C
+    /// prototype `cudaFreeHost(void *ptr)` exactly (cuda_runtime_api.h,
+    /// CUDA 13.5, :4954).
+    pub fn cudaFreeHost(ptr: *mut c_void) -> cudaError_t;
 }
 
 // ---------------------------------------------------------------------------

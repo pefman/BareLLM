@@ -20,7 +20,7 @@
 //! Verified-from-source: `build_hc_combine` (qwen4exp.cpp ~440–455):
 //! `w = 2·sigmoid(inject)`; `out(d,s,t) = residual(d,s,t) + block(d,t)·w(s,t)`.
 
-use crate::device::CudaError;
+use crate::device::{CudaError, ExecCtx};
 use crate::kernels::{Kernel, gpu_matmul_f32, gpu_matmul_f32_dev, gpu_rms_norm_col3d, gpu_sigmoid, gpu_silu};
 use crate::sys::CUdeviceptr;
 
@@ -97,6 +97,7 @@ pub fn gpu_hc_mix(
     hc: usize,
     nt: usize,
     eps: f32,
+    ctx: &ExecCtx,
 ) -> Result<HcMixOutputGpu, CudaError> {
     let hc_dim = dim * hc;
     assert_eq!(x.len(), hc_dim * nt, "gpu_hc_mix: x length");
@@ -117,7 +118,7 @@ pub fn gpu_hc_mix(
 
     // 1. xn = rms_norm_col3d(x, w_norm). (w_norm is always a host slice —
     //    tiny tensor, no resident variant.)
-    let xn = gpu_rms_norm_col3d(&kernels.rms_norm_col3d, x, mlp.w_norm, dim, hc, nt, eps, bd)?;
+    let xn = gpu_rms_norm_col3d(&kernels.rms_norm_col3d, x, mlp.w_norm, dim, hc, nt, eps, bd, ctx)?;
 
     // 2. down / inject projection + scale + split. Resident weights read in
     //    place (todo #32); host slices are uploaded per call. Same kernel,
@@ -127,10 +128,10 @@ pub fn gpu_hc_mix(
     if let Some(w_di) = mlp.w_down_inject {
         let mut li = match w_di {
             WeightSrc::Host(h) => {
-                gpu_matmul_f32(&kernels.matmul, h, hc_lr + hc, hc_dim, &xn, nt, bd)?
+                gpu_matmul_f32(&kernels.matmul, h, hc_lr + hc, hc_dim, &xn, nt, bd, ctx)?
             }
             WeightSrc::Dev { ptr, rows, cols } => {
-                gpu_matmul_f32_dev(&kernels.matmul, ptr, rows, cols, &xn, nt, bd)?
+                gpu_matmul_f32_dev(&kernels.matmul, ptr, rows, cols, &xn, nt, bd, ctx)?
             }
         };
         for v in li.iter_mut() {
@@ -143,9 +144,9 @@ pub fn gpu_hc_mix(
     } else {
         let w_down = mlp.w_down.unwrap();
         let mut l = match w_down {
-            WeightSrc::Host(h) => gpu_matmul_f32(&kernels.matmul, h, hc_lr, hc_dim, &xn, nt, bd)?,
+            WeightSrc::Host(h) => gpu_matmul_f32(&kernels.matmul, h, hc_lr, hc_dim, &xn, nt, bd, ctx)?,
             WeightSrc::Dev { ptr, rows, cols } => {
-                gpu_matmul_f32_dev(&kernels.matmul, ptr, rows, cols, &xn, nt, bd)?
+                gpu_matmul_f32_dev(&kernels.matmul, ptr, rows, cols, &xn, nt, bd, ctx)?
             }
         };
         for v in l.iter_mut() {
@@ -155,14 +156,14 @@ pub fn gpu_hc_mix(
     }
 
     // 3. lo2 = silu(lo); gate = matmul(w_up, lo2); gated = xn·sigmoid(gate).
-    let lo2 = gpu_silu(&kernels.silu, &lo, bd)?;
+    let lo2 = gpu_silu(&kernels.silu, &lo, bd, ctx)?;
     let gate = match mlp.w_up {
-        WeightSrc::Host(h) => gpu_matmul_f32(&kernels.matmul, h, hc_dim, hc_lr, &lo2, nt, bd)?,
+        WeightSrc::Host(h) => gpu_matmul_f32(&kernels.matmul, h, hc_dim, hc_lr, &lo2, nt, bd, ctx)?,
         WeightSrc::Dev { ptr, rows, cols } => {
-            gpu_matmul_f32_dev(&kernels.matmul, ptr, rows, cols, &lo2, nt, bd)?
+            gpu_matmul_f32_dev(&kernels.matmul, ptr, rows, cols, &lo2, nt, bd, ctx)?
         }
     };
-    let gate_sig = gpu_sigmoid(&kernels.sigmoid, &gate, bd)?;
+    let gate_sig = gpu_sigmoid(&kernels.sigmoid, &gate, bd, ctx)?;
     let mut gated = vec![0.0f32; hc_dim * nt];
     for i in 0..hc_dim * nt {
         gated[i] = xn[i] * gate_sig[i];
@@ -184,9 +185,9 @@ pub fn gpu_hc_mix(
     if inject.is_none() {
         if let Some(w_inj) = mlp.w_inject {
             let mut inj = match w_inj {
-                WeightSrc::Host(h) => gpu_matmul_f32(&kernels.matmul, h, hc, hc_dim, &xn, nt, bd)?,
+                WeightSrc::Host(h) => gpu_matmul_f32(&kernels.matmul, h, hc, hc_dim, &xn, nt, bd, ctx)?,
                 WeightSrc::Dev { ptr, rows, cols } => {
-                    gpu_matmul_f32_dev(&kernels.matmul, ptr, rows, cols, &xn, nt, bd)?
+                    gpu_matmul_f32_dev(&kernels.matmul, ptr, rows, cols, &xn, nt, bd, ctx)?
                 }
             };
             for v in inj.iter_mut() {
@@ -246,6 +247,7 @@ pub fn gpu_hc_combine(
     dim: usize,
     hc: usize,
     nt: usize,
+    ctx: &ExecCtx,
 ) -> Result<(), CudaError> {
     assert_eq!(out.len(), dim * hc * nt, "gpu_hc_combine: out length");
     assert_eq!(residual.len(), dim * hc * nt, "gpu_hc_combine: residual length");
@@ -256,7 +258,7 @@ pub fn gpu_hc_combine(
     // We compute sigmoid(inject) into a device buffer, download, then apply
     // the 2· on the host in the SAME order the CPU does (2.0 * sigmoid), so
     // the rounding matches (the CPU multiplies by 2.0 after sigmoid).
-    let sig = crate::kernels::gpu_sigmoid(sigmoid_kernel, inject, 256)?;
+    let sig = crate::kernels::gpu_sigmoid(sigmoid_kernel, inject, 256, ctx)?;
     // Step 2: element-wise on the host (pure + and *, bit-exact with CPU).
     for d in 0..dim {
         for s in 0..hc {
@@ -357,7 +359,9 @@ mod tests {
             w_inject: Some(WeightSrc::Host(&w_inject)),
             w_down_inject: None,
         };
-        let gpu = gpu_hc_mix(&kernels, &x, &mlp_gpu, dim, hc, nt, eps).expect("gpu hc_mix");
+        let gpu =
+            gpu_hc_mix(&kernels, &x, &mlp_gpu, dim, hc, nt, eps, &ExecCtx::new().expect("exec ctx"))
+                .expect("gpu hc_mix");
 
         assert_eq!(cpu.mixed.len(), gpu.mixed.len());
         for (i, (&a, &b)) in cpu.mixed.iter().zip(gpu.mixed.iter()).enumerate() {
@@ -395,8 +399,18 @@ mod tests {
         hc_combine(&mut cpu_out, &residual, &block_out, &inject, dim, hc, nt);
 
         let mut gpu_out = vec![0.0f32; dim * hc * nt];
-        gpu_hc_combine(&kernel, &mut gpu_out, &residual, &block_out, &inject, dim, hc, nt)
-            .expect("gpu hc_combine");
+        gpu_hc_combine(
+            &kernel,
+            &mut gpu_out,
+            &residual,
+            &block_out,
+            &inject,
+            dim,
+            hc,
+            nt,
+            &ExecCtx::new().expect("exec ctx"),
+        )
+        .expect("gpu hc_combine");
 
         for (i, (&a, &b)) in cpu_out.iter().zip(gpu_out.iter()).enumerate() {
             // +,* are bit-exact; only the sigmoid differs (Tier-2). Inject is

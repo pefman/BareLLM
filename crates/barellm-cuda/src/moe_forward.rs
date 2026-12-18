@@ -32,7 +32,7 @@
 //! = `h = swiglu_split(matvec(gate), matvec(up)); out = matvec(down, h)`
 //! (`barellm-core/src/ops/moe.rs`).
 
-use crate::device::CudaError;
+use crate::device::{CudaError, ExecCtx};
 use crate::kernels::{gpu_matvec_f32, gpu_matvec_f32_dev, gpu_swiglu_split, Kernel};
 use crate::sys::CUdeviceptr;
 
@@ -111,6 +111,7 @@ pub fn moe_forward_gpu(
     experts: &[Option<Expert<'_>>],
     ids: &[usize],
     weights: &[f32],
+    ctx: &ExecCtx,
 ) -> Result<Vec<f32>, CudaError> {
     if x.is_empty() {
         return Err(CudaError {
@@ -134,12 +135,12 @@ pub fn moe_forward_gpu(
 
         let n_ff = ex.gate.len() / n_embd;
         // g = gate·x, u = up·x  (both `[n_ff]`).
-        let g = gpu_matvec_f32(&kern.matvec, ex.gate, n_ff, n_embd, x, bd)?;
-        let u = gpu_matvec_f32(&kern.matvec, ex.up, n_ff, n_embd, x, bd)?;
+        let g = gpu_matvec_f32(&kern.matvec, ex.gate, n_ff, n_embd, x, bd, ctx)?;
+        let u = gpu_matvec_f32(&kern.matvec, ex.up, n_ff, n_embd, x, bd, ctx)?;
         // h = silu(g)·u  (`[n_ff]`).
-        let h = gpu_swiglu_split(&kern.swiglu, &g, &u, bd)?;
+        let h = gpu_swiglu_split(&kern.swiglu, &g, &u, bd, ctx)?;
         // e = down·h  (`[n_embd]`).
-        let e = gpu_matvec_f32(&kern.matvec, ex.down, n_embd, n_ff, &h, bd)?;
+        let e = gpu_matvec_f32(&kern.matvec, ex.down, n_embd, n_ff, &h, bd, ctx)?;
 
         // out += w·e  (ascending slot order).
         let w = weights.get(j).copied().unwrap_or(0.0);
@@ -179,6 +180,7 @@ pub fn moe_forward_gpu_dev(
     experts: &[Option<ExpertDev>],
     ids: &[usize],
     weights: &[f32],
+    ctx: &ExecCtx,
 ) -> Result<Vec<f32>, CudaError> {
     if x.is_empty() {
         return Err(CudaError {
@@ -202,12 +204,12 @@ pub fn moe_forward_gpu_dev(
 
         let n_ff = ex.n_ff;
         // g = gate·x, u = up·x  (both `[n_ff]`), weights read in place on GPU.
-        let g = gpu_matvec_f32_dev(&kern.matvec, ex.gate, n_ff, n_embd, x, bd)?;
-        let u = gpu_matvec_f32_dev(&kern.matvec, ex.up, n_ff, n_embd, x, bd)?;
+        let g = gpu_matvec_f32_dev(&kern.matvec, ex.gate, n_ff, n_embd, x, bd, ctx)?;
+        let u = gpu_matvec_f32_dev(&kern.matvec, ex.up, n_ff, n_embd, x, bd, ctx)?;
         // h = silu(g)·u  (`[n_ff]`).
-        let h = gpu_swiglu_split(&kern.swiglu, &g, &u, bd)?;
+        let h = gpu_swiglu_split(&kern.swiglu, &g, &u, bd, ctx)?;
         // e = down·h  (`[n_embd]`).
-        let e = gpu_matvec_f32_dev(&kern.matvec, ex.down, n_embd, n_ff, &h, bd)?;
+        let e = gpu_matvec_f32_dev(&kern.matvec, ex.down, n_embd, n_ff, &h, bd, ctx)?;
 
         // out += w·e  (ascending slot order).
         let w = weights.get(j).copied().unwrap_or(0.0);
@@ -300,8 +302,15 @@ mod tests {
         );
 
         // GPU path.
-        let gpu_out =
-            moe_forward_gpu(&kern, &x, &experts, &id_list, &weights).expect("gpu moe_forward");
+        let gpu_out = moe_forward_gpu(
+            &kern,
+            &x,
+            &experts,
+            &id_list,
+            &weights,
+            &ExecCtx::new().expect("exec ctx"),
+        )
+        .expect("gpu moe_forward");
 
         assert_eq!(cpu_out.len(), gpu_out.len());
         for (i, (&a, &b)) in cpu_out.iter().zip(gpu_out.iter()).enumerate() {
@@ -324,7 +333,14 @@ mod tests {
         let x = vec![0.0f32; 8];
         // experts[1] is None -> id 1 requested but absent.
         let experts: Vec<Option<Expert<'static>>> = vec![None, None];
-        let r = moe_forward_gpu(&kern, &x, &experts, &[1], &[1.0]);
+        let r = moe_forward_gpu(
+            &kern,
+            &x,
+            &experts,
+            &[1],
+            &[1.0],
+            &ExecCtx::new().expect("exec ctx"),
+        );
         assert!(r.is_err(), "missing expert must error");
     }
 
@@ -403,9 +419,15 @@ mod tests {
             }));
         }
 
-        let dev_out =
-            moe_forward_gpu_dev(&kern, &x, &dev_experts, &id_list, &weights)
-                .expect("gpu moe_forward_dev");
+        let dev_out = moe_forward_gpu_dev(
+            &kern,
+            &x,
+            &dev_experts,
+            &id_list,
+            &weights,
+            &ExecCtx::new().expect("exec ctx"),
+        )
+        .expect("gpu moe_forward_dev");
 
         // Same tolerance as the host test (matmul is bit-exact, silu swiglu is
         // Tier-2 but inputs are tame).

@@ -7,13 +7,21 @@
 //! exception is `Device::init`, which is a one-time setup step; it returns a
 //! descriptive error too.
 //!
+//! Todo #33 adds the decode exec plumbing: [`ScratchArena`] + [`PinnedPool`]
+//! (persistent take/give pools replacing per-op `cudaMalloc`/`cudaFree` and
+//! pageable copies) and [`ExecCtx`] (the one explicit stream + the pools,
+//! handed to every `gpu_*` wrapper). See the section comment before
+//! [`Scratch`] for the ordering model.
+//!
 //! Verified-from-source note: this mirrors llama.cpp's usage of the CUDA
 //! Runtime API (`cudaGetDeviceCount`, `cudaMemGetInfo`, `cudaMalloc`,
 //! `cudaMemcpy`, streams) as seen in
 //! `~/.unsloth/llama.cpp/ggml/src/ggml-cuda/ggml-cuda.cu` (device enumeration +
 //! VRAM query via `cudaGetDeviceProperties`/`cudaMemGetInfo`).
 
+use std::cell::RefCell;
 use std::error::Error;
+use std::ffi::c_void;
 use std::fmt;
 use std::marker::PhantomData;
 use std::ptr;
@@ -230,22 +238,15 @@ impl<T> DeviceBuf<T> {
         )
     }
 
-    /// Zero the buffer (device-side memset via a copy of a zeroed host scratch).
+    /// Zero the buffer with a device-side `cudaMemset` (todo #33: replaces
+    /// the old zeroed-host-vec + `cudaMemcpy`, which allocated a full-size
+    /// host scratch per call). Synchronous on the legacy NULL stream, so
+    /// blocking-stream ordering with the exec stream still holds.
     pub fn zero(&self) -> Result<(), CudaError> {
-        // A tiny scratch of zeros on the host is simplest and avoids needing
-        // cudaMemsetAsync declared here; sized to the whole buffer.
         let bytes = self.len * std::mem::size_of::<T>();
-        let zeros = vec![0u8; bytes];
         check(
-            unsafe {
-                cudaMemcpy(
-                    self.ptr as *mut _,
-                    zeros.as_ptr() as *const _,
-                    bytes,
-                    MEMCPY_HOST_TO_DEVICE,
-                )
-            },
-            "cudaMemcpy zero",
+            unsafe { cudaMemset(self.ptr as *mut _, 0, bytes) },
+            "cudaMemset",
         )
     }
 }
@@ -268,7 +269,18 @@ pub fn device_sync() -> Result<(), CudaError> {
     check(unsafe { cudaDeviceSynchronize() }, "cudaDeviceSynchronize")
 }
 
-/// A created CUDA stream (RAII). Used to overlap expert fetch with compute.
+/// A created CUDA stream (RAII).
+///
+/// Todo #33: this is the decode exec stream — every kernel launch and every
+/// scratch H2D copy runs on it (see [`ExecCtx`]). Created with
+/// `cudaStreamCreate` (default flags): a **blocking** stream, which
+/// implicitly synchronizes with the legacy NULL stream in both directions
+/// (cuda_runtime_api.h `cudaStreamCreateWithFlags` docs: only
+/// `cudaStreamNonBlocking` opts out of that sync). That property is load-
+/// bearing: the weight/expert upload paths in `weights.rs`/`moe.rs` run on
+/// the NULL stream (untouched by todo #33), and the blocking semantics are
+/// what keep those copies ordered against the exec stream without editing
+/// them. Do NOT recreate this with `cudaStreamNonBlocking`.
 pub struct Stream {
     handle: CUDAStream,
 }
@@ -294,5 +306,319 @@ impl Drop for Stream {
         if !self.handle.is_null() {
             unsafe { cudaStreamDestroy(self.handle) };
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scratch arena + pinned staging + exec context (todo #33)
+// ---------------------------------------------------------------------------
+//
+// The per-op plumbing these replace: every `gpu_*` wrapper used to
+// `cudaMalloc` its operand temps, upload with a synchronous `cudaMemcpy`,
+// launch on the legacy NULL stream, `cudaDeviceSynchronize`, then download
+// with another synchronous copy — ~4,400 op-cycles/token × 30–100 µs of
+// malloc/free/sync overhead. Now:
+//
+// - device operand temps come from [`ScratchArena`] (take/give, zero
+//   `cudaMalloc`/`cudaFree` in steady state);
+// - H2D uploads stage through [`PinnedPool`] buffers and enqueue with
+//   `cudaMemcpyAsync` on the one exec [`Stream`];
+// - the per-op `cudaDeviceSynchronize` is gone: the op's synchronous D2H
+//   download IS the consumption sync (one host-blocking wait per op, down
+//   from two), and it also drains the stream so the staging slots can be
+//   reused. Ordering proof: task-2.5 report.
+
+/// A device-memory scratch region handed out by [`ScratchArena::take`].
+///
+/// Ownership discipline (risk (d)): the arena only reuses a slot after it
+/// has been returned via [`ScratchArena::give`]. A `Scratch` dropped without
+/// being given back (an early `?` return inside a wrapper) does a
+/// best-effort `cudaFree` in its `Drop` — error paths never leak device
+/// memory, they only lose the reuse opportunity. Steady state: every slot
+/// is given back at the end of the wrapper that took it.
+pub struct Scratch {
+    ptr: CUdeviceptr,
+    cap: usize,
+    returned: bool,
+}
+
+impl Scratch {
+    /// Raw device pointer.
+    pub fn ptr(&self) -> CUdeviceptr {
+        self.ptr
+    }
+
+    /// Capacity in bytes (≥ the size requested at `take` time).
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !self.returned && self.ptr != 0 {
+            // Best-effort free; a failed free during teardown is not actionable.
+            unsafe { cudaFree(self.ptr) };
+        }
+    }
+}
+
+/// Persistent device scratch pool: a free list of `cudaMalloc`'d regions
+/// that wrappers `take`/`give` instead of allocating per op.
+///
+/// Sizing: `take(bytes)` reuses a free-list slot with `cap >= bytes`
+/// (first fit) or `cudaMalloc`s a fresh region. Operand shapes repeat every
+/// token, so the pool converges to the set of slots the model needs and the
+/// hot path stops calling `cudaMalloc`/`cudaFree` entirely. Teardown frees
+/// everything still pooled (slots still handed out free themselves via
+/// `Scratch::drop`).
+///
+/// Ordering safety (T1, risk (d)): a slot is handed out only when it is
+/// NOT in the free list, and returns only after the taking wrapper is done
+/// with it (after its D2H sync). Two live slots can never alias, and a
+/// reused slot's previous consumer has provably finished.
+pub struct ScratchArena {
+    free: Vec<(CUdeviceptr, usize)>,
+}
+
+impl ScratchArena {
+    pub fn new() -> ScratchArena {
+        ScratchArena { free: Vec::new() }
+    }
+
+    /// Take a device region of at least `bytes`.
+    pub fn take(&mut self, bytes: usize) -> Result<Scratch, CudaError> {
+        if let Some(idx) = self.free.iter().position(|&(_, cap)| cap >= bytes) {
+            let (ptr, cap) = self.free.swap_remove(idx);
+            return Ok(Scratch { ptr, cap, returned: false });
+        }
+        let mut p: CUdeviceptr = 0;
+        check(unsafe { cudaMalloc(&mut p, bytes) }, "cudaMalloc scratch")?;
+        Ok(Scratch { ptr: p, cap: bytes, returned: false })
+    }
+
+    /// Return a slot for reuse (no `cudaFree`).
+    pub fn give(&mut self, mut s: Scratch) {
+        s.returned = true; // disarm Drop's cudaFree
+        self.free.push((s.ptr, s.cap));
+    }
+}
+
+impl Drop for ScratchArena {
+    fn drop(&mut self) {
+        for (p, _) in self.free.drain(..) {
+            // Best-effort teardown free.
+            unsafe { cudaFree(p) };
+        }
+    }
+}
+
+/// A page-locked (pinned) host staging buffer handed out by
+/// [`PinnedPool::take`].
+///
+/// Lifetime discipline (risk (c)): the host-side fill ([`Pinned::fill`])
+/// and the `cudaMemcpyAsync` that reads it must both be complete before
+/// the slot is given back — otherwise a later fill could overwrite the
+/// buffer while the GPU copy is still in flight. Wrappers satisfy this by
+/// giving staging slots back only after their D2H download: that copy runs
+/// on the legacy NULL stream and (blocking-stream semantics) waits for
+/// every earlier op on the exec stream, including all enqueued H2D copies.
+/// A `Pinned` dropped without being given back does a best-effort
+/// `cudaFreeHost` (error paths never leak).
+pub struct Pinned {
+    ptr: *mut c_void,
+    len: usize,
+    returned: bool,
+}
+
+impl Pinned {
+    /// Raw host pointer (pinned).
+    pub fn ptr(&self) -> *mut c_void {
+        self.ptr
+    }
+
+    /// Staged byte count (the size requested at `take` time).
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Host-side fill: copy `host` into the staging buffer. This is a plain
+    /// CPU memcpy — the point of the pinned buffer is that the *device*
+    /// copy enqueued afterwards can be truly asynchronous.
+    pub fn fill<T>(&mut self, host: &[T]) {
+        let bytes = host.len() * std::mem::size_of::<T>();
+        assert!(bytes <= self.len, "Pinned::fill: host slice exceeds staging len");
+        // SAFETY: `host` is readable for `bytes`, `self.ptr` is writable for
+        // `self.len >= bytes`, and the regions cannot overlap (one is caller
+        // memory, the other is our pinned allocation).
+        unsafe {
+            std::ptr::copy_nonoverlapping(host.as_ptr() as *const u8, self.ptr as *mut u8, bytes);
+        }
+    }
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        if !self.returned && !self.ptr.is_null() {
+            // Best-effort free; a failed free during teardown is not actionable.
+            unsafe { cudaFreeHost(self.ptr) };
+        }
+    }
+}
+
+// Pinned host memory follows the same single-threaded decode contract as
+// DeviceBuf (see the `unsafe impl Send` note there).
+unsafe impl Send for Pinned {}
+
+/// Persistent pool of pinned staging buffers — the host-side mirror of
+/// [`ScratchArena`] (same take/give discipline, `cudaHostAlloc`/
+/// `cudaFreeHost` instead of `cudaMalloc`/`cudaFree`).
+pub struct PinnedPool {
+    free: Vec<(*mut c_void, usize)>,
+}
+
+impl PinnedPool {
+    pub fn new() -> PinnedPool {
+        PinnedPool { free: Vec::new() }
+    }
+
+    /// Take a staging slot for exactly `bytes`.
+    pub fn take(&mut self, bytes: usize) -> Result<Pinned, CudaError> {
+        if let Some(idx) = self.free.iter().position(|&(_, cap)| cap >= bytes) {
+            let (ptr, _) = self.free.swap_remove(idx);
+            return Ok(Pinned { ptr, len: bytes, returned: false });
+        }
+        let mut p: *mut c_void = ptr::null_mut();
+        // flags = 0 == cudaHostAllocDefault (cuda_runtime.h:528).
+        check(
+            unsafe { cudaHostAlloc(&mut p, bytes, 0) },
+            "cudaHostAlloc staging",
+        )?;
+        Ok(Pinned { ptr: p, len: bytes, returned: false })
+    }
+
+    /// Return a slot for reuse (no `cudaFreeHost`).
+    pub fn give(&mut self, mut p: Pinned) {
+        p.returned = true; // disarm Drop's cudaFreeHost
+        self.free.push((p.ptr, p.len));
+    }
+}
+
+impl Drop for PinnedPool {
+    fn drop(&mut self) {
+        for (p, _) in self.free.drain(..) {
+            // Best-effort teardown free.
+            unsafe { cudaFreeHost(p) };
+        }
+    }
+}
+
+/// Per-decode execution context (todo #33): the one explicit stream every
+/// kernel launch and scratch copy runs on, plus the persistent scratch
+/// arena and pinned staging pool. Created once per `DecodeGpu` and passed
+/// to every `gpu_*` wrapper.
+///
+/// Stream choice (risk (b)): all launches + all scratch H2D copies go on
+/// this ONE stream, so in-order issue = execution order within it and every
+/// data dependency between an op's uploads, its kernel, and its download is
+/// preserved by stream ordering (plus the one synchronous D2H per op). The
+/// stream is a *blocking* stream (`cudaStreamCreate`), which implicitly
+/// synchronizes with the legacy NULL stream — that is what orders the
+/// untouched NULL-stream weight/expert uploads (`weights.rs`, `moe.rs`)
+/// and the D2H downloads against the exec-stream work. See [`Stream`].
+///
+/// Interior mutability: the pools are `RefCell`-guarded because callers
+/// hold `&DecodeGpu`/`&ExecCtx` while decode runs (single-threaded
+/// contract). Borrows are strictly short-lived — `take`/`give` only — and
+/// no pool borrow is ever held across a kernel launch (T2.4 rule).
+pub struct ExecCtx {
+    stream: Stream,
+    scratch: RefCell<ScratchArena>,
+    pinned: RefCell<PinnedPool>,
+}
+
+impl ExecCtx {
+    /// Create the exec stream + empty pools. Needs a current CUDA context
+    /// (call [`Cuda::init`] first).
+    pub fn new() -> Result<ExecCtx, CudaError> {
+        Ok(ExecCtx {
+            stream: Stream::new()?,
+            scratch: RefCell::new(ScratchArena::new()),
+            pinned: RefCell::new(PinnedPool::new()),
+        })
+    }
+
+    /// The exec stream handle — pass to [`crate::kernels::Kernel::launch`].
+    pub fn stream_handle(&self) -> CUDAStream {
+        self.stream.handle()
+    }
+
+    /// Take a device scratch slot of at least `bytes` (arena-backed, no
+    /// per-op `cudaMalloc`).
+    pub fn scratch(&self, bytes: usize) -> Result<Scratch, CudaError> {
+        self.scratch.borrow_mut().take(bytes)
+    }
+
+    /// Return a scratch slot for reuse (no `cudaFree`).
+    pub fn give(&self, s: Scratch) {
+        self.scratch.borrow_mut().give(s);
+    }
+
+    /// Take a pinned staging slot for exactly `bytes` (pool-backed, no
+    /// per-op `cudaHostAlloc`).
+    pub fn stage(&self, bytes: usize) -> Result<Pinned, CudaError> {
+        self.pinned.borrow_mut().take(bytes)
+    }
+
+    /// Return a pinned staging slot for reuse (no `cudaFreeHost`). Only
+    /// safe after the stream has drained the copies that read it — wrappers
+    /// do this after their D2H download (see [`Pinned`]).
+    pub fn unstage(&self, p: Pinned) {
+        self.pinned.borrow_mut().give(p);
+    }
+
+    /// Enqueue an asynchronous H2D copy of `pinned.len()` bytes from the
+    /// pinned staging buffer into `dst`, on the exec stream. The copy is
+    /// ordered after everything earlier on the stream (other uploads) and
+    /// before everything later (the kernel launch).
+    pub fn h2d_async(&self, dst: &Scratch, pinned: &Pinned) -> Result<(), CudaError> {
+        let bytes = pinned.len();
+        assert!(bytes <= dst.cap(), "h2d_async: staging len exceeds scratch cap");
+        check(
+            unsafe {
+                cudaMemcpyAsync(
+                    dst.ptr() as *mut _,
+                    pinned.ptr() as *const _,
+                    bytes,
+                    MEMCPY_HOST_TO_DEVICE,
+                    self.stream.handle(),
+                )
+            },
+            "cudaMemcpyAsync H2D",
+        )
+    }
+
+    /// Synchronous D2H of `host` from `src` — the per-op sync point.
+    ///
+    /// One host-blocking wait per op (replaces the old `device_sync()` +
+    /// synchronous-copy pair, i.e. two waits): the copy runs on the legacy
+    /// NULL stream, so by blocking-stream semantics it starts only after
+    /// every earlier op on the exec stream (all uploads + the kernel
+    /// launch) has completed, and it blocks the host until the bytes are
+    /// home. After it returns, every slot the op took may be given back.
+    pub fn d2h_sync<T>(&self, src: &Scratch, host: &mut [T]) -> Result<(), CudaError> {
+        let bytes = host.len() * std::mem::size_of::<T>();
+        assert!(bytes <= src.cap(), "d2h_sync: host slice exceeds scratch cap");
+        check(
+            unsafe {
+                cudaMemcpy(
+                    host.as_mut_ptr() as *mut _,
+                    src.ptr() as *const _,
+                    bytes,
+                    MEMCPY_DEVICE_TO_HOST,
+                )
+            },
+            "cudaMemcpy D2H",
+        )
     }
 }

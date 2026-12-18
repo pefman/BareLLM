@@ -19,7 +19,7 @@
 use std::ffi::CString;
 use std::os::raw::c_char;
 
-use crate::device::{CudaError, DeviceBuf};
+use crate::device::{CudaError, ExecCtx};
 use crate::sys::*;
 
 /// Compile a CUDA source string to PTX via NVRTC, returning the PTX bytes.
@@ -125,12 +125,16 @@ impl Kernel {
     /// Launch the kernel with `grid`/`block` (x,y,z) and raw argument pointers.
     ///
     /// `args` is a slice of `&*mut c_void`-style pointers to each argument; we
-    /// build the `void**` array cuLaunchKernel expects.
+    /// build the `void**` array cuLaunchKernel expects. `stream` is the
+    /// stream the launch is enqueued on (todo #33: the [`ExecCtx`] stream;
+    /// `cuLaunchKernel`'s `hStream` parameter, cuda.h:19568 — tests may pass
+    /// a null stream = legacy default).
     pub fn launch(
         &self,
         grid: (u32, u32, u32),
         block: (u32, u32, u32),
         args: &[*mut std::ffi::c_void],
+        stream: CUDAStream,
     ) -> Result<(), CudaError> {
         let rc = unsafe {
             cuLaunchKernel(
@@ -138,7 +142,7 @@ impl Kernel {
                 grid.0, grid.1, grid.2,
                 block.0, block.1, block.2,
                 0, // shared mem
-                std::ptr::null_mut(), // default stream
+                stream, // exec stream (todo #33)
                 args.as_ptr() as *mut *mut _,
                 std::ptr::null_mut(),
             )
@@ -203,6 +207,7 @@ pub fn gpu_rmsnorm_1pw(
     w: &[f32],
     eps: f32,
     block_dim: u32,
+    ctx: &ExecCtx,
 ) -> Result<Vec<f32>, CudaError> {
     assert_eq!(x.len(), w.len(), "gpu_rmsnorm: x/w length");
     let n = x.len();
@@ -210,18 +215,25 @@ pub fn gpu_rmsnorm_1pw(
         return Ok(vec![]);
     }
 
-    let dx = DeviceBuf::new(n)?;
-    let dw = DeviceBuf::new(n)?;
-    let dout = DeviceBuf::new(n)?;
-    dx.upload(x)?;
-    dw.upload(w)?;
+    // Persistent scratch + pinned staging (todo #33): no per-op cudaMalloc;
+    // uploads stage on the host and enqueue async on the exec stream.
+    let nbytes = n * std::mem::size_of::<f32>();
+    let dx = ctx.scratch(nbytes)?;
+    let dw = ctx.scratch(nbytes)?;
+    let dout = ctx.scratch(nbytes)?;
+    let mut sx = ctx.stage(nbytes)?;
+    let mut sw = ctx.stage(nbytes)?;
+    sx.fill(x);
+    sw.fill(w);
+    ctx.h2d_async(&dx, &sx)?;
+    ctx.h2d_async(&dw, &sw)?;
 
     // Kernel args: pointers + n + eps. cuLaunchKernel wants a `void**` array
     // where each entry points at the argument's storage. We build that array
     // from mutable references to each arg's value.
-    let mut ax: CUdeviceptr = dx.as_ptr();
-    let mut aw: CUdeviceptr = dw.as_ptr();
-    let mut aout: CUdeviceptr = dout.as_ptr();
+    let mut ax: CUdeviceptr = dx.ptr();
+    let mut aw: CUdeviceptr = dw.ptr();
+    let mut aout: CUdeviceptr = dout.ptr();
     let mut an: i32 = n as i32;
     let mut aeps: f32 = eps;
     let arg_ptrs: [*mut std::ffi::c_void; 5] = [
@@ -231,7 +243,7 @@ pub fn gpu_rmsnorm_1pw(
         &mut an as *mut i32 as *mut _,
         &mut aeps as *mut f32 as *mut _,
     ];
-    kernel.launch((1, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    kernel.launch((1, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
     // Surface any async launch error (cuLaunchKernel returns success even when
     // the launch itself is invalid; the error shows up via cudaGetLastError).
     let last = unsafe { cudaGetLastError() };
@@ -242,10 +254,17 @@ pub fn gpu_rmsnorm_1pw(
             context: "gpu_rmsnorm_1pw",
         });
     }
-    crate::device::device_sync()?;
 
+    // The synchronous D2H is this op's one host-blocking wait (todo #33:
+    // replaces device_sync + sync copy). It drains the exec stream, so all
+    // scratch + staging slots are safe to return.
     let mut out = vec![0.0f32; n];
-    dout.download(&mut out)?;
+    ctx.d2h_sync(&dout, &mut out)?;
+    ctx.give(dx);
+    ctx.give(dw);
+    ctx.give(dout);
+    ctx.unstage(sx);
+    ctx.unstage(sw);
     Ok(out)
 }
 
@@ -287,20 +306,27 @@ pub fn gpu_rmsnorm_plain(
     w: &[f32],
     eps: f32,
     block_dim: u32,
+    ctx: &ExecCtx,
 ) -> Result<Vec<f32>, CudaError> {
     assert_eq!(x.len(), w.len(), "gpu_rmsnorm_plain: x/w length");
     let n = x.len();
     if n == 0 {
         return Ok(vec![]);
     }
-    let dx = DeviceBuf::new(n)?;
-    let dw = DeviceBuf::new(n)?;
-    let dout = DeviceBuf::new(n)?;
-    dx.upload(x)?;
-    dw.upload(w)?;
-    let mut ax: CUdeviceptr = dx.as_ptr();
-    let mut aw: CUdeviceptr = dw.as_ptr();
-    let mut aout: CUdeviceptr = dout.as_ptr();
+    // Scratch arena + pinned staging (todo #33): see gpu_rmsnorm_1pw.
+    let nbytes = n * std::mem::size_of::<f32>();
+    let dx = ctx.scratch(nbytes)?;
+    let dw = ctx.scratch(nbytes)?;
+    let dout = ctx.scratch(nbytes)?;
+    let mut sx = ctx.stage(nbytes)?;
+    let mut sw = ctx.stage(nbytes)?;
+    sx.fill(x);
+    sw.fill(w);
+    ctx.h2d_async(&dx, &sx)?;
+    ctx.h2d_async(&dw, &sw)?;
+    let mut ax: CUdeviceptr = dx.ptr();
+    let mut aw: CUdeviceptr = dw.ptr();
+    let mut aout: CUdeviceptr = dout.ptr();
     let mut an: i32 = n as i32;
     let mut aeps: f32 = eps;
     let arg_ptrs: [*mut std::ffi::c_void; 5] = [
@@ -310,7 +336,7 @@ pub fn gpu_rmsnorm_plain(
         &mut an as *mut i32 as *mut _,
         &mut aeps as *mut f32 as *mut _,
     ];
-    kernel.launch((1, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    kernel.launch((1, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
     let last = unsafe { cudaGetLastError() };
     if last != CUDA_SUCCESS {
         return Err(CudaError {
@@ -319,9 +345,14 @@ pub fn gpu_rmsnorm_plain(
             context: "gpu_rmsnorm_plain",
         });
     }
-    crate::device::device_sync()?;
+    // Sync D2H = the op's one host wait; drains the stream (todo #33).
     let mut out = vec![0.0f32; n];
-    dout.download(&mut out)?;
+    ctx.d2h_sync(&dout, &mut out)?;
+    ctx.give(dx);
+    ctx.give(dw);
+    ctx.give(dout);
+    ctx.unstage(sx);
+    ctx.unstage(sw);
     Ok(out)
 }
 
@@ -367,6 +398,7 @@ pub fn gpu_rmsnorm_gated(
     gate: &[f32],
     eps: f32,
     block_dim: u32,
+    ctx: &ExecCtx,
 ) -> Result<Vec<f32>, CudaError> {
     assert_eq!(x.len(), w.len(), "gpu_rmsnorm_gated: x/w length");
     assert_eq!(x.len(), gate.len(), "gpu_rmsnorm_gated: gate length");
@@ -374,17 +406,25 @@ pub fn gpu_rmsnorm_gated(
     if n == 0 {
         return Ok(vec![]);
     }
-    let dx = DeviceBuf::new(n)?;
-    let dw = DeviceBuf::new(n)?;
-    let dgate = DeviceBuf::new(n)?;
-    let dout = DeviceBuf::new(n)?;
-    dx.upload(x)?;
-    dw.upload(w)?;
-    dgate.upload(gate)?;
-    let mut ax: CUdeviceptr = dx.as_ptr();
-    let mut aw: CUdeviceptr = dw.as_ptr();
-    let mut agu: CUdeviceptr = dgate.as_ptr();
-    let mut aout: CUdeviceptr = dout.as_ptr();
+    // Scratch arena + pinned staging (todo #33): see gpu_rmsnorm_1pw.
+    let nbytes = n * std::mem::size_of::<f32>();
+    let dx = ctx.scratch(nbytes)?;
+    let dw = ctx.scratch(nbytes)?;
+    let dgate = ctx.scratch(nbytes)?;
+    let dout = ctx.scratch(nbytes)?;
+    let mut sx = ctx.stage(nbytes)?;
+    let mut sw = ctx.stage(nbytes)?;
+    let mut sgate = ctx.stage(nbytes)?;
+    sx.fill(x);
+    sw.fill(w);
+    sgate.fill(gate);
+    ctx.h2d_async(&dx, &sx)?;
+    ctx.h2d_async(&dw, &sw)?;
+    ctx.h2d_async(&dgate, &sgate)?;
+    let mut ax: CUdeviceptr = dx.ptr();
+    let mut aw: CUdeviceptr = dw.ptr();
+    let mut agu: CUdeviceptr = dgate.ptr();
+    let mut aout: CUdeviceptr = dout.ptr();
     let mut an: i32 = n as i32;
     let mut aeps: f32 = eps;
     let arg_ptrs: [*mut std::ffi::c_void; 6] = [
@@ -395,7 +435,7 @@ pub fn gpu_rmsnorm_gated(
         &mut an as *mut i32 as *mut _,
         &mut aeps as *mut f32 as *mut _,
     ];
-    kernel.launch((1, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    kernel.launch((1, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
     let last = unsafe { cudaGetLastError() };
     if last != CUDA_SUCCESS {
         return Err(CudaError {
@@ -404,9 +444,16 @@ pub fn gpu_rmsnorm_gated(
             context: "gpu_rmsnorm_gated",
         });
     }
-    crate::device::device_sync()?;
+    // Sync D2H = the op's one host wait; drains the stream (todo #33).
     let mut out = vec![0.0f32; n];
-    dout.download(&mut out)?;
+    ctx.d2h_sync(&dout, &mut out)?;
+    ctx.give(dx);
+    ctx.give(dw);
+    ctx.give(dgate);
+    ctx.give(dout);
+    ctx.unstage(sx);
+    ctx.unstage(sw);
+    ctx.unstage(sgate);
     Ok(out)
 }
 
@@ -464,20 +511,28 @@ pub fn gpu_rms_norm_col3d(
     nt: usize,
     eps: f32,
     block_dim: u32,
+    ctx: &ExecCtx,
 ) -> Result<Vec<f32>, CudaError> {
     assert_eq!(x.len(), dim * hc * nt, "gpu_rms_norm_col3d: x length");
     assert_eq!(w.len(), dim * hc, "gpu_rms_norm_col3d: w length");
     assert!(hc > 0 && nt > 0 && dim > 0, "gpu_rms_norm_col3d: dims > 0");
     let cols = hc * nt;
 
-    let dx = DeviceBuf::new(x.len())?;
-    let dw = DeviceBuf::new(w.len())?;
-    let dout = DeviceBuf::new(x.len())?;
-    dx.upload(x)?;
-    dw.upload(w)?;
-    let mut ax: CUdeviceptr = dx.as_ptr();
-    let mut aw: CUdeviceptr = dw.as_ptr();
-    let mut aout: CUdeviceptr = dout.as_ptr();
+    // Scratch arena + pinned staging (todo #33): see gpu_rmsnorm_1pw.
+    let nx = x.len() * std::mem::size_of::<f32>();
+    let nw = w.len() * std::mem::size_of::<f32>();
+    let dx = ctx.scratch(nx)?;
+    let dw = ctx.scratch(nw)?;
+    let dout = ctx.scratch(nx)?;
+    let mut sx = ctx.stage(nx)?;
+    let mut sw = ctx.stage(nw)?;
+    sx.fill(x);
+    sw.fill(w);
+    ctx.h2d_async(&dx, &sx)?;
+    ctx.h2d_async(&dw, &sw)?;
+    let mut ax: CUdeviceptr = dx.ptr();
+    let mut aw: CUdeviceptr = dw.ptr();
+    let mut aout: CUdeviceptr = dout.ptr();
     let mut adim: i32 = dim as i32;
     let mut ahc: i32 = hc as i32;
     let mut ant: i32 = nt as i32;
@@ -491,7 +546,7 @@ pub fn gpu_rms_norm_col3d(
         &mut ant as *mut i32 as *mut _,
         &mut aeps as *mut f32 as *mut _,
     ];
-    kernel.launch((cols as u32, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    kernel.launch((cols as u32, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
     let last = unsafe { cudaGetLastError() };
     if last != CUDA_SUCCESS {
         return Err(CudaError {
@@ -500,9 +555,14 @@ pub fn gpu_rms_norm_col3d(
             context: "gpu_rms_norm_col3d",
         });
     }
-    crate::device::device_sync()?;
+    // Sync D2H = the op's one host wait; drains the stream (todo #33).
     let mut out = vec![0.0f32; x.len()];
-    dout.download(&mut out)?;
+    ctx.d2h_sync(&dout, &mut out)?;
+    ctx.give(dx);
+    ctx.give(dw);
+    ctx.give(dout);
+    ctx.unstage(sx);
+    ctx.unstage(sw);
     Ok(out)
 }
 
@@ -544,6 +604,7 @@ pub fn gpu_matvec_f32(
     k: usize,
     x: &[f32],
     block_dim: u32,
+    ctx: &ExecCtx,
 ) -> Result<Vec<f32>, CudaError> {
     assert_eq!(a.len(), m * k, "gpu_matvec: A length");
     assert_eq!(x.len(), k, "gpu_matvec: x length");
@@ -551,15 +612,25 @@ pub fn gpu_matvec_f32(
         return Ok(vec![]);
     }
 
-    let da = DeviceBuf::new(m * k)?;
-    let dx = DeviceBuf::new(k)?;
-    let dy = DeviceBuf::new(m)?;
-    da.upload(a)?;
-    dx.upload(x)?;
+    // Scratch arena + pinned staging (todo #33): see gpu_rmsnorm_1pw. The
+    // host-weight path stages the whole matrix through a pinned buffer —
+    // the resident-weight path (gpu_matvec_f32_dev) skips that upload.
+    let na = m * k * std::mem::size_of::<f32>();
+    let nk = k * std::mem::size_of::<f32>();
+    let nm = m * std::mem::size_of::<f32>();
+    let da = ctx.scratch(na)?;
+    let dx = ctx.scratch(nk)?;
+    let dy = ctx.scratch(nm)?;
+    let mut sa = ctx.stage(na)?;
+    let mut sx = ctx.stage(nk)?;
+    sa.fill(a);
+    sx.fill(x);
+    ctx.h2d_async(&da, &sa)?;
+    ctx.h2d_async(&dx, &sx)?;
 
-    let mut aa: CUdeviceptr = da.as_ptr();
-    let mut ax: CUdeviceptr = dx.as_ptr();
-    let mut ay: CUdeviceptr = dy.as_ptr();
+    let mut aa: CUdeviceptr = da.ptr();
+    let mut ax: CUdeviceptr = dx.ptr();
+    let mut ay: CUdeviceptr = dy.ptr();
     let mut am: i32 = m as i32;
     let mut ak: i32 = k as i32;
     let arg_ptrs: [*mut std::ffi::c_void; 5] = [
@@ -571,7 +642,7 @@ pub fn gpu_matvec_f32(
     ];
     // One thread per row: grid covers all m rows.
     let grid_x = ((m as u32) + block_dim - 1) / block_dim;
-    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
     let last = unsafe { cudaGetLastError() };
     if last != CUDA_SUCCESS {
         return Err(CudaError {
@@ -580,10 +651,15 @@ pub fn gpu_matvec_f32(
             context: "gpu_matvec_f32",
         });
     }
-    crate::device::device_sync()?;
 
+    // Sync D2H = the op's one host wait; drains the stream (todo #33).
     let mut y = vec![0.0f32; m];
-    dy.download(&mut y)?;
+    ctx.d2h_sync(&dy, &mut y)?;
+    ctx.give(da);
+    ctx.give(dx);
+    ctx.give(dy);
+    ctx.unstage(sa);
+    ctx.unstage(sx);
     Ok(y)
 }
 
@@ -607,6 +683,7 @@ pub fn gpu_matvec_f32_dev(
     k: usize,
     x: &[f32],
     block_dim: u32,
+    ctx: &ExecCtx,
 ) -> Result<Vec<f32>, CudaError> {
     assert_eq!(x.len(), k, "gpu_matvec_dev: x length");
     if m == 0 {
@@ -615,13 +692,19 @@ pub fn gpu_matvec_f32_dev(
 
     // Stage only the activation (k floats) + the output (m floats); the weight
     // `a_ptr` is already resident and is passed straight to the kernel.
-    let dx = DeviceBuf::new(k)?;
-    let dy = DeviceBuf::new(m)?;
-    dx.upload(x)?;
+    // Scratch arena + pinned staging (todo #33): mirror of gpu_matvec_f32 —
+    // same sync policy, only the weight upload differs (residency, todo #32).
+    let nk = k * std::mem::size_of::<f32>();
+    let nm = m * std::mem::size_of::<f32>();
+    let dx = ctx.scratch(nk)?;
+    let dy = ctx.scratch(nm)?;
+    let mut sx = ctx.stage(nk)?;
+    sx.fill(x);
+    ctx.h2d_async(&dx, &sx)?;
 
     let mut aa: CUdeviceptr = a_ptr;
-    let mut ax: CUdeviceptr = dx.as_ptr();
-    let mut ay: CUdeviceptr = dy.as_ptr();
+    let mut ax: CUdeviceptr = dx.ptr();
+    let mut ay: CUdeviceptr = dy.ptr();
     let mut am: i32 = m as i32;
     let mut ak: i32 = k as i32;
     let arg_ptrs: [*mut std::ffi::c_void; 5] = [
@@ -632,7 +715,7 @@ pub fn gpu_matvec_f32_dev(
         &mut ak as *mut i32 as *mut _,
     ];
     let grid_x = ((m as u32) + block_dim - 1) / block_dim;
-    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
     let last = unsafe { cudaGetLastError() };
     if last != CUDA_SUCCESS {
         return Err(CudaError {
@@ -641,10 +724,13 @@ pub fn gpu_matvec_f32_dev(
             context: "gpu_matvec_f32_dev",
         });
     }
-    crate::device::device_sync()?;
 
+    // Sync D2H = the op's one host wait; drains the stream (todo #33).
     let mut y = vec![0.0f32; m];
-    dy.download(&mut y)?;
+    ctx.d2h_sync(&dy, &mut y)?;
+    ctx.give(dx);
+    ctx.give(dy);
+    ctx.unstage(sx);
     Ok(y)
 }
 
@@ -690,6 +776,7 @@ pub fn gpu_matmul_f32(
     b: &[f32],
     n: usize,
     block_dim: u32,
+    ctx: &ExecCtx,
 ) -> Result<Vec<f32>, CudaError> {
     assert_eq!(a.len(), m * k, "gpu_matmul: A length");
     assert_eq!(b.len(), k * n, "gpu_matmul: B length");
@@ -698,15 +785,23 @@ pub fn gpu_matmul_f32(
         return Ok(vec![]);
     }
 
-    let da = DeviceBuf::new(m * k)?;
-    let db = DeviceBuf::new(k * n)?;
-    let dc = DeviceBuf::new(total)?;
-    da.upload(a)?;
-    db.upload(b)?;
+    // Scratch arena + pinned staging (todo #33): see gpu_rmsnorm_1pw.
+    let na = m * k * std::mem::size_of::<f32>();
+    let nb = k * n * std::mem::size_of::<f32>();
+    let nc = total * std::mem::size_of::<f32>();
+    let da = ctx.scratch(na)?;
+    let db = ctx.scratch(nb)?;
+    let dc = ctx.scratch(nc)?;
+    let mut sa = ctx.stage(na)?;
+    let mut sb = ctx.stage(nb)?;
+    sa.fill(a);
+    sb.fill(b);
+    ctx.h2d_async(&da, &sa)?;
+    ctx.h2d_async(&db, &sb)?;
 
-    let mut aa: CUdeviceptr = da.as_ptr();
-    let mut ab: CUdeviceptr = db.as_ptr();
-    let mut ac: CUdeviceptr = dc.as_ptr();
+    let mut aa: CUdeviceptr = da.ptr();
+    let mut ab: CUdeviceptr = db.ptr();
+    let mut ac: CUdeviceptr = dc.ptr();
     let mut am: i32 = m as i32;
     let mut ak: i32 = k as i32;
     let mut an: i32 = n as i32;
@@ -719,7 +814,7 @@ pub fn gpu_matmul_f32(
         &mut an as *mut i32 as *mut _,
     ];
     let grid_x = ((total as u32) + block_dim - 1) / block_dim;
-    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
     let last = unsafe { cudaGetLastError() };
     if last != CUDA_SUCCESS {
         return Err(CudaError {
@@ -728,10 +823,15 @@ pub fn gpu_matmul_f32(
             context: "gpu_matmul_f32",
         });
     }
-    crate::device::device_sync()?;
 
+    // Sync D2H = the op's one host wait; drains the stream (todo #33).
     let mut c = vec![0.0f32; total];
-    dc.download(&mut c)?;
+    ctx.d2h_sync(&dc, &mut c)?;
+    ctx.give(da);
+    ctx.give(db);
+    ctx.give(dc);
+    ctx.unstage(sa);
+    ctx.unstage(sb);
     Ok(c)
 }
 
@@ -756,6 +856,7 @@ pub fn gpu_matmul_f32_dev(
     b: &[f32],
     n: usize,
     block_dim: u32,
+    ctx: &ExecCtx,
 ) -> Result<Vec<f32>, CudaError> {
     assert_eq!(b.len(), k * n, "gpu_matmul_dev: B length");
     let total = m * n;
@@ -765,13 +866,19 @@ pub fn gpu_matmul_f32_dev(
 
     // Stage only the activation (k*n floats) + the output (m*n floats); the
     // weight `a_ptr` is already resident and is passed straight to the kernel.
-    let db = DeviceBuf::new(k * n)?;
-    let dc = DeviceBuf::new(total)?;
-    db.upload(b)?;
+    // Scratch arena + pinned staging (todo #33): mirror of gpu_matmul_f32 —
+    // same sync policy, only the weight upload differs (residency, todo #32).
+    let nb = k * n * std::mem::size_of::<f32>();
+    let nc = total * std::mem::size_of::<f32>();
+    let db = ctx.scratch(nb)?;
+    let dc = ctx.scratch(nc)?;
+    let mut sb = ctx.stage(nb)?;
+    sb.fill(b);
+    ctx.h2d_async(&db, &sb)?;
 
     let mut aa: CUdeviceptr = a_ptr;
-    let mut ab: CUdeviceptr = db.as_ptr();
-    let mut ac: CUdeviceptr = dc.as_ptr();
+    let mut ab: CUdeviceptr = db.ptr();
+    let mut ac: CUdeviceptr = dc.ptr();
     let mut am: i32 = m as i32;
     let mut ak: i32 = k as i32;
     let mut an: i32 = n as i32;
@@ -784,7 +891,7 @@ pub fn gpu_matmul_f32_dev(
         &mut an as *mut i32 as *mut _,
     ];
     let grid_x = ((total as u32) + block_dim - 1) / block_dim;
-    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
     let last = unsafe { cudaGetLastError() };
     if last != CUDA_SUCCESS {
         return Err(CudaError {
@@ -793,10 +900,13 @@ pub fn gpu_matmul_f32_dev(
             context: "gpu_matmul_f32_dev",
         });
     }
-    crate::device::device_sync()?;
 
+    // Sync D2H = the op's one host wait; drains the stream (todo #33).
     let mut c = vec![0.0f32; total];
-    dc.download(&mut c)?;
+    ctx.d2h_sync(&dc, &mut c)?;
+    ctx.give(db);
+    ctx.give(dc);
+    ctx.unstage(sb);
     Ok(c)
 }
 
@@ -845,6 +955,7 @@ pub fn gpu_ssm_conv_decode_step(
     conv_kernel: usize,
     channels: usize,
     block_dim: u32,
+    ctx: &ExecCtx,
 ) -> Result<Vec<f32>, CudaError> {
     assert_eq!(hist.len(), channels * (conv_kernel - 1), "gpu_ssm_conv: hist length");
     assert_eq!(new_tok.len(), channels, "gpu_ssm_conv: new_tok length");
@@ -854,18 +965,30 @@ pub fn gpu_ssm_conv_decode_step(
         return Ok(vec![]);
     }
 
-    let dhist = DeviceBuf::new(hist.len())?;
-    let dnew = DeviceBuf::new(new_tok.len())?;
-    let dweight = DeviceBuf::new(weight.len())?;
-    let dout = DeviceBuf::new(channels)?;
-    dhist.upload(hist)?;
-    dnew.upload(new_tok)?;
-    dweight.upload(weight)?;
+    // Scratch arena + pinned staging (todo #33): see gpu_rmsnorm_1pw.
+    let f4 = std::mem::size_of::<f32>();
+    let nh = hist.len() * f4;
+    let nn = new_tok.len() * f4;
+    let nw = weight.len() * f4;
+    let no = channels * f4;
+    let dhist = ctx.scratch(nh)?;
+    let dnew = ctx.scratch(nn)?;
+    let dweight = ctx.scratch(nw)?;
+    let dout = ctx.scratch(no)?;
+    let mut shist = ctx.stage(nh)?;
+    let mut snew = ctx.stage(nn)?;
+    let mut sweight = ctx.stage(nw)?;
+    shist.fill(hist);
+    snew.fill(new_tok);
+    sweight.fill(weight);
+    ctx.h2d_async(&dhist, &shist)?;
+    ctx.h2d_async(&dnew, &snew)?;
+    ctx.h2d_async(&dweight, &sweight)?;
 
-    let mut ah: CUdeviceptr = dhist.as_ptr();
-    let mut an: CUdeviceptr = dnew.as_ptr();
-    let mut aw: CUdeviceptr = dweight.as_ptr();
-    let mut ao: CUdeviceptr = dout.as_ptr();
+    let mut ah: CUdeviceptr = dhist.ptr();
+    let mut an: CUdeviceptr = dnew.ptr();
+    let mut aw: CUdeviceptr = dweight.ptr();
+    let mut ao: CUdeviceptr = dout.ptr();
     let mut ach: i32 = channels as i32;
     let mut ak: i32 = conv_kernel as i32;
     let arg_ptrs: [*mut std::ffi::c_void; 6] = [
@@ -877,7 +1000,7 @@ pub fn gpu_ssm_conv_decode_step(
         &mut ak as *mut i32 as *mut _,
     ];
     let grid_x = ((channels as u32) + block_dim - 1) / block_dim;
-    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
     let last = unsafe { cudaGetLastError() };
     if last != CUDA_SUCCESS {
         return Err(CudaError {
@@ -886,10 +1009,17 @@ pub fn gpu_ssm_conv_decode_step(
             context: "gpu_ssm_conv_decode_step",
         });
     }
-    crate::device::device_sync()?;
 
+    // Sync D2H = the op's one host wait; drains the stream (todo #33).
     let mut out = vec![0.0f32; channels];
-    dout.download(&mut out)?;
+    ctx.d2h_sync(&dout, &mut out)?;
+    ctx.give(dhist);
+    ctx.give(dnew);
+    ctx.give(dweight);
+    ctx.give(dout);
+    ctx.unstage(shist);
+    ctx.unstage(snew);
+    ctx.unstage(sweight);
     Ok(out)
 }
 
@@ -985,6 +1115,7 @@ pub fn gpu_gdn_decode_step(
     num_k_heads: usize,
     num_v_heads: usize,
     head_dim: usize,
+    ctx: &ExecCtx,
 ) -> Result<Vec<f32>, CudaError> {
     let hd2 = head_dim * head_dim;
     assert_eq!(state.len(), num_v_heads * hd2, "gpu_gdn: state length");
@@ -997,27 +1128,48 @@ pub fn gpu_gdn_decode_step(
         return Ok(vec![]);
     }
 
-    let dstate = DeviceBuf::new(state.len())?;
-    let dq = DeviceBuf::new(q.len())?;
-    let dk = DeviceBuf::new(k.len())?;
-    let dv = DeviceBuf::new(v.len())?;
-    let dg = DeviceBuf::new(g.len())?;
-    let dbeta = DeviceBuf::new(beta.len())?;
-    let dout = DeviceBuf::new(num_v_heads * head_dim)?;
-    dstate.upload(state)?;
-    dq.upload(q)?;
-    dk.upload(k)?;
-    dv.upload(v)?;
-    dg.upload(g)?;
-    dbeta.upload(beta)?;
+    // Scratch arena + pinned staging (todo #33): see gpu_rmsnorm_1pw.
+    let f4 = std::mem::size_of::<f32>();
+    let nstate = state.len() * f4;
+    let nq = q.len() * f4;
+    let nk = k.len() * f4;
+    let nv = v.len() * f4;
+    let ng = g.len() * f4;
+    let nbeta = beta.len() * f4;
+    let nout = num_v_heads * head_dim * f4;
+    let dstate = ctx.scratch(nstate)?;
+    let dq = ctx.scratch(nq)?;
+    let dk = ctx.scratch(nk)?;
+    let dv = ctx.scratch(nv)?;
+    let dg = ctx.scratch(ng)?;
+    let dbeta = ctx.scratch(nbeta)?;
+    let dout = ctx.scratch(nout)?;
+    let mut sstate = ctx.stage(nstate)?;
+    let mut sq = ctx.stage(nq)?;
+    let mut sk = ctx.stage(nk)?;
+    let mut sv = ctx.stage(nv)?;
+    let mut sg = ctx.stage(ng)?;
+    let mut sbeta = ctx.stage(nbeta)?;
+    sstate.fill(state);
+    sq.fill(q);
+    sk.fill(k);
+    sv.fill(v);
+    sg.fill(g);
+    sbeta.fill(beta);
+    ctx.h2d_async(&dstate, &sstate)?;
+    ctx.h2d_async(&dq, &sq)?;
+    ctx.h2d_async(&dk, &sk)?;
+    ctx.h2d_async(&dv, &sv)?;
+    ctx.h2d_async(&dg, &sg)?;
+    ctx.h2d_async(&dbeta, &sbeta)?;
 
-    let mut ast: CUdeviceptr = dstate.as_ptr();
-    let mut aq: CUdeviceptr = dq.as_ptr();
-    let mut ak: CUdeviceptr = dk.as_ptr();
-    let mut av: CUdeviceptr = dv.as_ptr();
-    let mut ag: CUdeviceptr = dg.as_ptr();
-    let mut ab: CUdeviceptr = dbeta.as_ptr();
-    let mut ao: CUdeviceptr = dout.as_ptr();
+    let mut ast: CUdeviceptr = dstate.ptr();
+    let mut aq: CUdeviceptr = dq.ptr();
+    let mut ak: CUdeviceptr = dk.ptr();
+    let mut av: CUdeviceptr = dv.ptr();
+    let mut ag: CUdeviceptr = dg.ptr();
+    let mut ab: CUdeviceptr = dbeta.ptr();
+    let mut ao: CUdeviceptr = dout.ptr();
     let mut aq_h: i32 = num_q_heads as i32;
     let mut ak_h: i32 = num_k_heads as i32;
     let mut av_h: i32 = num_v_heads as i32;
@@ -1037,7 +1189,7 @@ pub fn gpu_gdn_decode_step(
     ];
     // One block per v-head; head_dim threads parallelise over rows j.
     let block = (head_dim as u32).min(256);
-    kernel.launch((num_v_heads as u32, 1, 1), (block, 1, 1), &arg_ptrs)?;
+    kernel.launch((num_v_heads as u32, 1, 1), (block, 1, 1), &arg_ptrs, ctx.stream_handle())?;
     let last = unsafe { cudaGetLastError() };
     if last != CUDA_SUCCESS {
         return Err(CudaError {
@@ -1046,12 +1198,26 @@ pub fn gpu_gdn_decode_step(
             context: "gpu_gdn_decode_step",
         });
     }
-    crate::device::device_sync()?;
 
     // Download the mutated state back (the CPU fn mutates in place) + out.
-    dstate.download(state)?;
+    // The sync D2H copies are the op's host waits (todo #33: no device_sync);
+    // the first one drains the exec stream, so all slots are returnable after.
+    ctx.d2h_sync(&dstate, state)?;
     let mut out_attn = vec![0.0f32; num_v_heads * head_dim];
-    dout.download(&mut out_attn)?;
+    ctx.d2h_sync(&dout, &mut out_attn)?;
+    ctx.give(dstate);
+    ctx.give(dq);
+    ctx.give(dk);
+    ctx.give(dv);
+    ctx.give(dg);
+    ctx.give(dbeta);
+    ctx.give(dout);
+    ctx.unstage(sstate);
+    ctx.unstage(sq);
+    ctx.unstage(sk);
+    ctx.unstage(sv);
+    ctx.unstage(sg);
+    ctx.unstage(sbeta);
     Ok(out_attn)
 }
 
@@ -1115,6 +1281,7 @@ pub fn gpu_gdn_l2_norm(
     n: usize,
     eps: f32,
     block_dim: u32,
+    ctx: &ExecCtx,
 ) -> Result<Vec<f32>, CudaError> {
     assert!(n > 0, "gpu_gdn_l2_norm: n > 0");
     assert_eq!(x.len() % n, 0, "gpu_gdn_l2_norm: x multiple of n");
@@ -1123,12 +1290,16 @@ pub fn gpu_gdn_l2_norm(
         return Ok(vec![]);
     }
 
-    let dx = DeviceBuf::new(x.len())?;
-    let dout = DeviceBuf::new(x.len())?;
-    dx.upload(x)?;
+    // Scratch arena + pinned staging (todo #33): see gpu_rmsnorm_1pw.
+    let nbytes = x.len() * std::mem::size_of::<f32>();
+    let dx = ctx.scratch(nbytes)?;
+    let dout = ctx.scratch(nbytes)?;
+    let mut sx = ctx.stage(nbytes)?;
+    sx.fill(x);
+    ctx.h2d_async(&dx, &sx)?;
 
-    let mut ax: CUdeviceptr = dx.as_ptr();
-    let mut aout: CUdeviceptr = dout.as_ptr();
+    let mut ax: CUdeviceptr = dx.ptr();
+    let mut aout: CUdeviceptr = dout.ptr();
     let mut an: i32 = n as i32;
     let mut arows: i32 = rows as i32;
     let mut aeps: f32 = eps;
@@ -1139,7 +1310,7 @@ pub fn gpu_gdn_l2_norm(
         &mut arows as *mut i32 as *mut _,
         &mut aeps as *mut f32 as *mut _,
     ];
-    kernel.launch((rows as u32, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    kernel.launch((rows as u32, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
     let last = unsafe { cudaGetLastError() };
     if last != CUDA_SUCCESS {
         return Err(CudaError {
@@ -1148,10 +1319,13 @@ pub fn gpu_gdn_l2_norm(
             context: "gpu_gdn_l2_norm",
         });
     }
-    crate::device::device_sync()?;
 
+    // Sync D2H = the op's one host wait; drains the stream (todo #33).
     let mut out = vec![0.0f32; x.len()];
-    dout.download(&mut out)?;
+    ctx.d2h_sync(&dout, &mut out)?;
+    ctx.give(dx);
+    ctx.give(dout);
+    ctx.unstage(sx);
     Ok(out)
 }
 
@@ -1192,6 +1366,7 @@ pub fn gpu_swiglu_split(
     gate: &[f32],
     up: &[f32],
     block_dim: u32,
+    ctx: &ExecCtx,
 ) -> Result<Vec<f32>, CudaError> {
     assert_eq!(gate.len(), up.len(), "gpu_swiglu_split: gate/up length");
     let n = gate.len();
@@ -1199,15 +1374,21 @@ pub fn gpu_swiglu_split(
         return Ok(vec![]);
     }
 
-    let dgate = DeviceBuf::new(n)?;
-    let dup = DeviceBuf::new(n)?;
-    let dout = DeviceBuf::new(n)?;
-    dgate.upload(gate)?;
-    dup.upload(up)?;
+    // Scratch arena + pinned staging (todo #33): see gpu_rmsnorm_1pw.
+    let nbytes = n * std::mem::size_of::<f32>();
+    let dgate = ctx.scratch(nbytes)?;
+    let dup = ctx.scratch(nbytes)?;
+    let dout = ctx.scratch(nbytes)?;
+    let mut sgate = ctx.stage(nbytes)?;
+    let mut sup = ctx.stage(nbytes)?;
+    sgate.fill(gate);
+    sup.fill(up);
+    ctx.h2d_async(&dgate, &sgate)?;
+    ctx.h2d_async(&dup, &sup)?;
 
-    let mut agate: CUdeviceptr = dgate.as_ptr();
-    let mut aup: CUdeviceptr = dup.as_ptr();
-    let mut aout: CUdeviceptr = dout.as_ptr();
+    let mut agate: CUdeviceptr = dgate.ptr();
+    let mut aup: CUdeviceptr = dup.ptr();
+    let mut aout: CUdeviceptr = dout.ptr();
     let mut an: i32 = n as i32;
     let arg_ptrs: [*mut std::ffi::c_void; 4] = [
         &mut agate as *mut CUdeviceptr as *mut _,
@@ -1216,7 +1397,7 @@ pub fn gpu_swiglu_split(
         &mut an as *mut i32 as *mut _,
     ];
     let grid_x = ((n as u32) + block_dim - 1) / block_dim;
-    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
     let last = unsafe { cudaGetLastError() };
     if last != CUDA_SUCCESS {
         return Err(CudaError {
@@ -1225,10 +1406,15 @@ pub fn gpu_swiglu_split(
             context: "gpu_swiglu_split",
         });
     }
-    crate::device::device_sync()?;
 
+    // Sync D2H = the op's one host wait; drains the stream (todo #33).
     let mut out = vec![0.0f32; n];
-    dout.download(&mut out)?;
+    ctx.d2h_sync(&dout, &mut out)?;
+    ctx.give(dgate);
+    ctx.give(dup);
+    ctx.give(dout);
+    ctx.unstage(sgate);
+    ctx.unstage(sup);
     Ok(out)
 }
 
@@ -1302,6 +1488,7 @@ pub fn gpu_softmax(
     x: &[f32],
     n: usize,
     block_dim: u32,
+    ctx: &ExecCtx,
 ) -> Result<Vec<f32>, CudaError> {
     assert!(n > 0, "gpu_softmax: n > 0");
     assert_eq!(x.len() % n, 0, "gpu_softmax: x multiple of n");
@@ -1310,12 +1497,16 @@ pub fn gpu_softmax(
         return Ok(vec![]);
     }
 
-    let dx = DeviceBuf::new(x.len())?;
-    let dout = DeviceBuf::new(x.len())?;
-    dx.upload(x)?;
+    // Scratch arena + pinned staging (todo #33): see gpu_rmsnorm_1pw.
+    let nbytes = x.len() * std::mem::size_of::<f32>();
+    let dx = ctx.scratch(nbytes)?;
+    let dout = ctx.scratch(nbytes)?;
+    let mut sx = ctx.stage(nbytes)?;
+    sx.fill(x);
+    ctx.h2d_async(&dx, &sx)?;
 
-    let mut ax: CUdeviceptr = dx.as_ptr();
-    let mut aout: CUdeviceptr = dout.as_ptr();
+    let mut ax: CUdeviceptr = dx.ptr();
+    let mut aout: CUdeviceptr = dout.ptr();
     let mut an: i32 = n as i32;
     let mut arows: i32 = rows as i32;
     let arg_ptrs: [*mut std::ffi::c_void; 4] = [
@@ -1324,7 +1515,7 @@ pub fn gpu_softmax(
         &mut an as *mut i32 as *mut _,
         &mut arows as *mut i32 as *mut _,
     ];
-    kernel.launch((rows as u32, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    kernel.launch((rows as u32, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
     let last = unsafe { cudaGetLastError() };
     if last != CUDA_SUCCESS {
         return Err(CudaError {
@@ -1333,10 +1524,13 @@ pub fn gpu_softmax(
             context: "gpu_softmax",
         });
     }
-    crate::device::device_sync()?;
 
+    // Sync D2H = the op's one host wait; drains the stream (todo #33).
     let mut out = vec![0.0f32; x.len()];
-    dout.download(&mut out)?;
+    ctx.d2h_sync(&dout, &mut out)?;
+    ctx.give(dx);
+    ctx.give(dout);
+    ctx.unstage(sx);
     Ok(out)
 }
 
@@ -1399,23 +1593,29 @@ extern "C" __global__ void softplus(
 
 /// Shared launcher for the three elementwise unary activations: upload x,
 /// run the one-thread-per-element kernel, download out. `grid` covers all n
-/// elements. Returns the output vector.
+/// elements. Returns the output vector. `op_name` is the error context label;
+/// `ctx` is the exec context (todo #33 scratch/stream plumbing).
 fn gpu_unary_activation(
     kernel: &Kernel,
     x: &[f32],
     block_dim: u32,
-    ctx: &'static str,
+    op_name: &'static str,
+    ctx: &ExecCtx,
 ) -> Result<Vec<f32>, CudaError> {
     let n = x.len();
     if n == 0 {
         return Ok(vec![]);
     }
-    let dx = DeviceBuf::new(n)?;
-    let dout = DeviceBuf::new(n)?;
-    dx.upload(x)?;
+    // Scratch arena + pinned staging (todo #33): see gpu_rmsnorm_1pw.
+    let nbytes = n * std::mem::size_of::<f32>();
+    let dx = ctx.scratch(nbytes)?;
+    let dout = ctx.scratch(nbytes)?;
+    let mut sx = ctx.stage(nbytes)?;
+    sx.fill(x);
+    ctx.h2d_async(&dx, &sx)?;
 
-    let mut ax: CUdeviceptr = dx.as_ptr();
-    let mut aout: CUdeviceptr = dout.as_ptr();
+    let mut ax: CUdeviceptr = dx.ptr();
+    let mut aout: CUdeviceptr = dout.ptr();
     let mut an: i32 = n as i32;
     let arg_ptrs: [*mut std::ffi::c_void; 3] = [
         &mut ax as *mut CUdeviceptr as *mut _,
@@ -1423,35 +1623,38 @@ fn gpu_unary_activation(
         &mut an as *mut i32 as *mut _,
     ];
     let grid_x = ((n as u32) + block_dim - 1) / block_dim;
-    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
     let last = unsafe { cudaGetLastError() };
     if last != CUDA_SUCCESS {
         return Err(CudaError {
             code: last,
             message: "cudaGetLastError after launch".into(),
-            context: ctx,
+            context: op_name,
         });
     }
-    crate::device::device_sync()?;
 
+    // Sync D2H = the op's one host wait; drains the stream (todo #33).
     let mut out = vec![0.0f32; n];
-    dout.download(&mut out)?;
+    ctx.d2h_sync(&dout, &mut out)?;
+    ctx.give(dx);
+    ctx.give(dout);
+    ctx.unstage(sx);
     Ok(out)
 }
 
 /// GPU sigmoid (Tier 2). Parity-tested against `act::sigmoid_into` below.
-pub fn gpu_sigmoid(kernel: &Kernel, x: &[f32], block_dim: u32) -> Result<Vec<f32>, CudaError> {
-    gpu_unary_activation(kernel, x, block_dim, "gpu_sigmoid")
+pub fn gpu_sigmoid(kernel: &Kernel, x: &[f32], block_dim: u32, ctx: &ExecCtx) -> Result<Vec<f32>, CudaError> {
+    gpu_unary_activation(kernel, x, block_dim, "gpu_sigmoid", ctx)
 }
 
 /// GPU silu (Tier 2). Parity-tested against `act::silu` below.
-pub fn gpu_silu(kernel: &Kernel, x: &[f32], block_dim: u32) -> Result<Vec<f32>, CudaError> {
-    gpu_unary_activation(kernel, x, block_dim, "gpu_silu")
+pub fn gpu_silu(kernel: &Kernel, x: &[f32], block_dim: u32, ctx: &ExecCtx) -> Result<Vec<f32>, CudaError> {
+    gpu_unary_activation(kernel, x, block_dim, "gpu_silu", ctx)
 }
 
 /// GPU softplus (Tier 2). Parity-tested against `act::softplus_into` below.
-pub fn gpu_softplus(kernel: &Kernel, x: &[f32], block_dim: u32) -> Result<Vec<f32>, CudaError> {
-    gpu_unary_activation(kernel, x, block_dim, "gpu_softplus")
+pub fn gpu_softplus(kernel: &Kernel, x: &[f32], block_dim: u32, ctx: &ExecCtx) -> Result<Vec<f32>, CudaError> {
+    gpu_unary_activation(kernel, x, block_dim, "gpu_softplus", ctx)
 }
 
 /// Rotary position embedding kernel source (parity with `apply_rotary`).
@@ -1506,6 +1709,7 @@ pub fn gpu_apply_rotary(
     x: &[f32],
     angles: &[f32],
     block_dim: u32,
+    ctx: &ExecCtx,
 ) -> Result<Vec<f32>, CudaError> {
     let head_dim = x.len();
     let half = angles.len();
@@ -1514,15 +1718,23 @@ pub fn gpu_apply_rotary(
         return Ok(vec![]);
     }
 
-    let dx = DeviceBuf::new(head_dim)?;
-    let dang = DeviceBuf::new(half)?;
-    let dout = DeviceBuf::new(head_dim)?;
-    dx.upload(x)?;
-    dang.upload(angles)?;
+    // Scratch arena + pinned staging (todo #33): see gpu_rmsnorm_1pw.
+    let f4 = std::mem::size_of::<f32>();
+    let nhd = head_dim * f4;
+    let nhalf = half * f4;
+    let dx = ctx.scratch(nhd)?;
+    let dang = ctx.scratch(nhalf)?;
+    let dout = ctx.scratch(nhd)?;
+    let mut sx = ctx.stage(nhd)?;
+    let mut sang = ctx.stage(nhalf)?;
+    sx.fill(x);
+    sang.fill(angles);
+    ctx.h2d_async(&dx, &sx)?;
+    ctx.h2d_async(&dang, &sang)?;
 
-    let mut ax: CUdeviceptr = dx.as_ptr();
-    let mut aout: CUdeviceptr = dout.as_ptr();
-    let mut aang: CUdeviceptr = dang.as_ptr();
+    let mut ax: CUdeviceptr = dx.ptr();
+    let mut aout: CUdeviceptr = dout.ptr();
+    let mut aang: CUdeviceptr = dang.ptr();
     let mut ahd: i32 = head_dim as i32;
     let mut ahalf: i32 = half as i32;
     let arg_ptrs: [*mut std::ffi::c_void; 5] = [
@@ -1534,7 +1746,7 @@ pub fn gpu_apply_rotary(
     ];
     // One block, head_dim threads (covers all pairs + tail).
     let grid_x = ((head_dim as u32) + block_dim - 1) / block_dim;
-    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
     let last = unsafe { cudaGetLastError() };
     if last != CUDA_SUCCESS {
         return Err(CudaError {
@@ -1543,10 +1755,15 @@ pub fn gpu_apply_rotary(
             context: "gpu_apply_rotary",
         });
     }
-    crate::device::device_sync()?;
 
+    // Sync D2H = the op's one host wait; drains the stream (todo #33).
     let mut out = vec![0.0f32; head_dim];
-    dout.download(&mut out)?;
+    ctx.d2h_sync(&dout, &mut out)?;
+    ctx.give(dx);
+    ctx.give(dang);
+    ctx.give(dout);
+    ctx.unstage(sx);
+    ctx.unstage(sang);
     Ok(out)
 }
 
@@ -1616,21 +1833,28 @@ extern "C" __global__ void topk(
 /// Returns `(values, indices)` of the top-`k` of `values` in the CPU's exact
 /// (value desc, index asc) order — indices MUST match `topk`'s output. Runs a
 /// single-thread selection kernel (n = router width, k = top-k; both tiny).
-pub fn gpu_topk(kernel: &Kernel, values: &[f32], k: usize) -> Result<(Vec<f32>, Vec<i32>), CudaError> {
+pub fn gpu_topk(kernel: &Kernel, values: &[f32], k: usize, ctx: &ExecCtx) -> Result<(Vec<f32>, Vec<i32>), CudaError> {
     let n = values.len();
     let m = n.min(k);
     if m == 0 {
         return Ok((vec![], vec![]));
     }
 
-    let dv = DeviceBuf::new(n)?;
-    let dove = DeviceBuf::new(m)?;
-    let dio = DeviceBuf::new(m)?;
-    dv.upload(values)?;
+    // Scratch arena + pinned staging (todo #33): see gpu_rmsnorm_1pw. The
+    // index output is i32 (same 4-byte width as the f32 value output).
+    let f4 = std::mem::size_of::<f32>();
+    let nv = n * f4;
+    let nm = m * f4;
+    let dv = ctx.scratch(nv)?;
+    let dove = ctx.scratch(nm)?;
+    let dio = ctx.scratch(nm)?;
+    let mut sv = ctx.stage(nv)?;
+    sv.fill(values);
+    ctx.h2d_async(&dv, &sv)?;
 
-    let mut av: CUdeviceptr = dv.as_ptr();
-    let mut aove: CUdeviceptr = dove.as_ptr();
-    let mut aoi: CUdeviceptr = dio.as_ptr();
+    let mut av: CUdeviceptr = dv.ptr();
+    let mut aove: CUdeviceptr = dove.ptr();
+    let mut aoi: CUdeviceptr = dio.ptr();
     let mut an: i32 = n as i32;
     let mut ak: i32 = k as i32;
     let arg_ptrs: [*mut std::ffi::c_void; 5] = [
@@ -1641,7 +1865,7 @@ pub fn gpu_topk(kernel: &Kernel, values: &[f32], k: usize) -> Result<(Vec<f32>, 
         &mut ak as *mut i32 as *mut _,
     ];
     // Single block, single thread (selection is serial + tiny).
-    kernel.launch((1, 1, 1), (1, 1, 1), &arg_ptrs)?;
+    kernel.launch((1, 1, 1), (1, 1, 1), &arg_ptrs, ctx.stream_handle())?;
     let last = unsafe { cudaGetLastError() };
     if last != CUDA_SUCCESS {
         return Err(CudaError {
@@ -1650,12 +1874,17 @@ pub fn gpu_topk(kernel: &Kernel, values: &[f32], k: usize) -> Result<(Vec<f32>, 
             context: "gpu_topk",
         });
     }
-    crate::device::device_sync()?;
 
+    // Sync D2H copies = the op's host waits; the first drains the stream
+    // (todo #33), so all slots are returnable after.
     let mut vals = vec![0.0f32; m];
     let mut idx = vec![0i32; m];
-    dove.download(&mut vals)?;
-    dio.download(&mut idx)?;
+    ctx.d2h_sync(&dove, &mut vals)?;
+    ctx.d2h_sync(&dio, &mut idx)?;
+    ctx.give(dv);
+    ctx.give(dove);
+    ctx.give(dio);
+    ctx.unstage(sv);
     Ok((vals, idx))
 }
 
@@ -1790,6 +2019,7 @@ pub fn gpu_attention_sel(
     head_dim: usize,
     kq_scale: f32,
     block_dim: u32,
+    ctx: &ExecCtx,
 ) -> Result<Vec<f32>, CudaError> {
     let q_row_len = n_q_heads * head_dim;
     let kv_row_len = n_kv_heads * head_dim;
@@ -1802,21 +2032,34 @@ pub fn gpu_attention_sel(
         return Ok(vec![]);
     }
 
-    let dq = DeviceBuf::new(q.len())?;
-    let dk = DeviceBuf::new(k.len())?;
-    let dv = DeviceBuf::new(v.len())?;
-    let dsel = DeviceBuf::new(sel.len())?;
-    let dout = DeviceBuf::new(q.len())?;
-    dq.upload(q)?;
-    dk.upload(k)?;
-    dv.upload(v)?;
-    dsel.upload(sel)?;
+    // Scratch arena + pinned staging (todo #33): see gpu_rmsnorm_1pw.
+    let f4 = std::mem::size_of::<f32>();
+    let nq = q.len() * f4;
+    let nkv = k.len() * f4;
+    let nsel = sel.len() * f4;
+    let dq = ctx.scratch(nq)?;
+    let dk = ctx.scratch(nkv)?;
+    let dv = ctx.scratch(nkv)?;
+    let dsel = ctx.scratch(nsel)?;
+    let dout = ctx.scratch(nq)?;
+    let mut sq = ctx.stage(nq)?;
+    let mut sk = ctx.stage(nkv)?;
+    let mut sv = ctx.stage(nkv)?;
+    let mut ssel = ctx.stage(nsel)?;
+    sq.fill(q);
+    sk.fill(k);
+    sv.fill(v);
+    ssel.fill(sel);
+    ctx.h2d_async(&dq, &sq)?;
+    ctx.h2d_async(&dk, &sk)?;
+    ctx.h2d_async(&dv, &sv)?;
+    ctx.h2d_async(&dsel, &ssel)?;
 
-    let mut aq: CUdeviceptr = dq.as_ptr();
-    let mut ak: CUdeviceptr = dk.as_ptr();
-    let mut av: CUdeviceptr = dv.as_ptr();
-    let mut asel: CUdeviceptr = dsel.as_ptr();
-    let mut ao: CUdeviceptr = dout.as_ptr();
+    let mut aq: CUdeviceptr = dq.ptr();
+    let mut ak: CUdeviceptr = dk.ptr();
+    let mut av: CUdeviceptr = dv.ptr();
+    let mut asel: CUdeviceptr = dsel.ptr();
+    let mut ao: CUdeviceptr = dout.ptr();
     let mut an_q: i32 = n_q as i32;
     let mut an_kv: i32 = n_kv as i32;
     let mut aq_h: i32 = n_q_heads as i32;
@@ -1837,7 +2080,7 @@ pub fn gpu_attention_sel(
         &mut ascale as *mut f32 as *mut _,
     ];
     let grid_x = ((total as u32) + block_dim - 1) / block_dim;
-    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs)?;
+    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
     let last = unsafe { cudaGetLastError() };
     if last != CUDA_SUCCESS {
         return Err(CudaError {
@@ -1846,16 +2089,26 @@ pub fn gpu_attention_sel(
             context: "gpu_attention_sel",
         });
     }
-    crate::device::device_sync()?;
 
+    // Sync D2H = the op's one host wait; drains the stream (todo #33).
     let mut out = vec![0.0f32; q.len()];
-    dout.download(&mut out)?;
+    ctx.d2h_sync(&dout, &mut out)?;
+    ctx.give(dq);
+    ctx.give(dk);
+    ctx.give(dv);
+    ctx.give(dsel);
+    ctx.give(dout);
+    ctx.unstage(sq);
+    ctx.unstage(sk);
+    ctx.unstage(sv);
+    ctx.unstage(ssel);
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::DeviceBuf;
     use barellm_core::ops::act::{sigmoid_into, silu, softplus, swiglu_split};
     use barellm_core::ops::attention::attention_sel;
     use barellm_core::ops::gdn::{gdn_decode_step, gdn_l2_norm};
@@ -1917,7 +2170,9 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
             &mut aout as *mut CUdeviceptr as *mut _,
             &mut an as *mut i32 as *mut _,
         ];
-        k.launch((1, 1, 1), (n as u32, 1, 1), &args).unwrap();
+        // Legacy path on purpose: this diagnostic isolates NVRTC + launch +
+        // copies, so it stays on the NULL (default) stream — todo #33.
+        k.launch((1, 1, 1), (n as u32, 1, 1), &args, std::ptr::null_mut()).unwrap();
         crate::device::device_sync().unwrap();
         let mut out = vec![0.0f32; n];
         dout.download(&mut out).unwrap();
@@ -1957,7 +2212,8 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         rmsnorm_1pw(&mut cpu_out, &x, &w, eps);
 
         // GPU.
-        let gpu_out = gpu_rmsnorm_1pw(&some_kernel, &x, &w, eps, 256).expect("gpu rmsnorm");
+        let ctx = test_ctx();
+        let gpu_out = gpu_rmsnorm_1pw(&some_kernel, &x, &w, eps, 256, &ctx).expect("gpu rmsnorm");
 
         // Tier 1: bit-exact parity (the whole point of determinism-first).
         assert_bit_exact(&gpu_out, &cpu_out, "rmsnorm");
@@ -1979,7 +2235,8 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         let eps = 1e-6f32;
         let mut cpu = vec![0.0f32; n];
         rmsnorm_plain(&mut cpu, &x, &w, eps);
-        let gpu = gpu_rmsnorm_plain(&k, &x, &w, eps, 128).expect("gpu rmsnorm_plain");
+        let ctx = test_ctx();
+        let gpu = gpu_rmsnorm_plain(&k, &x, &w, eps, 128, &ctx).expect("gpu rmsnorm_plain");
         assert_bit_exact(&gpu, &cpu, "rmsnorm_plain");
     }
 
@@ -2002,7 +2259,8 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         let eps = 1e-6f32;
         let mut cpu = vec![0.0f32; n];
         rmsnorm_gated(&mut cpu, &x, &w, &gate, eps);
-        let gpu = gpu_rmsnorm_gated(&k, &x, &w, &gate, eps, 128).expect("gpu rmsnorm_gated");
+        let ctx = test_ctx();
+        let gpu = gpu_rmsnorm_gated(&k, &x, &w, &gate, eps, 128, &ctx).expect("gpu rmsnorm_gated");
         assert_parity_ulp(&gpu, &cpu, 4, "rmsnorm_gated");
     }
 
@@ -2028,7 +2286,8 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         let eps = 1e-6f32;
         let mut cpu = vec![0.0f32; x.len()];
         rms_norm_col3d(&mut cpu, &x, &w, dim, hc, nt, eps);
-        let gpu = gpu_rms_norm_col3d(&k, &x, &w, dim, hc, nt, eps, 64).expect("gpu col3d");
+        let ctx = test_ctx();
+        let gpu = gpu_rms_norm_col3d(&k, &x, &w, dim, hc, nt, eps, 64, &ctx).expect("gpu col3d");
         assert_bit_exact(&gpu, &cpu, "rms_norm_col3d");
     }
 
@@ -2080,7 +2339,8 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         matvec_f32(&a, m, k, &x, &mut cpu_out);
 
         // GPU.
-        let gpu_out = gpu_matvec_f32(&some_kernel, &a, m, k, &x, 256).expect("gpu matvec");
+        let ctx = test_ctx();
+        let gpu_out = gpu_matvec_f32(&some_kernel, &a, m, k, &x, 256, &ctx).expect("gpu matvec");
 
         // Tier 1: bit-exact parity.
         assert_bit_exact(&gpu_out, &cpu_out, "matvec");
@@ -2120,15 +2380,17 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         matvec_f32(&a, m, k, &x, &mut cpu_out);
 
         // Upload the weight to a resident device buffer, then matvec with the
-        // device pointer (the VRAM-residency path).
+        // device pointer (the VRAM-residency path). The resident weight is a
+        // one-shot DeviceBuf upload (todo #32) — NOT arena scratch.
         let da = DeviceBuf::new(m * k).expect("resident weight alloc");
         da.upload(&a).expect("resident weight upload");
+        let ctx = test_ctx();
         let dev_out =
-            gpu_matvec_f32_dev(&some_kernel, da.as_ptr(), m, k, &x, 256).expect("gpu matvec dev");
+            gpu_matvec_f32_dev(&some_kernel, da.as_ptr(), m, k, &x, 256, &ctx).expect("gpu matvec dev");
 
         // Tier 1: bit-exact parity with the CPU golden AND the host-slice GPU.
         assert_bit_exact(&dev_out, &cpu_out, "matvec_dev");
-        let host_out = gpu_matvec_f32(&some_kernel, &a, m, k, &x, 256).expect("gpu matvec host");
+        let host_out = gpu_matvec_f32(&some_kernel, &a, m, k, &x, 256, &ctx).expect("gpu matvec host");
         assert_bit_exact(&dev_out, &host_out, "matvec_dev_vs_host");
     }
 
@@ -2178,7 +2440,8 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         matmul_f32(&a, m, k, &b, n, &mut cpu_out);
 
         // GPU.
-        let gpu_out = gpu_matmul_f32(&some_kernel, &a, m, k, &b, n, 256).expect("gpu matmul");
+        let ctx = test_ctx();
+        let gpu_out = gpu_matmul_f32(&some_kernel, &a, m, k, &b, n, 256, &ctx).expect("gpu matmul");
 
         // Tier 1: bit-exact parity.
         assert_bit_exact(&gpu_out, &cpu_out, "matmul");
@@ -2217,16 +2480,18 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         matmul_f32(&a, m, k, &b, n, &mut cpu_out);
 
         // Upload the weight to a resident device buffer, then matmul with the
-        // device pointer (the VRAM-residency path).
+        // device pointer (the VRAM-residency path). One-shot weight upload —
+        // NOT arena scratch (todo #32/#33).
         let da = DeviceBuf::new(m * k).expect("resident weight alloc");
         da.upload(&a).expect("resident weight upload");
+        let ctx = test_ctx();
         let dev_out =
-            gpu_matmul_f32_dev(&some_kernel, da.as_ptr(), m, k, &b, n, 256)
+            gpu_matmul_f32_dev(&some_kernel, da.as_ptr(), m, k, &b, n, 256, &ctx)
                 .expect("gpu matmul dev");
 
         // Tier 1: bit-exact parity with the CPU golden AND the host-slice GPU.
         assert_bit_exact(&dev_out, &cpu_out, "matmul_dev");
-        let host_out = gpu_matmul_f32(&some_kernel, &a, m, k, &b, n, 256).expect("gpu matmul host");
+        let host_out = gpu_matmul_f32(&some_kernel, &a, m, k, &b, n, 256, &ctx).expect("gpu matmul host");
         assert_bit_exact(&dev_out, &host_out, "matmul_dev_vs_host");
     }
 
@@ -2287,8 +2552,9 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         ssm_conv_decode_step(&mut cpu_out, &mut cpu_hist, &new_tok, &weight, conv_kernel, channels);
 
         // GPU (compute-only; hist unchanged).
+        let ctx = test_ctx();
         let gpu_out =
-            gpu_ssm_conv_decode_step(&some_kernel, &hist, &new_tok, &weight, conv_kernel, channels, 256)
+            gpu_ssm_conv_decode_step(&some_kernel, &hist, &new_tok, &weight, conv_kernel, channels, 256, &ctx)
                 .expect("gpu ssm_conv");
 
         // Tier 1: bit-exact parity.
@@ -2378,6 +2644,7 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
 
         // GPU (mutates its own state copy + returns out).
         let mut gpu_state = state.clone();
+        let ctx = test_ctx();
         let gpu_out = gpu_gdn_decode_step(
             &some_kernel,
             &mut gpu_state,
@@ -2390,6 +2657,7 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
             num_k_heads,
             num_v_heads,
             head_dim,
+            &ctx,
         )
         .expect("gpu gdn");
 
@@ -2462,7 +2730,7 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         );
 
         let gpu_out = gpu_attention_sel(
-            &some_kernel, &q, &k, &v, &sel, n_q, n_kv, n_q_heads, n_kv_heads, head_dim, kq_scale, 256,
+            &some_kernel, &q, &k, &v, &sel, n_q, n_kv, n_q_heads, n_kv_heads, head_dim, kq_scale, 256, &test_ctx(),
         )
         .expect("gpu attention_sel");
 
@@ -2480,7 +2748,7 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
             &mut cpu_zero, &q, &k, &v, &sel_masked, n_q, n_kv, n_q_heads, n_kv_heads, head_dim, kq_scale,
         );
         let gpu_zero = gpu_attention_sel(
-            &some_kernel, &q, &k, &v, &sel_masked, n_q, n_kv, n_q_heads, n_kv_heads, head_dim, kq_scale, 256,
+            &some_kernel, &q, &k, &v, &sel_masked, n_q, n_kv, n_q_heads, n_kv_heads, head_dim, kq_scale, 256, &test_ctx(),
         )
         .expect("gpu attention_sel masked");
         assert_eq!(cpu_zero, vec![0.0; n_q * q_row_len]);
@@ -2531,7 +2799,8 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         gdn_l2_norm(&mut cpu_out, &x, n, eps);
 
         // GPU.
-        let gpu_out = gpu_gdn_l2_norm(&some_kernel, &x, n, eps, 128).expect("gpu gdn_l2_norm");
+        let ctx = test_ctx();
+        let gpu_out = gpu_gdn_l2_norm(&some_kernel, &x, n, eps, 128, &ctx).expect("gpu gdn_l2_norm");
 
         // Tier 1: bit-exact parity.
         assert_bit_exact(&gpu_out, &cpu_out, "gdn_l2_norm");
@@ -2587,7 +2856,8 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         swiglu_split(&mut cpu_out, &gate, &up);
 
         // GPU.
-        let gpu_out = gpu_swiglu_split(&some_kernel, &gate, &up, 256).expect("gpu swiglu");
+        let ctx = test_ctx();
+        let gpu_out = gpu_swiglu_split(&some_kernel, &gate, &up, 256, &ctx).expect("gpu swiglu");
 
         // Tier 2: tolerance parity. Observed GPU-vs-CPU divergence for swiglu
         // is 3 ULP (silu's exp differs by up to ~2, composed with the final
@@ -2664,16 +2934,24 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
 
         // CPU + GPU, per row (widths differ, so one launch per row; the
         // kernel takes a single n per call).
+        let ctx = test_ctx();
         let mut off = 0;
         for &n in &row_ns {
             let seg = &x[off..off + n];
             let mut cpu = vec![0.0f32; n];
             softmax(&mut cpu, seg);
-            let gpu = gpu_softmax(&some_kernel, seg, n, 128).expect("gpu softmax");
+            let gpu = gpu_softmax(&some_kernel, seg, n, 128, &ctx).expect("gpu softmax");
             // Tier 2: tolerance parity with the documented budget.
             assert_parity_ulp(&gpu, &cpu, 4, "softmax");
             off += n;
         }
+    }
+
+    /// Exec context for the parity tests (todo #33). The `Cuda::init`
+    /// guards have established the context by the time this runs; a stream
+    /// creation failure here is a real test failure, not a skip.
+    fn test_ctx() -> ExecCtx {
+        ExecCtx::new().expect("exec ctx (test)")
     }
 
     /// Build a kernel from an explicit source, or skip if no GPU.
@@ -2719,7 +2997,7 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         let x = lcg_range(n, 12.0, 0x516d_6f69_645f_0001);
         let mut cpu = vec![0.0f32; n];
         sigmoid_into(&mut cpu, &x);
-        let gpu = gpu_sigmoid(&k, &x, 256).expect("gpu sigmoid");
+        let gpu = gpu_sigmoid(&k, &x, 256, &test_ctx()).expect("gpu sigmoid");
         assert_parity_ulp(&gpu, &cpu, 4, "sigmoid");
     }
 
@@ -2734,7 +3012,7 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         let n = 4096usize;
         let x = lcg_range(n, 12.0, 0x516c_753f_0000_0002);
         let cpu: Vec<f32> = x.iter().map(|&z| silu(z)).collect();
-        let gpu = gpu_silu(&k, &x, 256).expect("gpu silu");
+        let gpu = gpu_silu(&k, &x, 256, &test_ctx()).expect("gpu silu");
         assert_parity_ulp(&gpu, &cpu, 4, "silu");
     }
 
@@ -2760,7 +3038,7 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         }
         x.extend(bx);
         let cpu: Vec<f32> = x.iter().map(|&z| softplus(z)).collect();
-        let gpu = gpu_softplus(&k, &x, 256).expect("gpu softplus");
+        let gpu = gpu_softplus(&k, &x, 256, &test_ctx()).expect("gpu softplus");
         // softplus composes expf AND logf, and near z→−∞ the output → e^z
         // (tiny). There, log(1+e^z) amplifies the libm gap into a LARGE ULP
         // distance even though the *relative* error stays ~1e-7 (measured:
@@ -2799,7 +3077,7 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         let x = lcg_range(head_dim, 1.0, 0x40f9_0000_0000_000a);
         let mut cpu = vec![0.0f32; head_dim];
         apply_rotary(&mut cpu, &x, &angles);
-        let gpu = gpu_apply_rotary(&k, &x, &angles, 256).expect("gpu apply_rotary");
+        let gpu = gpu_apply_rotary(&k, &x, &angles, 256, &test_ctx()).expect("gpu apply_rotary");
         assert_parity_ulp(&gpu, &cpu, 4, "apply_rotary");
     }
 
@@ -2815,32 +3093,33 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
             Some(k) => k,
             None => return,
         };
+        let ctx = test_ctx();
 
         // Case 1: router shape — 256 distinct-ish logits, top-8.
         let logits: Vec<f32> = (0..256).map(|i| ((i * 37) % 256) as f32 / 256.0).collect();
         let (cv, ci) = topk(&logits, 8);
-        let (gv, gi) = gpu_topk(&k, &logits, 8).expect("gpu topk");
+        let (gv, gi) = gpu_topk(&k, &logits, 8, &ctx).expect("gpu topk");
         assert_eq!(gi, ci.iter().map(|&i| i as i32).collect::<Vec<_>>(), "topk indices (router)");
         assert_eq!(gv, cv, "topk values (router)");
 
         // Case 2: heavy ties — many equal values; must pick LOWER indices.
         let tied = vec![5.0f32, 1.0, 5.0, 5.0, 2.0, 5.0, 0.5, 5.0, 3.0, 5.0];
         let (cv, ci) = topk(&tied, 6);
-        let (gv, gi) = gpu_topk(&k, &tied, 6).expect("gpu topk ties");
+        let (gv, gi) = gpu_topk(&k, &tied, 6, &ctx).expect("gpu topk ties");
         assert_eq!(gi, ci.iter().map(|&i| i as i32).collect::<Vec<_>>(), "topk indices (ties)");
         assert_eq!(gv, cv, "topk values (ties)");
 
         // Case 3: k > n clamps to n.
         let small = [7.0f32, 2.0, 9.0, 1.0];
         let (cv, ci) = topk(&small, 10);
-        let (gv, gi) = gpu_topk(&k, &small, 10).expect("gpu topk clamp");
+        let (gv, gi) = gpu_topk(&k, &small, 10, &ctx).expect("gpu topk clamp");
         assert_eq!(gi, ci.iter().map(|&i| i as i32).collect::<Vec<_>>(), "topk indices (clamp)");
         assert_eq!(gv, cv, "topk values (clamp)");
 
         // Case 4: all-equal — every tie, pure index order.
         let eq = [4.0f32; 12];
         let (cv, ci) = topk(&eq, 5);
-        let (gv, gi) = gpu_topk(&k, &eq, 5).expect("gpu topk equal");
+        let (gv, gi) = gpu_topk(&k, &eq, 5, &ctx).expect("gpu topk equal");
         assert_eq!(gi, ci.iter().map(|&i| i as i32).collect::<Vec<_>>(), "topk indices (all-equal)");
         assert_eq!(gv, cv, "topk values (all-equal)");
     }
@@ -2902,7 +3181,8 @@ extern "C" __global__ void probe(
             &mut an as *mut i32 as *mut _,
         ];
         let grid = ((n as u32) + 255) / 256;
-        k.launch((grid, 1, 1), (256, 1, 1), &args).unwrap();
+        // Legacy path on purpose (diagnostic probe): NULL stream — todo #33.
+        k.launch((grid, 1, 1), (256, 1, 1), &args, std::ptr::null_mut()).unwrap();
         crate::device::device_sync().unwrap();
         let mut ge = vec![0.0f32; n];
         let mut gl = vec![0.0f32; n];

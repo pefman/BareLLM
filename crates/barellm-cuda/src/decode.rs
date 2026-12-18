@@ -19,6 +19,7 @@
 // - qwen4exp.cpp:452–584, 676–720, 814–946, 1013–1090 (block + graph)
 
 use crate::composites::{HcMixKernels, HcMlpGpu, WeightSrc, gpu_hc_combine, gpu_hc_mix};
+use crate::device::ExecCtx;
 use crate::kernels::{
     Kernel, gpu_apply_rotary, gpu_attention_sel, gpu_gdn_decode_step, gpu_gdn_l2_norm,
     gpu_matvec_f32, gpu_matvec_f32_dev, gpu_rmsnorm_1pw, gpu_rmsnorm_plain, gpu_sigmoid, gpu_silu,
@@ -140,6 +141,12 @@ pub struct DecodeGpu {
     /// (decode is single-threaded; the kernel fields above are already
     /// non-`Send`/`Sync` raw-pointer wrappers).
     pub weights: RefCell<ResidencyState>,
+    /// Execution context (todo #33): one explicit exec stream + scratch arena
+    /// + pinned staging pools, shared by every op of every token. Built once
+    /// with the kernel set (the CUDA context must already exist — callers
+    /// init first); wrappers borrow it per op and never hold arena borrows
+    /// across a launch (see `crate::device::ExecCtx`).
+    pub exec: ExecCtx,
 }
 
 impl DecodeGpu {
@@ -168,6 +175,10 @@ impl DecodeGpu {
             // Residency initializes lazily on the first decode token
             // (`decode_token_gpu` → `ResidencyState::sync_model`).
             weights: RefCell::new(ResidencyState::Idle),
+            // Exec stream + scratch/pinned pools (todo #33). Stream creation
+            // needs the CUDA context, which the caller establishes before
+            // building DecodeGpu (CLI: `Cuda::init()` first).
+            exec: ExecCtx::new()?,
         })
     }
 }
@@ -203,9 +214,9 @@ fn matvec_w(
         Some(r) => {
             assert_eq!(r.rows, m, "resident matvec: rows");
             assert_eq!(r.cols, k, "resident matvec: cols");
-            gpu_matvec_f32_dev(&gpu.matvec, r.ptr, m, k, x, bd)
+            gpu_matvec_f32_dev(&gpu.matvec, r.ptr, m, k, x, bd, &gpu.exec)
         }
-        None => gpu_matvec_f32(&gpu.matvec, host, m, k, x, bd),
+        None => gpu_matvec_f32(&gpu.matvec, host, m, k, x, bd, &gpu.exec),
     };
     out.map_err(DecodeError::from)
 }
@@ -339,6 +350,7 @@ where
             hc,
             nt,
             cfg.rms_eps,
+            &gpu.exec,
         )?;
 
         let cur = attn_mix.mixed.clone();
@@ -373,6 +385,7 @@ where
                 dim,
                 hc,
                 nt,
+                &gpu.exec,
             )?;
             res_hc = res_hc_new;
         }
@@ -395,6 +408,7 @@ where
             hc,
             nt,
             cfg.rms_eps,
+            &gpu.exec,
         )?;
 
         // ---- MoE FFN ----
@@ -438,10 +452,10 @@ where
                         })
                     })
                     .collect();
-                moe_forward_gpu(&gpu.moe, &ffn_mix.mixed, &expert_refs, &ids, &weights)?
+                moe_forward_gpu(&gpu.moe, &ffn_mix.mixed, &expert_refs, &ids, &weights, &gpu.exec)?
             }
             MoEReady::Dev(dev_experts) => {
-                moe_forward_gpu_dev(&gpu.moe, &ffn_mix.mixed, &dev_experts, &ids, &weights)?
+                moe_forward_gpu_dev(&gpu.moe, &ffn_mix.mixed, &dev_experts, &ids, &weights, &gpu.exec)?
             }
         };
         let moe_elapsed = moe_start.elapsed();
@@ -497,6 +511,7 @@ where
                 dim,
                 hc,
                 nt,
+                &gpu.exec,
             )?;
             res_hc = res_hc_new;
         }
@@ -522,6 +537,7 @@ where
         hc,
         nt,
         cfg.rms_eps,
+        &gpu.exec,
     )?;
     let head_elapsed = head_start.elapsed();
 
@@ -600,13 +616,13 @@ fn gdn_block_gpu(
     let alpha = &beta_alpha[32..64];
 
     // beta = sigmoid(beta_raw).
-    let beta = gpu_sigmoid(&gpu.sigmoid, beta_raw, bd)?;
+    let beta = gpu_sigmoid(&gpu.sigmoid, beta_raw, bd, &gpu.exec)?;
 
     // g = softplus(alpha + dt_bias) * ssm_a.
     let alpha_bias: Vec<f32> = (0..32)
         .map(|i| alpha[i] + blk.ssm_dt_bias.as_ref().unwrap()[i])
         .collect();
-    let sp = gpu_softplus(&gpu.softplus, &alpha_bias, bd)?;
+    let sp = gpu_softplus(&gpu.softplus, &alpha_bias, bd, &gpu.exec)?;
     let g: Vec<f32> = (0..32)
         .map(|i| sp[i] * blk.ssm_a.as_ref().unwrap()[i])
         .collect();
@@ -622,6 +638,7 @@ fn gdn_block_gpu(
         cfg.ssm_conv_kernel as usize,
         8192,
         bd,
+        &gpu.exec,
     )?;
     // Roll: per channel, drop the oldest tap, append the new token. The conv
     // input (`new_tok`) is the raw qkv row, channel-fastest: new_tok[c]=qkv[c].
@@ -637,7 +654,7 @@ fn gdn_block_gpu(
     }
 
     // silu per channel.
-    let qkv_conv = gpu_silu(&gpu.silu, &qkv_conv, bd)?;
+    let qkv_conv = gpu_silu(&gpu.silu, &qkv_conv, bd, &gpu.exec)?;
 
     // Split into q, k, v.
     let q = qkv_conv[..2048].to_vec();
@@ -645,8 +662,8 @@ fn gdn_block_gpu(
     let v = &qkv_conv[4096..8192];
 
     // L2 norm q and k.
-    let q = gpu_gdn_l2_norm(&gpu.gdn_l2_norm, &q, 128, cfg.rms_eps, bd)?;
-    let k = gpu_gdn_l2_norm(&gpu.gdn_l2_norm, &k, 128, cfg.rms_eps, bd)?;
+    let q = gpu_gdn_l2_norm(&gpu.gdn_l2_norm, &q, 128, cfg.rms_eps, bd, &gpu.exec)?;
+    let k = gpu_gdn_l2_norm(&gpu.gdn_l2_norm, &k, 128, cfg.rms_eps, bd, &gpu.exec)?;
 
     // GDN decode step (mutates state.ssm_state via download-back).
     let attn_out = gpu_gdn_decode_step(
@@ -661,6 +678,7 @@ fn gdn_block_gpu(
         16,
         32,
         128,
+        &gpu.exec,
     )?;
 
     // RMS norm per v-head + sigmoid(z) gate. ssm_norm is a single per-head
@@ -675,8 +693,9 @@ fn gdn_block_gpu(
             blk.ssm_norm.as_ref().unwrap(),
             cfg.rms_eps,
             bd,
+            &gpu.exec,
         )?;
-        let zs = gpu_sigmoid(&gpu.sigmoid, &z[slice.clone()], bd)?;
+        let zs = gpu_sigmoid(&gpu.sigmoid, &z[slice.clone()], bd, &gpu.exec)?;
         for j in 0..128 {
             normed[slice.start + j] = r[j] * zs[j];
         }
@@ -786,9 +805,10 @@ fn qsa_block_gpu(
             blk.index_q_norm.as_ref().unwrap(),
             cfg.rms_eps,
             bd,
+            &gpu.exec,
         )?;
         let angles: Vec<f32> = inv_freq.iter().map(|&f| (t as f32) * f).collect();
-        let rotated = gpu_apply_rotary(&gpu.apply_rotary, &normed, &angles, bd)?;
+        let rotated = gpu_apply_rotary(&gpu.apply_rotary, &normed, &angles, bd, &gpu.exec)?;
         q_idx[h * idx_dim..(h + 1) * idx_dim].copy_from_slice(&rotated);
     }
 
@@ -847,8 +867,9 @@ fn qsa_block_gpu(
             &blk.attn_q_norm.as_ref().unwrap()[..head_dim],
             cfg.rms_eps,
             bd,
+            &gpu.exec,
         )?;
-        let rotated = gpu_apply_rotary(&gpu.apply_rotary, &r, &q_ang, bd)?;
+        let rotated = gpu_apply_rotary(&gpu.apply_rotary, &r, &q_ang, bd, &gpu.exec)?;
         q_normed[h * head_dim..(h + 1) * head_dim].copy_from_slice(&rotated);
     }
 
@@ -870,8 +891,9 @@ fn qsa_block_gpu(
             &blk.attn_k_norm.as_ref().unwrap()[..head_dim],
             cfg.rms_eps,
             bd,
+            &gpu.exec,
         )?;
-        let rotated = gpu_apply_rotary(&gpu.apply_rotary, &r, &q_ang, bd)?;
+        let rotated = gpu_apply_rotary(&gpu.apply_rotary, &r, &q_ang, bd, &gpu.exec)?;
         k_normed[h * head_dim..(h + 1) * head_dim].copy_from_slice(&rotated);
     }
     state.k_cache.extend_from_slice(&k_normed);
@@ -902,10 +924,11 @@ fn qsa_block_gpu(
         head_dim,
         1.0f32 / (head_dim as f32).sqrt(),
         bd,
+        &gpu.exec,
     )?;
 
     // apply_attn_gate: cur *= sigmoid(gate).
-    let gate_sig = gpu_sigmoid(&gpu.sigmoid, &gate, bd)?;
+    let gate_sig = gpu_sigmoid(&gpu.sigmoid, &gate, bd, &gpu.exec)?;
     for i in 0..attn_out.len() {
         attn_out[i] *= gate_sig[i];
     }
