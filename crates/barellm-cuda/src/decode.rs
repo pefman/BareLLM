@@ -644,7 +644,10 @@ fn gdn_block_gpu(
     // beta = sigmoid(beta_raw).
     let beta = gpu_sigmoid(&gpu.sigmoid, beta_raw, bd, &gpu.exec)?;
 
-    // g = softplus(alpha + dt_bias) * ssm_a.
+    // g = softplus(alpha + dt_bias) * ssm_a. ssm_a arrives pre-folded:
+    // GGUF shards ship −exp(A_log) from the converter; the .barellm
+    // loader folds raw A_log at load (fold_a_log, todo #49). The graph
+    // consumes it as-is (qwen4exp.cpp:1141).
     let alpha_bias: Vec<f32> = (0..32)
         .map(|i| alpha[i] + blk.ssm_dt_bias.as_ref().unwrap()[i])
         .collect();
@@ -709,11 +712,12 @@ fn gdn_block_gpu(
 
     // RMS norm per v-head + sigmoid(z) gate, batched over v-heads (todo
     // #34): one launch (grid over heads) replaces the per-head loop's 2·32
-    // launches + host multiply. Heads are independent ⇒ the per-head
-    // arithmetic is bit-identical (see the kernel source's proof notes).
-    // ssm_norm is a single per-head gamma [ssm_state=128] shared across all
-    // v-heads (the CPU passes the full tensor to each head's rmsnorm_1pw);
-    // the batch stages it once.
+    // launches + host multiply. Heads are independent ⇒ the fused
+    // arithmetic mirrors the CPU graph's sequence (see the kernel source's
+    // doc block). ssm_norm is a single per-head gamma [ssm_state=128]
+    // shared across all v-heads, applied AS-IS (standard-form family,
+    // qwen.py:431; todo #49 — the CPU passes the full tensor to each
+    // head's rmsnorm_plain); the batch stages it once.
     let normed = gpu_gdn_ssm_gate_batched(
         &gpu.gdn_ssm_gate,
         &attn_out,

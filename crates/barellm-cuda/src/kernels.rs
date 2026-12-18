@@ -1819,7 +1819,10 @@ pub fn gpu_apply_rotary(
 // are independent, so batching them over the grid changes only scheduling —
 // each batched kernel reproduces the per-head kernels' arithmetic verbatim
 // (same reduction structure, same f32 op sequence per element), which keeps
-// the result bit-identical to the per-head launches it replaces. Each batch
+// the result bit-identical to the per-head launches it replaces — the GDN
+// ssm-gate kernel excepted: todo #49 corrected its gamma term from `(1+w)`
+// to the as-is `w` matching graph.rs's rmsnorm_plain (see its doc block).
+// Each batch
 // is ONE launch + ONE staging round-trip through the T2.5 exec-stream shape
 // (stage → h2d_async → launch on the exec stream → one sync D2H →
 // give/unstage), collapsing ~2,360 launches/token (and ~2,360 host-blocking
@@ -1827,36 +1830,44 @@ pub fn gpu_apply_rotary(
 // M-RoPE angles, the indexer plain angles) are staged ONCE per batch instead
 // of per head.
 
-/// GDN ssm-norm + z-gate kernel source, batched over v-heads (todo #34).
+/// GDN ssm-norm + z-gate kernel source, batched over v-heads (todo #34;
+/// gamma form corrected to as-is by todo #49).
 ///
-/// Per v-head `h`: `out[h*n+i] = rmsnorm_1pw(x[h*n..][i], w)[i] *
-/// sigmoid(z[h*n+i])[i]` — the decode loop's per-head `rmsnorm_1pw` +
-/// `sigmoid` + host multiply fused into one launch (grid over heads). `w`
-/// (gamma [n], the block's `ssm_norm`) is SHARED across all v-heads — the
-/// CPU passes the full tensor to each head's `rmsnorm_1pw` (graph.rs
-/// gdn_block) — so the batch stages it once.
+/// Per v-head `h`: `out[h*n+i] = rmsnorm_plain(x[h*n..][i], w)[i] *
+/// sigmoid(z[h*n+i])` — the decode loop's per-head norm + `sigmoid` + host
+/// multiply fused into one launch (grid over heads). `w` (gamma [n], the
+/// block's `ssm_norm`) is SHARED across all v-heads — the CPU passes the
+/// full tensor to each head's `rmsnorm_plain` (graph.rs gdn_block) — so the
+/// batch stages it once.
+///
+/// Gamma form (todo #49): `ssm_norm` is the model's ONLY as-is
+/// standard-form gamma family — the reference converter excludes
+/// `linear_attn.norm.weight` from the +1 fold (qwen.py:431) and llama.cpp
+/// multiplies gammas as-is (qwen4exp.cpp:366-367). The kernel therefore
+/// applies `w` directly; a `(1+w)` form would double the effective gain
+/// (≈1.95 vs ≈0.95) on GPU. The q/k kernels keep their `(1+w)` form —
+/// different family (QK_NORM_ROPE_KERNEL_SRC); RMSNORM_GATED_KERNEL_SRC
+/// (also +1) is test-only and no longer the ssm counterpart.
 ///
 /// Per-head identity (T1 for the batching; the tier split below is the same
 /// as the per-head path's): each block reproduces RMSNORM_KERNEL_SRC's
 /// structure verbatim — thread 0's ascending sum-of-squares (`sum += x*x`,
 /// separate mul + add under `-fmad=false`), `1.0f / sqrtf((sum/n) + eps)`,
 /// `__syncthreads`, then the strided element loop with the same expressions
-/// the per-head kernels ran: the rmsnorm output `x*inv*(1+w)` (verbatim
-/// RMSNORM_KERNEL_SRC line), the sigmoid `1/(1+expf(-z))` (verbatim
-/// SIGMOID_KERNEL_SRC line), and the gate multiply — host f32 multiply
-/// before (`r[j] * zs[j]` in decode.rs), GPU f32 multiply now; both are
-/// IEEE-754 binary32 multiplies with RNE on the same two f32 operands, so
-/// same bits. The per-head path's f32 store/load round-trips of `r` and
-/// `s` were bit-preserving copies, so fusing them into registers changes no
-/// bits. The fused form is also exactly RMSNORM_GATED_KERNEL_SRC's
-/// per-element arithmetic (`r = (x*inv)*(1+w); out = r * 1/(1+expf(-gate))`
-/// — same associativity, same expressions), which is parity-tested against
-/// the CPU golden `rmsnorm_gated` (graph.rs gdn_block's op); this kernel is
-/// its grid-over-heads sibling.
+/// the CPU graph ran: the rmsnorm output `x*inv*w` (rmsnorm_plain's
+/// per-element sequence, same associativity), the sigmoid
+/// `1/(1+expf(-z))` (verbatim SIGMOID_KERNEL_SRC line), and the gate
+/// multiply — host f32 multiply before (`r[j] * zs[j]` in decode.rs), GPU
+/// f32 multiply now; both are IEEE-754 binary32 multiplies with RNE on the
+/// same two f32 operands, so same bits. The per-head path's f32
+/// store/load round-trips of `r` and `s` were bit-preserving copies, so
+/// fusing them into registers changes no bits.
 ///
 /// Tier: the norm part is Tier 1 (`+ - * / sqrt` only); the gate adds the
-/// sigmoid's Tier-2 `expf` class (same divergence as gpu_sigmoid). One
-/// block per v-head; threads parallelise over the head's n elements.
+/// sigmoid's Tier-2 `expf` class (same divergence as gpu_sigmoid —
+/// parity-tested against the CPU golden within 4 ULP, budget per
+/// gpu_rmsnorm_gated's parity test). One block per v-head; threads
+/// parallelise over the head's n elements.
 pub const GDN_SSM_GATE_KERNEL_SRC: &str = r#"
 extern "C" __global__ void gdn_ssm_gate_batched(
     const float* __restrict__ x,
@@ -1886,9 +1897,11 @@ extern "C" __global__ void gdn_ssm_gate_batched(
     __syncthreads();
     float inv = inv_sh;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        // The per-head path's exact per-element sequence: rmsnorm_1pw
-        // output expression, sigmoid expression, gate multiply.
-        float r = xr[i] * inv * (1.0f + w[i]);
+        // Per-element sequence: rmsnorm_plain's output expression (gamma
+        // AS-IS — ssm_norm is the standard-form family, qwen.py:431
+        // excludes it from the +1 fold; todo #49), sigmoid expression,
+        // gate multiply.
+        float r = xr[i] * inv * w[i];
         float s = 1.0f / (1.0f + expf(-gr[i]));
         orow[i] = r * s;
     }
@@ -1899,8 +1912,9 @@ extern "C" __global__ void gdn_ssm_gate_batched(
 /// shared across all heads), run the grid-over-heads kernel, download out.
 ///
 /// One launch replaces the decode loop's 2·n_head launches + host multiply
-/// (todo #34). Per-head arithmetic is bit-identical to the per-head path
-/// (see the kernel source's proof notes). T2.5 exec-stream shape: stage →
+/// (todo #34). Per-head arithmetic mirrors graph.rs's CPU computation
+/// (`rmsnorm_plain` · sigmoid); the gamma is applied as-is (todo #49 — see
+/// the kernel source's doc block). T2.5 exec-stream shape: stage →
 /// h2d_async on the exec stream → launch on `ctx.stream_handle()` → one sync
 /// D2H → give/unstage.
 pub fn gpu_gdn_ssm_gate_batched(
@@ -2913,6 +2927,72 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         let ctx = test_ctx();
         let gpu = gpu_rmsnorm_gated(&k, &x, &w, &gate, eps, 128, &ctx).expect("gpu rmsnorm_gated");
         assert_parity_ulp(&gpu, &cpu, 4, "rmsnorm_gated");
+    }
+
+    /// Source guard (CPU-side, counts toward the gate — same pattern as
+    /// `moe_accumulate_kernel_source_is_j_serial`): the batched GDN ssm-gate
+    /// kernel must apply the ssm_norm gamma AS-IS (standard-form family —
+    /// qwen.py:431 excludes `linear_attn.norm.weight` from the +1 fold; the
+    /// CPU path uses `rmsnorm_plain` for the same reason, graph.rs). A
+    /// `(1.0f + w)` regression would double the norm gain on GPU (todo #49).
+    /// The q/k kernels keep their `(1+w)` form — different family
+    /// (QK_NORM_ROPE_KERNEL_SRC), untouched.
+    #[test]
+    fn gdn_ssm_gate_kernel_source_is_plain_gamma() {
+        let src = GDN_SSM_GATE_KERNEL_SRC;
+        // Plain-gamma rmsnorm output (matches CPU rmsnorm_plain: x*inv*w).
+        assert!(
+            src.contains("float r = xr[i] * inv * w[i];"),
+            "gdn_ssm_gate_batched: plain-gamma rmsnorm line missing"
+        );
+        // Sigmoid gate multiply preserved.
+        assert!(
+            src.contains("float s = 1.0f / (1.0f + expf(-gr[i]));"),
+            "gdn_ssm_gate_batched: sigmoid gate line missing"
+        );
+        // The +1-fold form must not appear anywhere in this kernel.
+        assert!(
+            !src.contains("1.0f + w"),
+            "gdn_ssm_gate_batched: +1-fold form must not appear (ssm_norm is as-is)"
+        );
+    }
+
+    /// Parity (Tier 2): GPU gdn_ssm_gate_batched must match the CPU golden —
+    /// per-head `rmsnorm_plain` (gamma AS-IS; ssm_norm is the standard-form
+    /// family, qwen.py:431 excludes it from the +1 fold) followed by the
+    /// sigmoid gate — within a tight ULP budget. Same divergence class as
+    /// rmsnorm_gated's parity test (expf vs core sigmoid ~2 ULP composed
+    /// with the multiplies); budget 4 matches. GPU-only: skips without a
+    /// device (GPU-window recipe, todo #49).
+    #[test]
+    fn gpu_gdn_ssm_gate_batched_matches_cpu_golden() {
+        let k = match kernel_from_src(GDN_SSM_GATE_KERNEL_SRC, "gdn_ssm_gate_batched") {
+            Some(k) => k,
+            None => return,
+        };
+        let n_head = 4usize;
+        let n = 128usize; // real ssm head_dim
+        let x = lcg_range(n_head * n, 1.0, 0x6a74_0000_0000_0011);
+        let w = lcg_range(n, 0.2, 0x6a74_0000_0000_0012);
+        let gate = lcg_range(n_head * n, 6.0, 0x6a74_0000_0000_0013); // wide [-6,6]
+        let eps = 1e-6f32;
+
+        // CPU golden: graph.rs's computation — per-head rmsnorm_plain, then
+        // the elementwise sigmoid multiply (the exact core ops).
+        let mut cpu = vec![0.0f32; n_head * n];
+        for h in 0..n_head {
+            rmsnorm_plain(&mut cpu[h * n..(h + 1) * n], &x[h * n..(h + 1) * n], &w, eps);
+        }
+        let mut sig = vec![0.0f32; gate.len()];
+        sigmoid_into(&mut sig, &gate);
+        for i in 0..cpu.len() {
+            cpu[i] *= sig[i];
+        }
+
+        let ctx = test_ctx();
+        let gpu = gpu_gdn_ssm_gate_batched(&k, &x, &w, &gate, eps, n_head, n, 128, &ctx)
+            .expect("gpu gdn_ssm_gate_batched");
+        assert_parity_ulp(&gpu, &cpu, 4, "gdn_ssm_gate_batched");
     }
 
     /// Parity: GPU rms_norm_col3d must match the CPU golden bit-for-bit
