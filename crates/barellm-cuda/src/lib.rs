@@ -36,7 +36,7 @@ pub mod residency;
 pub mod sys;
 pub mod weights;
 
-pub use barellm_expert_provider::BarellmExpertProvider;
+pub use barellm_expert_provider::{BarellmExpertProvider, RamExpertTier};
 pub use decode::{BlockExperts, DecodeError, DecodeGpu, ExpertProvider, MoEReady, decode_token_gpu};
 pub use kv::{KvAppend, KvCacheManager};
 pub use device::{Cuda, CudaError, DeviceBuf, ExecCtx, Stream};

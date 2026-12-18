@@ -845,12 +845,43 @@ impl GpuCtx {
             eprintln!("barellm gpu: trunk placement: {placement} — per-token upload from {from}");
         }
 
-        // Open file for expert provider (needs direct file access).
-        let expert_file = std::fs::File::open(model_path)
+        // Open file for expert provider (needs direct file access). The
+        // RAM tier load (todo #69) borrows it mutably first; the provider
+        // then takes ownership.
+        let mut expert_file = std::fs::File::open(model_path)
             .map_err(|e| format!("failed to open model for GPU experts: {e}"))?;
 
         // Extract expert tensor offsets from the loaded model.
         let tensor_info = model.tensor_offsets();
+
+        // todo #69: expert RAM tier — plan-sized (Task 3's `ram_tier`: the
+        // M10 fit-guard-passed FULL tier on the dev box). Loaded ONCE at
+        // startup through per-tensor concatenated reads (bracketed with
+        // elapsed seconds, like the trunk preload above); its bytes charge
+        // to the provider's expert IO counter (one-time startup vs
+        // decode-phase discipline — gen's post-construction expert
+        // snapshot excludes them from the decode delta).
+        let tier = if ram_tier > 0 {
+            eprintln!("barellm gpu: loading expert RAM tier ({ram_tier} slots)…");
+            let t0 = std::time::Instant::now();
+            let t = barellm_cuda::RamExpertTier::load(
+                &mut expert_file,
+                &tensor_info,
+                &model.config,
+                expert_ffn,
+                ram_tier,
+            )
+            .map_err(|e| format!("expert RAM tier load failed: {e}"))?;
+            eprintln!(
+                "barellm gpu: expert RAM tier loaded: {:.1} GiB in {:.1}s",
+                t.bytes_read() as f64 / (1u64 << 30) as f64,
+                t0.elapsed().as_secs_f64()
+            );
+            Some(t)
+        } else {
+            eprintln!("barellm gpu: expert RAM tier disabled (plan sized 0 slots)");
+            None
+        };
 
         let experts = barellm_cuda::BarellmExpertProvider::new(
             expert_file,
@@ -858,6 +889,7 @@ impl GpuCtx {
             model.config.clone(),
             vram_experts,
             expert_ffn,
+            tier,
         );
 
         // Initialize GPU kernels. RTX 5080 has compute capability 12.0 (sm_120).
@@ -1880,6 +1912,10 @@ mod tests {
                 cfg.clone(),
                 cfg.n_experts, // every expert resident — isolates the block source
                 cfg.n_ff_expert,
+                // todo #69: no RAM tier — this pin covers the file-read
+                // expert path (tier byte-identity is pinned CPU-side in
+                // barellm-cuda's provider tests).
+                None,
             ));
 
             let mut gpu = barellm_cuda::DecodeGpu::new("sm_120", 256).expect("kernels");
