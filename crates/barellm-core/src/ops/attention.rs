@@ -39,6 +39,14 @@
 //! f32 only; no reordering. The per-(t, h) max/exp/sum passes are the f32
 //! equivalent of C's two-pass `llama_flash_attn`/`soft_max` (two-pass f32
 //! softmax ≡ online softmax bit-for-bit when the max is known first).
+//!
+//! T1.6 (audit P9/F6/F7 — bit-exact by construction, guarded by
+//! `attention_hoist_parity`): `p[s] = exps[s]/sum` is hoisted out of the
+//! `d`-loop (one division per value per (t, h) row; identical operands), and
+//! the head loop runs kv-head-major — each (t, hkv) group's k/v rows are
+//! staged into contiguous scratch once per group, so every k/v row is read
+//! from the big buffers once per group and the group's heads consume the
+//! identical bits. No arithmetic order changes anywhere.
 
 /// GQA attention with an explicit per-token selection mask.
 ///
@@ -85,52 +93,76 @@ pub fn attention_sel(
     // time, so bit-identical results per call).
     let mut scores = vec![0.0f32; n_kv];
     let mut exps = vec![0.0f32; n_kv];
+    // F7: contiguous staging for the current (t, hkv) group's k/v rows —
+    // each row is read from the big buffers once per group (copy_from_slice
+    // is a memcpy: identical bits); the group's heads consume the scratch.
+    let mut k_grp = vec![0.0f32; n_kv * head_dim];
+    let mut v_grp = vec![0.0f32; n_kv * head_dim];
 
     for t in 0..n_q {
         let sel_row = &sel[t * n_kv..(t + 1) * n_kv];
         let q_tok = &q[t * q_row_len..];
-        for h in 0..n_q_heads {
-            let hkv = h / ratio;
-            let q_off = h * head_dim;
-            let out_off = t * q_row_len + q_off;
-
-            // Pass 1: scores (dot ascending f32, scale, then mask add) + max.
-            let mut m = f32::NEG_INFINITY;
+        // F7: kv-head-major — the heads sharing one k/v stream are grouped;
+        // h = hkv * ratio + r enumerates heads in ascending order, so the
+        // output write order is unchanged.
+        for hkv in 0..n_kv_heads {
             for s in 0..n_kv {
-                let k_off = s * kv_row_len + hkv * head_dim;
-                let mut dot = 0.0f32;
-                for d in 0..head_dim {
-                    dot += q_tok[q_off + d] * k[k_off + d];
-                }
-                let sc = dot * kq_scale + sel_row[s];
-                scores[s] = sc;
-                if sc > m {
-                    m = sc;
-                }
+                let src = s * kv_row_len + hkv * head_dim;
+                k_grp[s * head_dim..(s + 1) * head_dim]
+                    .copy_from_slice(&k[src..src + head_dim]);
+                v_grp[s * head_dim..(s + 1) * head_dim]
+                    .copy_from_slice(&v[src..src + head_dim]);
             }
+            for r in 0..ratio {
+                let h = hkv * ratio + r;
+                let q_off = h * head_dim;
+                let out_off = t * q_row_len + q_off;
 
-            if m == f32::NEG_INFINITY {
-                // Fully masked row → zero output (C: S == 0 → S_inv = 0).
-                out[out_off..out_off + head_dim].fill(0.0);
-                continue;
-            }
-
-            // Pass 2: exps and sum, ascending. The argmax cell contributes
-            // exp(0) = 1 exactly, so S >= 1 whenever m is finite.
-            let mut sum = 0.0f32;
-            for s in 0..n_kv {
-                let e = (scores[s] - m).exp();
-                exps[s] = e;
-                sum += e;
-            }
-
-            // Pass 3: probability-weighted value mix, ascending f32.
-            for d in 0..head_dim {
-                let mut acc = 0.0f32;
+                // Pass 1: scores (dot ascending f32, scale, then mask add) + max.
+                let mut m = f32::NEG_INFINITY;
                 for s in 0..n_kv {
-                    acc += (exps[s] / sum) * v[s * kv_row_len + hkv * head_dim + d];
+                    let mut dot = 0.0f32;
+                    for d in 0..head_dim {
+                        dot += q_tok[q_off + d] * k_grp[s * head_dim + d];
+                    }
+                    let sc = dot * kq_scale + sel_row[s];
+                    scores[s] = sc;
+                    if sc > m {
+                        m = sc;
+                    }
                 }
-                out[out_off + d] = acc;
+
+                if m == f32::NEG_INFINITY {
+                    // Fully masked row → zero output (C: S == 0 → S_inv = 0).
+                    out[out_off..out_off + head_dim].fill(0.0);
+                    continue;
+                }
+
+                // Pass 2: exps and sum, ascending. The argmax cell contributes
+                // exp(0) = 1 exactly, so S >= 1 whenever m is finite.
+                let mut sum = 0.0f32;
+                for s in 0..n_kv {
+                    let e = (scores[s] - m).exp();
+                    exps[s] = e;
+                    sum += e;
+                }
+                // F6 hoist: p[s] = exps[s] / sum is independent of d — one
+                // division per value per (t, h) row, in place in the exps
+                // scratch (the raw exps are dead from here on), instead of
+                // head_dim divisions per row inside the d-loop. Same
+                // operands ⇒ bit-identical quotient.
+                for s in 0..n_kv {
+                    exps[s] /= sum;
+                }
+
+                // Pass 3: probability-weighted value mix, ascending f32.
+                for d in 0..head_dim {
+                    let mut acc = 0.0f32;
+                    for s in 0..n_kv {
+                        acc += exps[s] * v_grp[s * head_dim + d];
+                    }
+                    out[out_off + d] = acc;
+                }
             }
         }
     }
@@ -304,6 +336,68 @@ mod tests {
 
         // Determinism: a second call must be bit-identical.
         let mut out2 = vec![0.0f32; q.len()];
+        attention_sel(&mut out2, &q, &k, &v, &sel, n_q, n_kv, n_qh, n_kvh, hd, scale);
+        assert_eq!(out, out2);
+    }
+
+    /// Golden output bit patterns for `attention_hoist_parity` — captured by
+    /// RUNNING the pre-hoist implementation (2026-12-18, BASE `765a759`),
+    /// bit-identical across two repeat runs and cross-checked against an
+    /// independent f64 reproduction; never hand-written. Geometry: 3 tokens
+    /// × 8 q-heads / 2 kv-heads (ratio 4), head_dim 4, n_kv 6, kq_scale
+    /// 1/16 (production value). t0 keeps {0,2,4}, t1 keeps {1,3,5}, t2 is
+    /// fully masked → exact zeros. Exercises both T1.6 changes: the hoisted
+    /// `p[s] = exps[s]/sum` division (sum > 1 on every live row) and the
+    /// kv-head-major grouping (4 heads per group, distinct k/v streams per
+    /// kv-head, distinct q per head).
+    const HOIST_GOLDEN: [u32; 96] = [
+        0x3ed7cd9e, 0x3f21d214, 0x3f250a84, 0x3f05c630, 0x3ed769fe, 0x3f21e046, 0x3f25656f, 0x3f05f453,
+        0x3ed7d58a, 0x3f21d8ea, 0x3f253629, 0x3f05e119, 0x3ed83244, 0x3f21b01a, 0x3f243132, 0x3f054c2b,
+        0x3ee2362e, 0x3e98973e, 0x3f474caa, 0x3f345fac, 0x3ee2548c, 0x3e98b168, 0x3f483844, 0x3f3568cc,
+        0x3ee25752, 0x3e98ad5e, 0x3f483ef8, 0x3f3570ea, 0x3ee2525a, 0x3e987d60, 0x3f47b392, 0x3f34d7f0,
+        0x3f3e614a, 0x3ee94ca5, 0x3f068368, 0x3f159701, 0x3f3e2c2b, 0x3ee8ff88, 0x3f06ac47, 0x3f155734,
+        0x3f3dfb28, 0x3ee8b9d4, 0x3f06d20a, 0x3f151c1c, 0x3f3e2070, 0x3ee9498b, 0x3f06b7c2, 0x3f153b1c,
+        0x3f2416a7, 0x3e926e40, 0x3f1ca986, 0x3f0e3dd4, 0x3f24c0af, 0x3e91d7c4, 0x3f1cb4e2, 0x3f0eb993,
+        0x3f240e3e, 0x3e925eb4, 0x3f1cf33c, 0x3f0e30f0, 0x3f23f60e, 0x3e927332, 0x3f1cf49c, 0x3f0e1f10,
+        0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+        0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+        0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+        0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    ];
+
+    /// T1 parity guard for the attention hoists (audit P9/F6/F7): the
+    /// hoisted `p[s] = exps[s]/sum` + kv-head-major regroup must reproduce
+    /// the pre-hoist implementation's output BIT-FOR-BIT. This test must
+    /// keep passing unchanged across every refactor of the attention
+    /// passes (T3.3's −inf skip builds on the same structure).
+    #[test]
+    fn attention_hoist_parity() {
+        let (n_q, n_kv, n_qh, n_kvh, hd) = (3usize, 6usize, 8usize, 2usize, 4usize);
+        let q: Vec<f32> = det_f32s(n_q * n_qh * hd, 101);
+        let k: Vec<f32> = det_f32s(n_kv * n_kvh * hd, 202);
+        let v: Vec<f32> = det_f32s(n_kv * n_kvh * hd, 303);
+        let neg = f32::NEG_INFINITY;
+        let sel = vec![
+            0.0, neg, 0.0, neg, 0.0, neg, // t0: keep {0, 2, 4}
+            neg, 0.0, neg, 0.0, neg, 0.0, // t1: keep {1, 3, 5}
+            neg, neg, neg, neg, neg, neg, // t2: fully masked → zeros
+        ];
+        let scale = 1.0f32 / 16.0;
+
+        // Pre-filled with 99.0: a row that is never written (e.g. a
+        // regroup that skips the fully-masked zero fill) cannot hide.
+        let mut out = vec![99.0f32; n_q * n_qh * hd];
+        attention_sel(&mut out, &q, &k, &v, &sel, n_q, n_kv, n_qh, n_kvh, hd, scale);
+
+        let bits: Vec<u32> = out.iter().map(|f| f.to_bits()).collect();
+        assert_eq!(
+            bits,
+            HOIST_GOLDEN.to_vec(),
+            "attention_sel bits diverged from the captured pre-hoist golden"
+        );
+
+        // Determinism: a second call must be bit-identical.
+        let mut out2 = vec![99.0f32; n_q * n_qh * hd];
         attention_sel(&mut out2, &q, &k, &v, &sel, n_q, n_kv, n_qh, n_kvh, hd, scale);
         assert_eq!(out, out2);
     }
