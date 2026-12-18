@@ -45,14 +45,19 @@
 //!   `[0,8192)` ‖ z `[8192,12288)`; `ssm_beta_alpha` arrives fused
 //!   `[64][2048]` with beta `[0,32)` ‖ alpha `[32,64)`; convs
 //!   (`ssm_conv1d`, `ple_conv1d`) are already tap-fastest `[channels][kernel]`.
-//!   No transpose or split is needed anywhere in this file — decode yields the
-//!   flat `data` vector verbatim (`decode.rs`, same layout convention).
+//!   Exception (todo #53 / bug #5): the hc axis of the lora-family tensors
+//!   (`hc_*_up`, `hc_*_down_inject`, `ple_key`, `ple_conv1d` channels,
+//!   `nextn.hc_head_*`, `output_hc_*`) is stream-major in the file (HF's
+//!   `s*n_embd + d`, pure renames) but dim-major (`d*hc + s`) in the engine
+//!   — those go through `mirror_hc_rows`/`mirror_hc_cols` at load. Everything
+//!   else: decode yields the flat `data` vector verbatim (`decode.rs`, same
+//!   layout convention).
 
 use std::path::Path;
 
 use barellm_core::model::loader::{
-    mirror_hc_gamma, BlockWeights, KvProvider, LoadError, ModelConfig, PleConfig, PleRowSource,
-    Result, TopWeights,
+    mirror_hc_cols, mirror_hc_gamma, mirror_hc_rows, BlockWeights, KvProvider, LoadError,
+    ModelConfig, PleConfig, PleRowSource, Result, TopWeights,
 };
 use barellm_core::quant::nvfp4::{
     NVFP4_BLOCK_BYTES, NVFP4_BLOCK_ELEMS, dequantize_row_nvfp4,
@@ -382,16 +387,31 @@ fn load_block_inner(
     let mut blk = BlockWeights {
         hc_attn_norm: block_gamma(lazy, cfg, bid, "hc_attn_norm.weight", true)?,
         hc_ffn_norm: block_gamma(lazy, cfg, bid, "hc_ffn_norm.weight", true)?,
-        hc_attn_up: read_f32_tensor(lazy, &format!("blk.{bid}.hc_attn_up.weight"))?,
-        hc_ffn_up: read_f32_tensor(lazy, &format!("blk.{bid}.hc_ffn_up.weight"))?,
-        hc_attn_down_inject: read_f32_tensor(
-            lazy,
-            &format!("blk.{bid}.hc_attn_down_inject.weight"),
-        )?,
-        hc_ffn_down_inject: read_f32_tensor(
-            lazy,
-            &format!("blk.{bid}.hc_ffn_down_inject.weight"),
-        )?,
+        // todo #53 (bug #5): hc-axis lora mirror at load. GGUF ships the
+        // HF tensors as pure renames (tensor_mapping.py QWEN4EXP) +
+        // cat(dim=0) merges (qwen.py:528), so the hc axis is stream-major
+        // (`s*n_embd + d`) while the engine consumes dim-major (`d*hc + s`)
+        // — mirror, same convention as the gammas below.
+        hc_attn_up: mirror_hc_rows(
+            &read_f32_tensor(lazy, &format!("blk.{bid}.hc_attn_up.weight"))?,
+            cfg.n_embd,
+            cfg.hc_count,
+        ),
+        hc_ffn_up: mirror_hc_rows(
+            &read_f32_tensor(lazy, &format!("blk.{bid}.hc_ffn_up.weight"))?,
+            cfg.n_embd,
+            cfg.hc_count,
+        ),
+        hc_attn_down_inject: mirror_hc_cols(
+            &read_f32_tensor(lazy, &format!("blk.{bid}.hc_attn_down_inject.weight"))?,
+            cfg.n_embd,
+            cfg.hc_count,
+        ),
+        hc_ffn_down_inject: mirror_hc_cols(
+            &read_f32_tensor(lazy, &format!("blk.{bid}.hc_ffn_down_inject.weight"))?,
+            cfg.n_embd,
+            cfg.hc_count,
+        ),
         ffn_gate_inp: read_f32_tensor(lazy, &format!("blk.{bid}.ffn_gate_inp.weight"))?,
         ffn_gate_inp_shexp: read_f32_tensor(
             lazy,
@@ -448,9 +468,20 @@ fn load_block_inner(
     if ple.ple_layers.contains(&bid) {
         // PLE gammas ship pre-baked 1+w (conversion/qwen4exp.py:171-177) →
         // mirror without folding.
-        blk.ple_key = Some(read_f32_tensor(lazy, &format!("blk.{bid}.ple_key.weight"))?);
+        // todo #53: ple_key rows (hc_dim output axis) and ple_conv1d
+        // channels (hc_dim axis) carry the stream-major hc order — mirror.
+        // ple_value has no hc axis (plain hidden-size output).
+        blk.ple_key = Some(mirror_hc_rows(
+            &read_f32_tensor(lazy, &format!("blk.{bid}.ple_key.weight"))?,
+            cfg.n_embd,
+            cfg.hc_count,
+        ));
         blk.ple_value = Some(read_f32_tensor(lazy, &format!("blk.{bid}.ple_value.weight"))?);
-        blk.ple_conv1d = Some(read_f32_tensor(lazy, &format!("blk.{bid}.ple_conv1d.weight"))?);
+        blk.ple_conv1d = Some(mirror_hc_rows(
+            &read_f32_tensor(lazy, &format!("blk.{bid}.ple_conv1d.weight"))?,
+            cfg.n_embd,
+            cfg.hc_count,
+        ));
         blk.ple_norm_query = Some(block_gamma(lazy, cfg, bid, "ple_norm_query.weight", false)?);
         blk.ple_norm_key = Some(block_gamma(lazy, cfg, bid, "ple_norm_key.weight", false)?);
         blk.ple_norm_conv = Some(block_gamma(lazy, cfg, bid, "ple_norm_conv.weight", false)?);
@@ -458,10 +489,17 @@ fn load_block_inner(
     }
 
     if bid >= cfg.trunk_layers {
-        blk.nextn_hc_head_up =
-            Some(read_f32_tensor(lazy, &format!("blk.{bid}.nextn.hc_head_up.weight"))?);
-        blk.nextn_hc_head_down =
-            Some(read_f32_tensor(lazy, &format!("blk.{bid}.nextn.hc_head_down.weight"))?);
+        // todo #53: same GatedResidual family as output_hc_* — mirror.
+        blk.nextn_hc_head_up = Some(mirror_hc_rows(
+            &read_f32_tensor(lazy, &format!("blk.{bid}.nextn.hc_head_up.weight"))?,
+            cfg.n_embd,
+            cfg.hc_count,
+        ));
+        blk.nextn_hc_head_down = Some(mirror_hc_cols(
+            &read_f32_tensor(lazy, &format!("blk.{bid}.nextn.hc_head_down.weight"))?,
+            cfg.n_embd,
+            cfg.hc_count,
+        ));
         blk.nextn_hc_head_norm =
             Some(block_gamma(lazy, cfg, bid, "nextn.hc_head_norm.weight", true)?);
         blk.nextn_enorm =
@@ -591,9 +629,18 @@ fn load_top(lazy: &LazyGguf, cfg: &ModelConfig) -> Result<TopWeights> {
         cfg.hc_count,
         true,
     );
-    // up/down arrive fused-ish row-major already ([hc_dim][hc_lr] / [hc_lr][hc_dim]).
-    let out_hc_up = read_f32_tensor(lazy, "output_hc_up.weight")?;
-    let out_hc_down = read_f32_tensor(lazy, "output_hc_down.weight")?;
+    // up/down arrive row-major ([hc_dim][hc_lr] / [hc_lr][hc_dim]) but the
+    // hc axis is stream-major — todo #53 mirror, same as the block hc loras.
+    let out_hc_up = mirror_hc_rows(
+        &read_f32_tensor(lazy, "output_hc_up.weight")?,
+        cfg.n_embd,
+        cfg.hc_count,
+    );
+    let out_hc_down = mirror_hc_cols(
+        &read_f32_tensor(lazy, "output_hc_down.weight")?,
+        cfg.n_embd,
+        cfg.hc_count,
+    );
 
     let top = TopWeights {
         vocab_size,

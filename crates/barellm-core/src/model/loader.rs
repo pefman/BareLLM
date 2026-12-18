@@ -622,6 +622,72 @@ pub fn mirror_hc_gamma(src: &[f32], dim: usize, hc: usize, fold_one_plus_w: bool
     out
 }
 
+/// Mirror the hc axis of an lora-family weight from the file's stream-major
+/// (h-major) ordering into the engine's dim-major ordering.
+///
+/// Bug #5 (todo #53): every hc-axis weight ships in HF's stream-major
+/// order — the residual flat index is `s*n_embd + d`
+/// (`modeling_qwen4_exp.py:1479` `repeat(1, 1, hc_count)` builds the
+/// hyper-connection residual; `:1038`/`:1259`
+/// `unflatten(-1, (hc_count, hidden_size))` reads it; the injection
+/// `flatten(-2)` `:1316` writes it back). Both BareLLM converters copy
+/// those bytes verbatim (GGUF: pure renames + `cat(dim=0)`,
+/// tensor_mapping.py QWEN4EXP / qwen.py:528; `.barellm`: convert.rs raw
+/// copies), so a file's k/m axis over the hc space is stream-major, while
+/// the engine's ops consume dim-major rows `d*hc + s` (hyperconn.rs
+/// layout, graph.rs residual init). Gamma tensors already get the
+/// equivalent transform via [`mirror_hc_gamma`]; this is the lora-side
+/// counterpart — without it the mixer pairs weight element (s, d) with
+/// residual element (d, s) and corrupts every layer.
+///
+/// # Row variant — `[hc*dim][k]` matrices (hc up, ple_key, ple_conv1d
+/// channels, output up, nextn hc head up):
+/// `out[(d*hc + s)*k + j] = src[(s*dim + d)*k + j]`. The inner-axis
+/// width `k` (lowrank, ple embed width, conv kernel) is inferred as
+/// `src.len() / (dim*hc)`.
+pub fn mirror_hc_rows(src: &[f32], dim: usize, hc: usize) -> Vec<f32> {
+    assert!(dim > 0 && hc > 0, "mirror_hc_rows: dim/hc > 0");
+    assert_eq!(
+        src.len() % (dim * hc),
+        0,
+        "mirror_hc_rows: src length not a multiple of dim*hc"
+    );
+    let k = src.len() / (dim * hc);
+    let mut out = vec![0.0f32; src.len()];
+    for d in 0..dim {
+        for s in 0..hc {
+            let src_row = (s * dim + d) * k;
+            let dst_row = (d * hc + s) * k;
+            out[dst_row..dst_row + k].copy_from_slice(&src[src_row..src_row + k]);
+        }
+    }
+    out
+}
+
+/// Column variant of [`mirror_hc_rows`] — `[m][hc*dim]` matrices (hc
+/// down+inject merged, output down, nextn hc head down):
+/// `out[m*(dim*hc) + d*hc + s] = src[m*(dim*hc) + s*dim + d]`. The outer
+/// axis count `m` is inferred as `src.len() / (dim*hc)`.
+pub fn mirror_hc_cols(src: &[f32], dim: usize, hc: usize) -> Vec<f32> {
+    assert!(dim > 0 && hc > 0, "mirror_hc_cols: dim/hc > 0");
+    assert_eq!(
+        src.len() % (dim * hc),
+        0,
+        "mirror_hc_cols: src length not a multiple of dim*hc"
+    );
+    let hc_dim = dim * hc;
+    let m = src.len() / hc_dim;
+    let mut out = vec![0.0f32; src.len()];
+    for row in 0..m {
+        for d in 0..dim {
+            for s in 0..hc {
+                out[row * hc_dim + d * hc + s] = src[row * hc_dim + s * dim + d];
+            }
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // PleRowSource — lazy per-layer token-embedding table
 // ---------------------------------------------------------------------------
@@ -1193,6 +1259,92 @@ mod tests {
         let src = [7.0f32, 8.0, 9.0];
         assert_eq!(mirror_hc_gamma(&src, 3, 1, false), [7.0, 8.0, 9.0]);
         assert_eq!(mirror_hc_gamma(&src, 3, 1, true), [8.0, 9.0, 10.0]);
+    }
+
+    // -----------------------------------------------------------------------
+    // mirror_hc_rows / mirror_hc_cols — todo #53 (bug #5): the hc-axis lora
+    // mirror. Files ship every hc-axis weight in HF's stream-major order
+    // (residual flat index s*n_embd + d: modeling_qwen4_exp.py:1479
+    // `repeat(1, 1, hc_count)` + :1038/:1259 `unflatten(-1, (hc, hidden))`);
+    // the engine's ops consume dim-major rows d*hc + s (hyperconn.rs layout,
+    // graph.rs residual init). Gammas got the mirror via mirror_hc_gamma;
+    // lora weights need the same axis permutation applied to their hc axis.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn mirror_hc_rows_matches_stream_major_formula() {
+        // dim=3 (n_embd), hc=2, k=5: [hc*dim][k]. File row r = s*dim + d
+        // (stream-major); engine row j = d*hc + s (dim-major).
+        // out[(d*hc+s)*k + j] == src[(s*dim+d)*k + j].
+        let (dim, hc, k) = (3usize, 2usize, 5usize);
+        let src: Vec<f32> = (0..dim * hc * k).map(|i| i as f32).collect();
+        let got = mirror_hc_rows(&src, dim, hc);
+        assert_eq!(got.len(), src.len());
+        for d in 0..dim {
+            for s in 0..hc {
+                for j in 0..k {
+                    assert_eq!(
+                        got[(d * hc + s) * k + j],
+                        src[(s * dim + d) * k + j],
+                        "rows (d={d}, s={s}, k={j})"
+                    );
+                }
+            }
+        }
+        // Concrete anchor: dim=2, hc=2, k=1 → [s0d0, s0d1, s1d0, s1d1]
+        // (file rows stream-major) must become [s0d0, s1d0, s0d1, s1d1]
+        // (engine rows dim-major).
+        assert_eq!(
+            mirror_hc_rows(&[10.0, 11.0, 20.0, 21.0], 2, 2),
+            [10.0, 20.0, 11.0, 21.0]
+        );
+    }
+
+    #[test]
+    fn mirror_hc_cols_matches_stream_major_formula() {
+        // dim=3, hc=2, m=4: [m][hc*dim]. File col c = s*dim + d; engine col
+        // j = d*hc + s. out[m*hc_dim + d*hc + s] == src[m*hc_dim + s*dim + d].
+        let (dim, hc, m) = (3usize, 2usize, 4usize);
+        let hc_dim = dim * hc;
+        let src: Vec<f32> = (0..m * hc_dim).map(|i| i as f32).collect();
+        let got = mirror_hc_cols(&src, dim, hc);
+        assert_eq!(got.len(), src.len());
+        for row in 0..m {
+            for d in 0..dim {
+                for s in 0..hc {
+                    assert_eq!(
+                        got[row * hc_dim + d * hc + s],
+                        src[row * hc_dim + s * dim + d],
+                        "cols (m={row}, d={d}, s={s})"
+                    );
+                }
+            }
+        }
+        // Concrete anchor: dim=2, hc=2, m=1 → file cols [s0d0, s0d1, s1d0,
+        // s1d1] must become [s0d0, s1d0, s0d1, s1d1].
+        assert_eq!(mirror_hc_cols(&[10.0, 11.0, 20.0, 21.0], 2, 2), [10.0, 20.0, 11.0, 21.0]);
+    }
+
+    #[test]
+    fn mirror_hc_axis_hc1_is_identity() {
+        // hc=1: d*1+0 == 0*dim+d == d — both variants must be the identity.
+        let src: Vec<f32> = (0..12).map(|i| i as f32).collect();
+        assert_eq!(mirror_hc_rows(&src, 4, 1), src, "rows hc=1 identity");
+        assert_eq!(mirror_hc_cols(&src, 3, 1), src, "cols hc=1 identity");
+    }
+
+    #[test]
+    #[should_panic(expected = "mirror_hc_rows: src length")]
+    fn mirror_hc_rows_rejects_bad_length() {
+        let src = [1.0f32; 7]; // not a multiple of dim*hc = 2*3
+        let _ = mirror_hc_rows(&src, 2, 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "mirror_hc_cols: src length")]
+    fn mirror_hc_cols_rejects_bad_length() {
+        let src = [1.0f32; 7]; // not a multiple of dim*hc = 2*3
+        let _ = mirror_hc_cols(&src, 2, 3);
     }
 
     // -----------------------------------------------------------------------

@@ -20,8 +20,8 @@ use std::path::Path;
 
 use barellm_core::model::expert_cache::ExpertSlice;
 use barellm_core::model::loader::{
-    mirror_hc_gamma, BlockWeights, KvProvider, LoadError, ModelConfig, PleConfig,
-    PleRowSource, Result, TopWeights,
+    mirror_hc_cols, mirror_hc_gamma, mirror_hc_rows, BlockWeights, KvProvider, LoadError,
+    ModelConfig, PleConfig, PleRowSource, Result, TopWeights,
 };
 use barellm_core::quant::nvfp4::{dequantize_row_nvfp4, NVFP4_BLOCK_BYTES, NVFP4_BLOCK_ELEMS};
 use barellm_gguf::name_map::expected_all_tensor_names;
@@ -724,10 +724,13 @@ impl BarellmLoadedModel {
         let mut blk = BlockWeights {
             hc_attn_norm: self.block_gamma_slot(bid, plan, slot::HC_ATTN_NORM, true)?,
             hc_ffn_norm: self.block_gamma_slot(bid, plan, slot::HC_FFN_NORM, true)?,
-            hc_attn_up: self.read_slot(bid, plan, slot::HC_ATTN_UP)?,
-            hc_ffn_up: self.read_slot(bid, plan, slot::HC_FFN_UP)?,
-            hc_attn_down_inject: self.read_slot(bid, plan, slot::HC_ATTN_DOWN_INJECT)?,
-            hc_ffn_down_inject: self.read_slot(bid, plan, slot::HC_FFN_DOWN_INJECT)?,
+            // todo #53 (bug #5): hc-axis lora mirror at load — the file
+            // ships HF's stream-major hc order, the ops consume dim-major
+            // (see read_slot_hc_rows/cols + core mirror_hc_rows/cols).
+            hc_attn_up: self.read_slot_hc_rows(bid, plan, slot::HC_ATTN_UP)?,
+            hc_ffn_up: self.read_slot_hc_rows(bid, plan, slot::HC_FFN_UP)?,
+            hc_attn_down_inject: self.read_slot_hc_cols(bid, plan, slot::HC_ATTN_DOWN_INJECT)?,
+            hc_ffn_down_inject: self.read_slot_hc_cols(bid, plan, slot::HC_FFN_DOWN_INJECT)?,
             ffn_gate_inp: self.read_slot(bid, plan, slot::FFN_GATE_INP)?,
             ffn_gate_inp_shexp: self.read_slot(bid, plan, slot::FFN_GATE_INP_SHEXP)?,
             gate_exps: if include_experts {
@@ -852,9 +855,12 @@ impl BarellmLoadedModel {
         }
 
         if is_ple {
-            blk.ple_key = Some(self.read_slot(bid, plan, slot::PLE_KEY)?);
+            // todo #53: ple_key rows (hc_dim output axis) and ple_conv1d
+            // channels (hc_dim axis) carry the same stream-major hc order —
+            // mirror. ple_value has no hc axis (plain hidden-size output).
+            blk.ple_key = Some(self.read_slot_hc_rows(bid, plan, slot::PLE_KEY)?);
             blk.ple_value = Some(self.read_slot(bid, plan, slot::PLE_VALUE)?);
-            blk.ple_conv1d = Some(self.read_slot(bid, plan, slot::PLE_CONV1D)?);
+            blk.ple_conv1d = Some(self.read_slot_hc_rows(bid, plan, slot::PLE_CONV1D)?);
             blk.ple_norm_query =
                 Some(self.block_gamma_slot(bid, plan, slot::PLE_NORM_QUERY, false)?);
             blk.ple_norm_key = Some(self.block_gamma_slot(bid, plan, slot::PLE_NORM_KEY, false)?);
@@ -863,8 +869,12 @@ impl BarellmLoadedModel {
         }
 
         if is_mtp {
-            blk.nextn_hc_head_up = Some(self.read_slot(bid, plan, slot::NEXTN_HC_HEAD_UP)?);
-            blk.nextn_hc_head_down = Some(self.read_slot(bid, plan, slot::NEXTN_HC_HEAD_DOWN)?);
+            // todo #53: same GatedResidual family as output_hc_* (convert.rs
+            // maps mtp.hyper_connection_mixer.input_mix_weight_* here) —
+            // mirror. No real .barellm carries MTP tensors today
+            // (nextn_predict_layers = 0); pinned for convention consistency.
+            blk.nextn_hc_head_up = Some(self.read_slot_hc_rows(bid, plan, slot::NEXTN_HC_HEAD_UP)?);
+            blk.nextn_hc_head_down = Some(self.read_slot_hc_cols(bid, plan, slot::NEXTN_HC_HEAD_DOWN)?);
             blk.nextn_hc_head_norm =
                 Some(self.block_gamma_slot(bid, plan, slot::NEXTN_HC_HEAD_NORM, true)?);
             blk.nextn_enorm = Some(self.read_slot(bid, plan, slot::NEXTN_ENORM)?);
@@ -905,6 +915,23 @@ impl BarellmLoadedModel {
         let mut reader = self.reader.borrow_mut();
         reader.read_raw_scratch(desc.offset, desc.size as usize)?;
         decode_to_f32(&desc.dtype, &reader.raw_scratch, desc.num_elems)
+    }
+
+    /// `read_slot` + hc-axis row mirror (todo #53 / bug #5): row-axis lora
+    /// tensors (`[hc_dim][k]` — hc up, ple_key, ple_conv1d channels, nextn
+    /// hc head up). The file ships HF's stream-major hc order; the engine
+    /// consumes dim-major. See core's [`mirror_hc_rows`] for the derivation.
+    fn read_slot_hc_rows(&self, bid: usize, plan: &BlockPlan, idx: usize) -> Result<Vec<f32>> {
+        let v = self.read_slot(bid, plan, idx)?;
+        Ok(mirror_hc_rows(&v, self.config.n_embd, self.config.hc_count))
+    }
+
+    /// `read_slot` + hc-axis column mirror (todo #53 / bug #5): column-axis
+    /// lora tensors (`[m][hc_dim]` — hc down+inject merged, nextn hc head
+    /// down). See core's [`mirror_hc_cols`].
+    fn read_slot_hc_cols(&self, bid: usize, plan: &BlockPlan, idx: usize) -> Result<Vec<f32>> {
+        let v = self.read_slot(bid, plan, idx)?;
+        Ok(mirror_hc_cols(&v, self.config.n_embd, self.config.hc_count))
     }
 
     /// Gamma slot read + mirror, cached per `(bid, slot)` — the mirror runs
@@ -1071,8 +1098,18 @@ fn load_barellm_top(reader: &mut BarellmFileReader, cfg: &ModelConfig) -> Result
         cfg.hc_count,
         true,
     );
-    let out_hc_up = read_barellm_f32(reader, "output_hc_up.weight")?;
-    let out_hc_down = read_barellm_f32(reader, "output_hc_down.weight")?;
+    // todo #53 (bug #5): head-mixer lora hc-axis mirror — same convention
+    // as the block hc loras (output_hc_norm gamma mirrored above).
+    let out_hc_up = mirror_hc_rows(
+        &read_barellm_f32(reader, "output_hc_up.weight")?,
+        cfg.n_embd,
+        cfg.hc_count,
+    );
+    let out_hc_down = mirror_hc_cols(
+        &read_barellm_f32(reader, "output_hc_down.weight")?,
+        cfg.n_embd,
+        cfg.hc_count,
+    );
 
     let top = TopWeights {
         vocab_size,
@@ -1872,13 +1909,16 @@ mod tests {
         }
     }
 
-    // Goldens — captured by RUNNING the pre-cleanup loader (2026-12-18,
-    // bit-identical across two separate runs); never hand-written.
-    const GOLDEN_BLK0_EAGER: u64 = 0x17ed379158bc1085;
-    const GOLDEN_BLK1_MTP: u64 = 0x009301ff9769eed5;
-    const GOLDEN_BLK0_STREAM: u64 = 0x643a736d52823d86;
-    const GOLDEN_BLK1_MTP_STREAM: u64 = 0xd75820e5ef4fea51;
-    const GOLDEN_TOP: u64 = 0xa4246b28199a8a0e;
+    // Goldens — captured by RUNNING the loader (2026-12-18, bit-identical
+    // across two separate runs); never hand-written. Re-captured after the
+    // todo #53 (bug #5) hc-lora mirror: the loader now deliberately serves
+    // mirrored hc-axis lora weights, so the pre-#53 digests/logits are
+    // superseded. Expert digests unchanged (no hc axis).
+    const GOLDEN_BLK0_EAGER: u64 = 0x6fa2ef1013493f01;
+    const GOLDEN_BLK1_MTP: u64 = 0x0f35aa693fc19979;
+    const GOLDEN_BLK0_STREAM: u64 = 0xbd77552838c8113a;
+    const GOLDEN_BLK1_MTP_STREAM: u64 = 0x57a75224df92ceb5;
+    const GOLDEN_TOP: u64 = 0x54c51469b190353a;
     const GOLDEN_EXPERT: [u64; lp::N_EXPERTS] = [
         0xd4d91333a4da1401, 0xd1212f50f0649fa7, 0x909ac684812482d5, 0x7b2c347311ea2928,
         0x258ea26f9eb88c2f, 0x94002738574cda69, 0x8dcaaf797f378b27, 0xd5fd9680c362c23b,
@@ -1887,44 +1927,44 @@ mod tests {
     ];
     const GOLDEN_LOGITS: [[u32; lp::VOCAB]; 4] = [
         [ // position 0, token 1
-            0xbdf3a8f6, 0x40e0f44a, 0x3e83bab4, 0xc07e6152, 0x404911fc, 0xbfc1ecdd, 0xbf17baa2, 0xbfd6fa08,
-            0x3fa91c47, 0xbf44533d, 0x4018c13c, 0x4044b938, 0xc06ec1b8, 0x401358bf, 0xc034a990, 0xbf11c5cf,
-            0x3debead5, 0xbfd42d91, 0xbfaad76a, 0x403950ee, 0xc05ea0ee, 0xc0cf2429, 0xbdca0aad, 0x3fce5b00,
-            0x3c84d1d2, 0xbf813918, 0xbf399558, 0x4029f58e, 0x40030940, 0x40903aef, 0xbfe03f1f, 0x40daa8b2,
-            0x40982034, 0x3fa8583e, 0xbf062241, 0xc019f29c, 0xc0b860cf, 0x3f5c7e03, 0x407c1fa4, 0x411b4d6b,
-            0xc00ad045, 0xc0569748, 0xc098a865, 0x3f9c9959, 0xbeceb274, 0xc00ee5e0, 0xc0855808, 0x3f915b9e,
-            0x3fd0c20d, 0xbf9badc3, 0x40e24054, 0x4041db08, 0xbeecf671, 0xbf69f94f, 0x3fc9cf51, 0x3fe982c7,
-            0xc021b006, 0xc0565372, 0xbe344d28, 0x408abd93, 0x40ba2c92, 0xc0e7a961, 0x4086c3d0, 0xc0f54e67,
+            0x4077d103, 0x3ff631a1, 0xc078314d, 0xc11d6bfd, 0x3f3f8113, 0xc01e45a2, 0x407b16c4, 0xc0a80e98,
+            0x3fb39de4, 0xbfbcf665, 0xbddaf380, 0x3f32be7e, 0xc05d6f39, 0x40e71e1f, 0xc0917881, 0x40575323,
+            0xc09159bb, 0xc09ed715, 0xbfd4af4a, 0xc106b546, 0x3e8915f8, 0xc0348e27, 0x40cde119, 0xc08e1086,
+            0x411aa0a8, 0xc065ae8e, 0xc086376b, 0x3e500e35, 0xc0bc4828, 0x4001e9ea, 0x3e980dc0, 0x40e3ac13,
+            0x40cd99b9, 0xc0cdb5b9, 0x3d8b8be0, 0xc0194214, 0x3d38cc8a, 0xbf23264a, 0x40595c6c, 0x40c9c37c,
+            0x3ddaf989, 0x406ea743, 0xc0911a25, 0x402b31ce, 0x40565f79, 0x40542bf6, 0x4141e9a2, 0x407cdf46,
+            0xc0fc2376, 0xc02b0388, 0xbe61ce34, 0xc03bbf68, 0x3fbb6e8e, 0xbf5bebb9, 0x3fe21b5e, 0x4003d473,
+            0x411022f3, 0x3fa5238c, 0xbfc53147, 0xbe9a7b50, 0x40f85071, 0xc0f99993, 0x402f46b3, 0xc0bc6245,
         ],
         [ // position 1, token 2
-            0x3fd57259, 0x3fd6372b, 0xc0858c44, 0xc0d6dc73, 0x3fa62089, 0xbfc7c941, 0x401b7019, 0xbed3b440,
-            0x3e3dd092, 0xc094b0b5, 0x405c2a4b, 0xbf883005, 0x407b8224, 0x40b60e86, 0x3f195c94, 0xbf113cba,
-            0xbfc77a3b, 0x3fdc18df, 0x3ef806e6, 0x3fab2ca6, 0x3fd884fc, 0x4022be40, 0xbf9afbd2, 0x3e883114,
-            0x40e0ccd0, 0xc0daa7ae, 0x408a709e, 0xc03cd237, 0xc101d445, 0x40431c41, 0x3f5f5a9e, 0xc08ee286,
-            0xbf2eeb8d, 0xc091e5ea, 0xbf19208a, 0xbcf923f8, 0xbf8e2500, 0x3f67ec71, 0x41056986, 0xc049b0d7,
-            0xbeb216a2, 0x3f4ebe6b, 0xc000783c, 0x3f957e16, 0x4096927b, 0xbfbec7a3, 0xbfa7cf61, 0xc0cbefc0,
-            0xbf80a628, 0xbfbcce32, 0x3e5dace0, 0xc06d7e79, 0xc0be2e94, 0x3fe7c3c2, 0x3f05d131, 0xbfce0f03,
-            0x40598f91, 0xbf1443af, 0xbf435811, 0xbf9bbe68, 0x40862c56, 0x3f28f3e0, 0xbfbb5c13, 0xbf44c458,
+            0x3fb61a49, 0x3fa18713, 0x3e9e3606, 0xc15a997c, 0x3ffd741f, 0xc0adeffb, 0x3fda31a5, 0xc085b1c6,
+            0x4082c128, 0xc0517bee, 0x3f7047cc, 0x40960211, 0xc09f5f28, 0x3f3255fb, 0xc06e5163, 0x40977699,
+            0x3e4056d8, 0x40377d77, 0xbff67dfb, 0xbfbcdf53, 0x3fad985f, 0xc01109f6, 0xbf8cb978, 0x3f292a7b,
+            0x4098ae1a, 0xc0fdf13d, 0x401f2e33, 0x410b4dbc, 0xc0592fbd, 0xc0610167, 0xc0d4129d, 0x405161df,
+            0x40491b7b, 0x40043de3, 0xc0bb5303, 0xc081b4bc, 0xc04ad8ee, 0xc0b8bf96, 0x405f9da6, 0x407463c7,
+            0xc0d653d6, 0xc0160b58, 0xbf1101af, 0x403a7492, 0x4105fd48, 0x3f12b0fa, 0x401cc4bc, 0x3f767e6b,
+            0xc0d02b47, 0x3fcde15e, 0xc00e6af4, 0xc05d226f, 0x3fb9f95b, 0x40cbad12, 0xc0acfe53, 0xc0055a3a,
+            0x4032178c, 0x408020b5, 0xbfc8b56a, 0xc012d71f, 0x40893b8c, 0x40752589, 0x3f863018, 0xc0c89c98,
         ],
         [ // position 2, token 3
-            0xc08e1ac8, 0x3f747ea7, 0x3f5dcefa, 0x4038cc7a, 0xc04a1824, 0x40012738, 0xc100d800, 0xc0ccd56e,
-            0xbfffe956, 0xc0085f40, 0x3f86bf17, 0x3ff2fb52, 0xc069ddd9, 0xc0359c75, 0xc0c3026d, 0x3fe1ebba,
-            0x40d97668, 0x406fc60a, 0x4053025a, 0x3f990c30, 0x403b0f1b, 0xc08f2e14, 0x3e3f2c96, 0x40b0ca7f,
-            0x3f009588, 0xc036281b, 0x402d22ee, 0x4063796b, 0x3f6e5ab9, 0xc07b0771, 0xbf03cbd2, 0x4063cc21,
-            0x4020a5fd, 0xbf8e4da5, 0xbf4fc39f, 0x3ec06c3b, 0x3fcf7df8, 0xbfb37545, 0x4127dd1b, 0xbf436b55,
-            0x408b167f, 0xc0971556, 0x3f888b8a, 0x40807a48, 0xbf4d5381, 0xc0272a75, 0xbfa6e228, 0xc0a5e27c,
-            0x410bef19, 0x40286fd2, 0x3f9a67f4, 0xc0bdbb8f, 0x3e1b69dc, 0x4091ecd7, 0x3fc7d940, 0xbf0c8465,
-            0x410abaf0, 0xc055359b, 0xbf89ffb7, 0xc090c9d5, 0xc070e618, 0xc02b49c9, 0x4058569c, 0x4087c516,
+            0x3fb8702b, 0xbd2f7f66, 0x3fb282c3, 0xc013ed1c, 0xbfc669d6, 0x3fb57553, 0xc095517c, 0x4018d4fe,
+            0x40428995, 0xbe832758, 0x3fffebbf, 0x40b19f69, 0x408d92fd, 0x3f4215f4, 0xc052463d, 0x40e43ee8,
+            0xc00f9247, 0x3fe3d998, 0xbfc3c44c, 0x40092ce9, 0x40574998, 0xc07550ae, 0x40b88a05, 0xc103bdfc,
+            0xbfd146b2, 0xbfe4f568, 0xc0a549b9, 0x407581d8, 0xc01bb126, 0xbfbd19e5, 0x406f6b9e, 0x4009013e,
+            0x3fdcc9ba, 0xbfca23ba, 0x40108a74, 0xc00410d5, 0x40c50951, 0x3f7bbb89, 0x3fd300a1, 0x40019466,
+            0x40735de8, 0x40635d38, 0xc0e3420b, 0xbf4bb230, 0x408c32c0, 0x407af1d6, 0x4099460d, 0x3f4e0ca2,
+            0xc0950074, 0xbfe17063, 0x3e9d77d3, 0x3dabb428, 0x402b668f, 0x4000c071, 0x40aeed4c, 0x4008724d,
+            0x402ef11c, 0x405bebf5, 0xc09b2047, 0x3fd53b97, 0x400ccc9d, 0xc01a7a2c, 0xc06de482, 0xbfe976bc,
         ],
         [ // position 3, token 4
-            0x4041df1c, 0x406eb512, 0xbf8f7be2, 0xc0a98ee6, 0xbfc5e0b5, 0x3e71d51e, 0x4054ff8c, 0xbf6b7900,
-            0x404d18ef, 0x3f9fe1af, 0x407e6518, 0x40bbe902, 0x3ca6c930, 0x3f9d239e, 0x3dce5246, 0x410e916e,
-            0xc097d762, 0xc0c71814, 0xc091c833, 0x405894ed, 0x3fad40e8, 0xc04ff620, 0xbfa73c64, 0x3da72c9a,
-            0x3ff3bfd0, 0xc09bea1a, 0xbfa708dc, 0x3fb11e00, 0xc05c8f94, 0x3f72bce0, 0x3ec315ca, 0x4058ed65,
-            0x40999a64, 0xbdb6779c, 0x40b2a009, 0x3f3445d6, 0xbfac95ae, 0x40043fee, 0x401d3cf8, 0xc0098bb2,
-            0xc0c20457, 0x406c39bc, 0xc04fd4d9, 0x40d256ec, 0x4077d820, 0x4084c01e, 0x4036b58a, 0xc01b5d21,
-            0xbf88e522, 0xc01e8e0b, 0x40242924, 0xc0059b9b, 0xc1242628, 0x404bf8d2, 0xc00bb912, 0xc0c84b26,
-            0x3fa14fb0, 0x4026ea63, 0x40885f35, 0xbeffd5c2, 0x40d40094, 0xbf869631, 0xbeb3423e, 0x3fd7af06,
+            0x3fd890cb, 0xbea43060, 0x403dc0d5, 0x3fa3ceb6, 0xbe474520, 0x3f89287d, 0x3f993959, 0x402ff54b,
+            0x409077e0, 0x401d4b4e, 0x40a17591, 0x40922db1, 0x40779413, 0xbfd83423, 0x40f2c365, 0x40209e0b,
+            0x3c25efbc, 0xc09afc6b, 0x40548894, 0x404097ab, 0x3f8df5c8, 0x3fc87b3f, 0x402ab696, 0xbdbb9957,
+            0x401b3296, 0xbfea55c9, 0x400fb992, 0x3f5c7fe7, 0x3fde50b2, 0xbf2e1364, 0xbfd7afaf, 0x40ba4105,
+            0xc0ac283f, 0xc008e8b3, 0x4016e559, 0xbf943183, 0x400d6eb8, 0x3ffd2e86, 0xc08ce65d, 0xc09d0e6b,
+            0x3f8f3da9, 0xc03001f3, 0xc048400c, 0xbfe2cc0e, 0xbe97b500, 0x40e79a04, 0xc0051dc4, 0x40967e3f,
+            0xc0ced331, 0x4002298a, 0x40587d30, 0x40763f0a, 0xc0c8e4e4, 0x3f9aba5c, 0x3e810b92, 0x4094e680,
+            0xc0921b91, 0xc0b04682, 0x400150ea, 0xc0830a8f, 0xc054bedd, 0x408fd4bc, 0x3f02d0da, 0xc0227d6a,
         ],
     ];
 
@@ -2079,6 +2119,16 @@ mod tests {
         w.add_tensor_auto("blk.0.ssm_norm.weight", vec![lg::HEAD], "F32", lp_f32_bytes(&lg_idx(lg::HEAD)));
         w.add_tensor_auto("blk.0.ssm_out.weight", vec![ne * lg::V_DIM], "F32", lp_f32_bytes(&lg_idx(ne * lg::V_DIM)));
         w.add_tensor_auto("blk.0.ssm_beta_alpha.weight", vec![2 * lg::NUM_V * ne], "F32", lp_f32_bytes(&lg_idx(2 * lg::NUM_V * ne)));
+        // PLE family (todo #53 test coverage: blk.0 is the PLE layer in the
+        // lg fixture — see lg_load_model). Lengths satisfy validate_ple:
+        // ple_key = dim*ne, ple_value = ne*ne, ple_conv1d = dim*KERNEL,
+        // ple_norm_* = dim.
+        w.add_tensor_auto("blk.0.ple_key.weight", vec![dim * ne], "F32", lp_f32_bytes(&lg_idx(dim * ne)));
+        w.add_tensor_auto("blk.0.ple_value.weight", vec![ne * ne], "F32", lp_f32_bytes(&lg_idx(ne * ne)));
+        w.add_tensor_auto("blk.0.ple_conv1d.weight", vec![dim * lg::KERNEL], "F32", lp_f32_bytes(&lg_idx(dim * lg::KERNEL)));
+        w.add_tensor_auto("blk.0.ple_norm_query.weight", vec![dim], "F32", lp_f32_bytes(&lg_idx(dim)));
+        w.add_tensor_auto("blk.0.ple_norm_key.weight", vec![dim], "F32", lp_f32_bytes(&lg_idx(dim)));
+        w.add_tensor_auto("blk.0.ple_norm_conv.weight", vec![dim], "F32", lp_f32_bytes(&lg_idx(dim)));
         // Top weights.
         w.add_tensor_auto("token_embd.weight", vec![lg::VOCAB, ne], "F32", lp_f32_bytes(&lg_idx(lg::VOCAB * ne)));
         w.add_tensor_auto("output.weight", vec![lg::VOCAB, ne], "F32", lp_f32_bytes(&lg_idx(lg::VOCAB * ne)));
@@ -2115,7 +2165,12 @@ mod tests {
             );
         }
         let cfg = lg_cfg();
-        let ple = lp_ple();
+        // todo #53: blk.0 doubles as the PLE layer in the lg fixture (the
+        // PLE tensors are written by lg_write_file), so the hc-mirror wiring
+        // test can assert ple_key/ple_conv1d too. The #50 test only reads
+        // GDN tensors — the extra PLE slot is inert there.
+        let mut ple = lp_ple();
+        ple.ple_layers = vec![0];
         let plans: Vec<BlockPlan> =
             (0..cfg.block_count).map(|bid| build_plan_from(bid, &tensors)).collect();
         let mut reader = BarellmFileReader {
@@ -2314,6 +2369,148 @@ mod tests {
                     "alpha dst row {p} != src {}",
                     M[p]
                 );
+            }
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// End-to-end wiring for todo #53 (bug #5): every hc-axis lora weight
+    /// ships in the file in HF's stream-major order (flat index
+    /// `s*n_embd + d` — modeling_qwen4_exp.py:1479 `repeat(1, 1, hc_count)`
+    /// builds the residual, :1038/:1259 `unflatten(-1, (hc, hidden))` reads
+    /// it; both converters copy those bytes verbatim), but the engine's ops
+    /// consume dim-major rows `d*hc + s` (hyperconn.rs layout, graph.rs
+    /// residual init). The loader must mirror the hc axis of each lora
+    /// tensor — the same convention `mirror_hc_gamma` already applies to
+    /// gammas. Pattern input (lg_idx: element i = i as f32, globally
+    /// distinct) makes every mis-wired axis/stride visible as a value
+    /// mismatch.
+    ///
+    /// Not covered here (no hc axis, unchanged): ple_value, ssm/attn/
+    /// indexer/ffn tensors. Gammas: mirror_hc_gamma tests. GGUF loader:
+    /// same mirror calls, same convention (GGUF shards are pure renames of
+    /// the same HF tensors — tensor_mapping.py QWEN4EXP + qwen.py:528
+    /// `cat(dim=0)`).
+    #[test]
+    fn loader_mirrors_hc_lora_axes_at_load() {
+        let path = std::env::temp_dir().join(format!(
+            "barellm_hc_mirror_{}.barellm",
+            std::process::id()
+        ));
+        lg_write_file(&path);
+        let model = lg_load_model(&path);
+        let blk = model
+            .load_block_streaming(0)
+            .expect("load synthetic GDN block");
+
+        let ne = lg::NE; // 16
+        let hc = lg::HC; // 2
+        let lr = lg::LR; // 4
+        let dim = lg::DIM; // 32 = ne*hc
+
+        // -- hc_attn_up / hc_ffn_up [dim][lr]: ROW mirror.
+        //    got[(d*hc+s)*lr + j] == src[(s*ne+d)*lr + j].
+        let ups: [(&str, Vec<f32>); 2] = [
+            ("hc_attn_up", blk.hc_attn_up.clone()),
+            ("hc_ffn_up", blk.hc_ffn_up.clone()),
+        ];
+        for (name, up) in ups {
+            assert_eq!(up.len(), dim * lr, "{name} length");
+            for d in 0..ne {
+                for s in 0..hc {
+                    for j in 0..lr {
+                        let src_idx = (s * ne + d) * lr + j;
+                        assert_eq!(
+                            up[(d * hc + s) * lr + j],
+                            src_idx as f32,
+                            "{name} (d={d}, s={s}, j={j})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // -- hc_attn_down_inject / hc_ffn_down_inject [(lr+hc)][dim]:
+        //    COLUMN mirror. got[m*dim + d*hc+s] == src[m*dim + s*ne+d].
+        let m = lr + hc;
+        let dis: [(&str, Vec<f32>); 2] = [
+            ("hc_attn_down_inject", blk.hc_attn_down_inject.clone()),
+            ("hc_ffn_down_inject", blk.hc_ffn_down_inject.clone()),
+        ];
+        for (name, di) in dis {
+            assert_eq!(di.len(), m * dim, "{name} length");
+            for row in 0..m {
+                for d in 0..ne {
+                    for s in 0..hc {
+                        let src_idx = row * dim + s * ne + d;
+                        assert_eq!(
+                            di[row * dim + d * hc + s],
+                            src_idx as f32,
+                            "{name} (m={row}, d={d}, s={s})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // -- ple_key [dim][ne]: ROW mirror (k = ple embed width = ne here).
+        let pk = blk.ple_key.clone().expect("ple_key");
+        assert_eq!(pk.len(), dim * ne);
+        for d in 0..ne {
+            for s in 0..hc {
+                for j in 0..ne {
+                    let src_idx = (s * ne + d) * ne + j;
+                    assert_eq!(
+                        pk[(d * hc + s) * ne + j],
+                        src_idx as f32,
+                        "ple_key (d={d}, s={s}, j={j})"
+                    );
+                }
+            }
+        }
+
+        // -- ple_conv1d [dim][KERNEL] channels: ROW mirror (k = kernel).
+        let pc = blk.ple_conv1d.clone().expect("ple_conv1d");
+        assert_eq!(pc.len(), dim * lg::KERNEL);
+        for d in 0..ne {
+            for s in 0..hc {
+                for t in 0..lg::KERNEL {
+                    let src_idx = (s * ne + d) * lg::KERNEL + t;
+                    assert_eq!(
+                        pc[(d * hc + s) * lg::KERNEL + t],
+                        src_idx as f32,
+                        "ple_conv1d (d={d}, s={s}, t={t})"
+                    );
+                }
+            }
+        }
+
+        // -- Top weights: output_hc_up ROWS, output_hc_down COLUMNS.
+        let up = &model.top.out_hc_up;
+        assert_eq!(up.len(), dim * lr);
+        for d in 0..ne {
+            for s in 0..hc {
+                for j in 0..lr {
+                    assert_eq!(
+                        up[(d * hc + s) * lr + j],
+                        ((s * ne + d) * lr + j) as f32,
+                        "output_hc_up (d={d}, s={s}, j={j})"
+                    );
+                }
+            }
+        }
+        let down = &model.top.out_hc_down;
+        assert_eq!(down.len(), lr * dim);
+        for row in 0..lr {
+            for d in 0..ne {
+                for s in 0..hc {
+                    assert_eq!(
+                        down[row * dim + d * hc + s],
+                        (row * dim + s * ne + d) as f32,
+                        "output_hc_down (m={row}, d={d}, s={s})"
+                    );
+                }
             }
         }
 
