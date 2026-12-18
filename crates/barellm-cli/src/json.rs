@@ -95,6 +95,13 @@ impl Json {
     }
 }
 
+/// Maximum container nesting depth. The parser is recursive-descent and
+/// parses UNTRUSTED input (`barellm serve` request bodies), so unbounded
+/// nesting would let a hostile body overflow the stack; past this cap
+/// `parse` returns an error instead. 256 is far above any legitimate
+/// OpenAI request body.
+const MAX_DEPTH: usize = 256;
+
 /// Parse a complete JSON document. Trailing non-whitespace is an error.
 pub fn parse(text: &str) -> Result<Json, JsonError> {
     let mut p = Parser {
@@ -102,7 +109,7 @@ pub fn parse(text: &str) -> Result<Json, JsonError> {
         i: 0,
     };
     p.skip_ws();
-    let v = p.value()?;
+    let v = p.value(0)?;
     p.skip_ws();
     if p.i != p.b.len() {
         return Err(p.err("trailing characters"));
@@ -145,11 +152,16 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn value(&mut self) -> Result<Json, JsonError> {
+    /// Parse one JSON value at nesting level `depth`. Past `MAX_DEPTH`
+    /// containers, fail cleanly instead of overflowing the stack.
+    fn value(&mut self, depth: usize) -> Result<Json, JsonError> {
+        if depth >= MAX_DEPTH {
+            return Err(self.err("nesting depth exceeded"));
+        }
         match self.peek() {
             None => Err(self.err("unexpected end of input")),
-            Some(b'{') => self.object(),
-            Some(b'[') => self.array(),
+            Some(b'{') => self.object(depth),
+            Some(b'[') => self.array(depth),
             Some(b'"') => Ok(Json::Str(self.string()?)),
             Some(b't') => self.literal("true", Json::Bool(true)),
             Some(b'f') => self.literal("false", Json::Bool(false)),
@@ -304,7 +316,7 @@ impl<'a> Parser<'a> {
         Ok(v)
     }
 
-    fn array(&mut self) -> Result<Json, JsonError> {
+    fn array(&mut self, depth: usize) -> Result<Json, JsonError> {
         debug_assert_eq!(self.peek(), Some(b'['));
         self.i += 1;
         let mut items = Vec::new();
@@ -314,7 +326,7 @@ impl<'a> Parser<'a> {
         }
         loop {
             self.skip_ws();
-            items.push(self.value()?);
+            items.push(self.value(depth + 1)?);
             self.skip_ws();
             if self.eat(b',') {
                 continue;
@@ -326,7 +338,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn object(&mut self) -> Result<Json, JsonError> {
+    fn object(&mut self, depth: usize) -> Result<Json, JsonError> {
         debug_assert_eq!(self.peek(), Some(b'{'));
         self.i += 1;
         let mut members = Vec::new();
@@ -345,7 +357,7 @@ impl<'a> Parser<'a> {
                 return Err(self.err("expected ':'"));
             }
             self.skip_ws();
-            let val = self.value()?;
+            let val = self.value(depth + 1)?;
             members.push((key, val));
             self.skip_ws();
             if self.eat(b',') {
@@ -422,5 +434,31 @@ mod tests {
         assert!(parse("\"\\ud83d\"").is_err()); // lone high surrogate
         assert!(parse("[1,]").is_err());
         assert!(parse("{\"a\": 1}").unwrap().get("b").is_none());
+    }
+
+    #[test]
+    fn json_depth_cap_rejects_untrusted_input() {
+        // Untrusted request bodies must not be able to overflow the stack:
+        // 100k-deep `[` nesting has to come back as a clean error, not a
+        // crash. (T0-4 DoS against `barellm serve`.)
+        let deep = "[".repeat(100_000);
+        let e = parse(&deep).expect_err("depth cap must reject 100k-deep nesting");
+        assert!(e.msg.contains("depth"), "unexpected error: {e}");
+    }
+
+    #[test]
+    fn json_depth_allows_legitimate_nesting() {
+        // The cap must sit far above real request bodies: 50-deep nesting
+        // still parses, all the way down to the innermost value.
+        let body = format!("{}\"x\"{}", "[".repeat(50), "]".repeat(50));
+        let j = parse(&body).expect("50-deep nesting must parse");
+        let mut v = &j;
+        let mut depth = 0;
+        while let Some(a) = v.as_arr() {
+            v = &a[0];
+            depth += 1;
+        }
+        assert_eq!(depth, 50);
+        assert_eq!(v.as_str(), Some("x"));
     }
 }
