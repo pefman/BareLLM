@@ -205,6 +205,50 @@ pub(crate) struct DecodeOutcome {
     pub hit_stop: bool,
 }
 
+/// Per-source IO attribution for ONE decode (todo #64, Phase 0 measurement
+/// infrastructure — no behavior change). Exact BYTES (never MiB):
+/// - `trunk_bytes`: trunk block tensors read from the `.barellm` file
+///   (`BarellmLoadedModel::io_trunk_bytes`, delta across the decode).
+/// - `expert_bytes`: expert NVFP4 bytes read on GPU-provider cold misses
+///   (`BarellmExpertProvider::io_expert_bytes`, delta across the decode).
+///   CPU decode has no expert provider — the epic's attribution scope is
+///   the GPU path, so CPU runs report 0 here.
+/// - `ple_bytes`: PLE row bytes gathered (`BarellmPleRows::io_ple_bytes`,
+///   delta across the decode).
+pub struct IoStats {
+    pub trunk_bytes: u64,
+    pub expert_bytes: u64,
+    pub ple_bytes: u64,
+}
+
+impl IoStats {
+    /// The exact end-of-decode summary line (stderr), pinned for the bench
+    /// harness parser (`tools/bench_decode.sh`):
+    /// `io-accounting: trunk=<bytes> experts=<bytes> ple=<bytes>`.
+    pub fn line(&self) -> String {
+        format!(
+            "io-accounting: trunk={} experts={} ple={}",
+            self.trunk_bytes, self.expert_bytes, self.ple_bytes
+        )
+    }
+}
+
+/// Emit the end-of-decode IO attribution summary to stderr (todo #64):
+/// `gen_cmd` and the serve request path both call this once a decode
+/// completes (bytes, not MiB — exact).
+pub(crate) fn emit_io_accounting(stats: &IoStats) {
+    eprintln!("{}", stats.line());
+}
+
+/// One `[progress] X/Y tokens (R tok/s, T s elapsed)` line (todo #64):
+/// extracted from [`run_decode`] so the bench harness's parse contract
+/// (`tools/bench_decode.sh`) is pinned by a unit test instead of drifting
+/// with the reporter. `T` carries millisecond precision — per-token delta
+/// parsing needs it at GPU speeds.
+fn progress_line(tokens: usize, max_tokens: usize, tps: f64, elapsed: f64) -> String {
+    format!("[progress] {tokens}/{max_tokens} tokens ({tps} tok/s, {elapsed:.3}s elapsed)")
+}
+
 /// A backend that can advance the decode state one token and produce the
 /// next-token logits. Two implementations exist: [`CpuDecoder`] (the golden
 /// reference, always available) and, under the `gpu` feature, [`GpuDecoder`]
@@ -395,14 +439,14 @@ pub(crate) fn run_decode<D: Decoder>(
             .decode(state, next)
             .map_err(|e| format!("decode failed: {e}"))?;
 
-        // Print status every 10 seconds.
+        // Progress reporter (todo #64): ONE line per token — the bench
+        // harness computes per-token deltas from these, and the old 10 s
+        // throttle starved short runs (a 64-token GPU decode emitted 0–1
+        // lines). The CPU/RSS/GPU stats block stays 10 s-gated.
+        let elapsed = start_time.elapsed().as_secs_f64();
+        let tps = tokens_generated as f64 / elapsed;
+        eprintln!("{}", progress_line(tokens_generated, max_tokens, tps, elapsed));
         if last_status.elapsed() >= Duration::from_secs(10) {
-            let elapsed = start_time.elapsed().as_secs_f64();
-            let tps = tokens_generated as f64 / elapsed;
-            eprintln!(
-                "[progress] {}/{} tokens ({} tok/s, {:.1}s elapsed)",
-                tokens_generated, max_tokens, tps, elapsed
-            );
             // Get CPU/GPU stats for this process (Linux only).
             #[cfg(target_os = "linux")]
             {
@@ -725,6 +769,18 @@ impl Engine {
             .ple_rows()
             .map_err(|e| ApiError::Decode(format!("PLE rows failed: {e}")))?;
 
+        // todo #64: IO attribution — snapshot the shared counters BEFORE
+        // the decode; the end-of-decode summary prints per-decode DELTAS
+        // (the model and the GPU provider outlive individual requests;
+        // later preload phases may read through the same counters first).
+        let io_trunk_before = model.io_trunk_bytes();
+        let io_ple_before = ple_rows.io_ple_bytes();
+        #[cfg(feature = "gpu")]
+        let io_expert_before = match self.gpu.as_ref() {
+            Some(ctx) => ctx.experts.borrow().io_expert_bytes(),
+            None => 0,
+        };
+
         // Block loader: load_block takes &self (interior mutability via
         // RefCell). Route-then-fetch (task 1.3): blocks stream WITHOUT
         // routed experts — the router picks top-k and the fetch closure +
@@ -763,7 +819,7 @@ impl Engine {
                 ple_rows: &ple_rows,
                 experts: &ctx.experts,
             };
-            return run_decode(
+            let outcome = run_decode(
                 &mut decoder,
                 prompt_ids,
                 &self.vocab,
@@ -773,8 +829,15 @@ impl Engine {
                 req.seed,
                 &req.stop,
                 emit,
-            )
-            .map_err(ApiError::Decode);
+            );
+            if outcome.is_ok() {
+                emit_io_accounting(&IoStats {
+                    trunk_bytes: model.io_trunk_bytes() - io_trunk_before,
+                    expert_bytes: ctx.experts.borrow().io_expert_bytes() - io_expert_before,
+                    ple_bytes: ple_rows.io_ple_bytes() - io_ple_before,
+                });
+            }
+            return outcome.map_err(ApiError::Decode);
         }
 
         // CPU path: route-then-fetch experts with a host-LRU cache sized
@@ -802,7 +865,7 @@ impl Engine {
             expert_cache: &mut expert_cache,
             ple_rows: &ple_rows,
         };
-        run_decode(
+        let outcome = run_decode(
             &mut decoder,
             prompt_ids,
             &self.vocab,
@@ -812,8 +875,17 @@ impl Engine {
             req.seed,
             &req.stop,
             emit,
-        )
-        .map_err(ApiError::Decode)
+        );
+        if outcome.is_ok() {
+            // CPU decode: no GPU expert provider — experts=0 (the epic's
+            // attribution scope is the GPU path; see IoStats docs).
+            emit_io_accounting(&IoStats {
+                trunk_bytes: model.io_trunk_bytes() - io_trunk_before,
+                expert_bytes: 0,
+                ple_bytes: ple_rows.io_ple_bytes() - io_ple_before,
+            });
+        }
+        outcome.map_err(ApiError::Decode)
     }
 
     /// Buffered generation: render -> tokenize -> decode -> parse.
@@ -1041,5 +1113,36 @@ mod tests {
         // 1.5 GiB floor, so the floor wins. usable = 2000 − 1536 = 464;
         // 464/12 = 38 → raised to the 64-slot minimum.
         assert_eq!(expert_vram_slots(2000, 12), 64);
+    }
+
+    // -- todo #64: IO attribution line + progress format pins --------------
+    //
+    // The bench harness (tools/bench_decode.sh) parses these exact shapes
+    // from stderr; the pins keep the Rust side from drifting away from the
+    // parser (the harness self-test pins the parser side against the same
+    // literals).
+
+    #[test]
+    fn io_stats_line_is_exact_bytes() {
+        let s = IoStats {
+            trunk_bytes: 123_456,
+            expert_bytes: 789,
+            ple_bytes: 65_536,
+        };
+        assert_eq!(s.line(), "io-accounting: trunk=123456 experts=789 ple=65536");
+    }
+
+    #[test]
+    fn progress_line_format_matches_harness_parser() {
+        // `[progress] X/Y tokens (R tok/s, T s elapsed)` — T at millisecond
+        // precision (per-token delta parsing at GPU speeds needs it).
+        assert_eq!(
+            progress_line(5, 64, 0.5, 10.0),
+            "[progress] 5/64 tokens (0.5 tok/s, 10.000s elapsed)"
+        );
+        assert_eq!(
+            progress_line(1, 256, 12.345, 0.081),
+            "[progress] 1/256 tokens (12.345 tok/s, 0.081s elapsed)"
+        );
     }
 }

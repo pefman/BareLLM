@@ -633,6 +633,22 @@ fn gen_cmd(args: &[String]) -> i32 {
     // Unwrap after the error message.
     let ple_rows = ple_rows.unwrap();
 
+    // todo #64: IO attribution — snapshot the counters BEFORE the decode;
+    // the end-of-decode summary prints per-decode DELTAS. The model's trunk
+    // counter is shared (the delta is what matters); the GPU expert provider
+    // and the PLE rows are fresh per gen run, so their snapshots are 0
+    // today — delta-reporting keeps the contract uniform with serve and with
+    // the later preload phases (which may read through the same counters).
+    let io_trunk_before = model.io_trunk_bytes();
+    let io_ple_before = ple_rows.io_ple_bytes();
+    // GPU provider delta, assigned by the GPU decode branch; CPU decode
+    // leaves it 0 (no expert provider — the attribution scope is the GPU
+    // path, see IoStats docs).
+    #[cfg(feature = "gpu")]
+    let mut io_expert_bytes: u64 = 0;
+    #[cfg(not(feature = "gpu"))]
+    let io_expert_bytes: u64 = 0;
+
     // Block loader: load_block takes &self (interior mutability via RefCell).
     // Route-then-fetch (task 1.3): blocks stream WITHOUT routed experts —
     // the router picks top-k and `fetch_expert`/`expert_cache` below serve
@@ -673,6 +689,9 @@ fn gen_cmd(args: &[String]) -> i32 {
                 "  preparing expert provider ({} expert cache, NVFP4 dequant)",
                 ctx.vram_experts
             );
+            // todo #64: snapshot the fresh provider's counter before any
+            // decode IO (delta contract; preload phases may read first).
+            let io_expert_before = ctx.experts.borrow().io_expert_bytes();
 
             // Wrap the block loader to return DecodeError instead of GraphError.
             // Blocks stream WITHOUT routed experts (mirrors the CPU closure):
@@ -698,7 +717,7 @@ fn gen_cmd(args: &[String]) -> i32 {
                 ple_rows: &ple_rows,
                 experts: &ctx.experts,
             };
-            crate::api::core::run_decode(
+            let outcome = crate::api::core::run_decode(
                 &mut decoder,
                 &prompt_ids,
                 &vocab,
@@ -711,7 +730,9 @@ fn gen_cmd(args: &[String]) -> i32 {
                     print!("{text}");
                     std::io::stdout().flush().ok();
                 },
-            )
+            );
+            io_expert_bytes = ctx.experts.borrow().io_expert_bytes() - io_expert_before;
+            outcome
         } else {
             // CPU decode path: route-then-fetch experts (task 1.3). The
             // host-LRU cache is sized from `--expert-cache N` (slots) or a
@@ -812,6 +833,14 @@ fn gen_cmd(args: &[String]) -> i32 {
     match decode_result {
         Ok(_) => {
             println!();
+            // todo #64: end-of-decode IO attribution summary — exact bytes
+            // read during THIS decode (deltas from the pre-decode snapshots;
+            // CPU decode reports experts=0 — no GPU expert provider).
+            crate::api::core::emit_io_accounting(&crate::api::core::IoStats {
+                trunk_bytes: model.io_trunk_bytes() - io_trunk_before,
+                expert_bytes: io_expert_bytes,
+                ple_bytes: ple_rows.io_ple_bytes() - io_ple_before,
+            });
             0
         }
         Err(e) => {

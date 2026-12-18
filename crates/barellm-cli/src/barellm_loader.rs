@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use barellm_core::model::expert_cache::ExpertSlice;
 use barellm_core::model::loader::{
@@ -439,6 +440,12 @@ pub struct BarellmPleRows {
     row_width: usize,
     row_bytes: usize,
     row_count: usize,
+    /// PLE bytes read from the file by [`PleRowSource::gather`] (todo #64
+    /// Phase 0 IO attribution): one `row_bytes` increment per gathered row
+    /// — exactly the bytes actually read, `rows × row_bytes` per gather.
+    /// `AtomicU64` per the epic's one-counter-per-source rule; `gather`
+    /// takes `&self`, hence the atomics.
+    io_ple_bytes: AtomicU64,
 }
 
 impl BarellmPleRows {
@@ -458,7 +465,15 @@ impl BarellmPleRows {
             row_width: embed_dim,
             row_bytes: embed_dim * 2,
             row_count,
+            io_ple_bytes: AtomicU64::new(0),
         })
+    }
+
+    /// PLE bytes gathered from the file so far (todo #64 IO attribution).
+    /// A fresh `BarellmPleRows` is built per decode, so the caller's
+    /// end-of-decode delta equals the bytes this decode gathered.
+    pub fn io_ple_bytes(&self) -> u64 {
+        self.io_ple_bytes.load(Ordering::Relaxed)
     }
 }
 
@@ -484,6 +499,9 @@ impl PleRowSource for BarellmPleRows {
                 .read_at(&mut buf, off)
                 .unwrap_or_else(|e| panic!("PLE row {r} read_at failed: {e}"));
             assert_eq!(n, self.row_bytes, "PLE row {r} short read: {n} != {}", self.row_bytes);
+            // todo #64: attribute the row bytes actually read (the assert
+            // above guarantees a full row) — k rows == k × row_bytes.
+            self.io_ple_bytes.fetch_add(self.row_bytes as u64, Ordering::Relaxed);
             let base = i * self.row_width;
             for (o, chunk) in out[base..base + self.row_width]
                 .iter_mut()
@@ -519,6 +537,12 @@ pub struct BarellmLoadedModel {
     /// the mirror re-ran ~80×/token on bytes that never change); later
     /// loads clone the cached value.
     gamma_cache: std::cell::RefCell<HashMap<(usize, usize), Vec<f32>>>,
+    /// Trunk tensor bytes read from the `.barellm` file (todo #64 Phase 0
+    /// IO attribution): incremented at the trunk read sites (`read_slot`
+    /// + the cached gamma read). Expert reads have their own counter on
+    /// the GPU expert provider; PLE gathers on [`BarellmPleRows`].
+    /// `AtomicU64` per the epic's one-counter-per-source rule.
+    io_trunk_bytes: AtomicU64,
 }
 
 /// Fold raw HF `A_log` into the decay parameter the GDN gate consumes:
@@ -914,6 +938,10 @@ impl BarellmLoadedModel {
         let desc = plan.slot_or_err(bid, idx)?;
         let mut reader = self.reader.borrow_mut();
         reader.read_raw_scratch(desc.offset, desc.size as usize)?;
+        // todo #64: attribute the bytes actually read to the trunk counter
+        // (IO attribution — no behavior change; expert reads count on the
+        // GPU provider, PLE gathers on [`BarellmPleRows`]).
+        self.io_trunk_bytes.fetch_add(desc.size, Ordering::Relaxed);
         decode_to_f32(&desc.dtype, &reader.raw_scratch, desc.num_elems)
     }
 
@@ -952,6 +980,9 @@ impl BarellmLoadedModel {
         let src = {
             let mut reader = self.reader.borrow_mut();
             reader.read_raw_scratch(desc.offset, desc.size as usize)?;
+            // todo #64: gamma reads are trunk reads too — count the bytes
+            // actually read (the cache below makes it count exactly once).
+            self.io_trunk_bytes.fetch_add(desc.size, Ordering::Relaxed);
             decode_to_f32(&desc.dtype, &reader.raw_scratch, desc.num_elems)?
         };
         let mirrored =
@@ -969,6 +1000,13 @@ impl BarellmLoadedModel {
             .ok_or_else(|| LoadError::MissingTensor("per_layer_token_embd.weight".into()))?
             .clone();
         BarellmPleRows::new(&self.file_handle, &info, self.ple.embed_dim)
+    }
+
+    /// Trunk bytes read from the `.barellm` file so far (todo #64 IO
+    /// attribution). The model is shared across decodes (server lifetime),
+    /// so callers report end-of-decode DELTAS of this counter.
+    pub fn io_trunk_bytes(&self) -> u64 {
+        self.io_trunk_bytes.load(Ordering::Relaxed)
     }
 }
 
@@ -1081,6 +1119,7 @@ pub fn load_barellm_model<P: AsRef<Path>>(path: P) -> Result<BarellmLoadedModel>
         plans: std::cell::RefCell::new(plans),
         validated: std::cell::RefCell::new(HashSet::new()),
         gamma_cache: std::cell::RefCell::new(HashMap::new()),
+        io_trunk_bytes: AtomicU64::new(0),
     })
 }
 
@@ -1261,6 +1300,7 @@ pub(crate) mod test_support {
             plans: std::cell::RefCell::new(Vec::new()),
             validated: std::cell::RefCell::new(HashSet::new()),
             gamma_cache: std::cell::RefCell::new(HashMap::new()),
+            io_trunk_bytes: AtomicU64::new(0),
         }
     }
 
@@ -1426,6 +1466,7 @@ mod tests {
             plans: std::cell::RefCell::new(plans),
             validated: std::cell::RefCell::new(HashSet::new()),
             gamma_cache: std::cell::RefCell::new(HashMap::new()),
+            io_trunk_bytes: AtomicU64::new(0),
         };
 
         // Each expert's slice must equal the row-local dequant of ITS bytes
@@ -1461,6 +1502,181 @@ mod tests {
 
         // Out-of-range eid is an error, not a garbage read.
         assert!(model.read_expert_slice(0, n_experts).is_err());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // -----------------------------------------------------------------------
+    // todo #64 — Phase 0 IO attribution counters (trunk + PLE).
+    //
+    // Byte math per the epic brief: a counted read attributes EXACTLY the
+    // bytes it pulled from the file — `read_slot`/gamma read: `desc.size`;
+    // PLE gather: `rows × row_bytes` as actually read. Expert reads have
+    // their own counter on the GPU provider (barellm-cuda), not here.
+    // -----------------------------------------------------------------------
+
+    /// A minimal `BarellmLoadedModel` over a plain byte file with the given
+    /// tensors laid out contiguously from offset 0 (no container needed —
+    /// `read_at` reads absolute offsets directly). Mirrors the
+    /// expert-slice test's direct-construction pattern.
+    fn io_test_model(
+        path: &Path,
+        tensors: HashMap<String, BarellmTensorInfo>,
+        n_embd: usize,
+    ) -> BarellmLoadedModel {
+        let file = File::open(path).expect("open io test file");
+        let plans: Vec<BlockPlan> = (0..1).map(|bid| build_plan_from(bid, &tensors)).collect();
+        BarellmLoadedModel {
+            reader: std::cell::RefCell::new(BarellmFileReader {
+                file: file.try_clone().expect("clone io test file"),
+                tensors,
+                raw_scratch: Vec::new(),
+            }),
+            config: slice_test_cfg(2, 64, n_embd),
+            ple: PleConfig {
+                ple_layers: vec![],
+                ngram_size: 3,
+                heads_per_ngram: 8,
+                n_heads: 16,
+                conv_kernel: 4,
+                eos_token: 248_044,
+                image_token: 248_056,
+                embed_dim: 128,
+                multipliers: vec![1, 2, 3],
+                head_offsets: vec![0; 16],
+                head_vocab_sizes: vec![1; 16],
+            },
+            top: TopWeights::default(),
+            file_handle: file,
+            plans: std::cell::RefCell::new(plans),
+            validated: std::cell::RefCell::new(HashSet::new()),
+            gamma_cache: std::cell::RefCell::new(HashMap::new()),
+            io_trunk_bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// Trunk attribution: every `read_slot` read adds its `desc.size` to
+    /// the counter; the gamma-once cache reads (and counts) exactly once.
+    #[test]
+    fn io_trunk_counter_counts_slot_reads() {
+        use std::io::Write;
+        let n_embd = 128usize; // slice_test_cfg geometry
+        let hc = 4usize; // slice_test_cfg hc_count
+        let gate_elems = 128usize;
+        let gate_bytes = (gate_elems * 2) as u64; // BF16 = 2 B/elem
+        let gamma_elems = n_embd * hc; // mirror_hc_gamma: len == dim*hc
+        let gamma_bytes = (gamma_elems * 2) as u64;
+
+        let path = std::env::temp_dir()
+            .join(format!("barellm_io_trunk_{}.barellm", std::process::id()));
+        {
+            let mut w = File::create(&path).expect("create io trunk file");
+            w.write_all(&vec![0u8; gate_bytes as usize])
+                .expect("write gate bytes");
+            w.write_all(&vec![0u8; gamma_bytes as usize])
+                .expect("write gamma bytes");
+        }
+
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "blk.0.ffn_gate_inp.weight".to_string(),
+            BarellmTensorInfo {
+                name: "blk.0.ffn_gate_inp.weight".to_string(),
+                dtype: "BF16".to_string(),
+                shape: vec![gate_elems],
+                offset: 0,
+                size: gate_bytes,
+            },
+        );
+        tensors.insert(
+            "blk.0.hc_attn_norm.weight".to_string(),
+            BarellmTensorInfo {
+                name: "blk.0.hc_attn_norm.weight".to_string(),
+                dtype: "BF16".to_string(),
+                shape: vec![gamma_elems],
+                offset: gate_bytes,
+                size: gamma_bytes,
+            },
+        );
+        let model = io_test_model(&path, tensors, n_embd);
+
+        let before = model.io_trunk_bytes();
+        let plans = model.plans.borrow();
+        // Plain slot read: +gate_bytes, decoded length intact.
+        let v = model
+            .read_slot(0, &plans[0], slot::FFN_GATE_INP)
+            .expect("read_slot");
+        assert_eq!(v.len(), gate_elems);
+        assert_eq!(model.io_trunk_bytes() - before, gate_bytes);
+        // A second read accumulates.
+        model
+            .read_slot(0, &plans[0], slot::FFN_GATE_INP)
+            .expect("read_slot again");
+        assert_eq!(model.io_trunk_bytes() - before, gate_bytes * 2);
+        // Gamma read counts once (+gamma_bytes)...
+        let g = model
+            .block_gamma_slot(0, &plans[0], slot::HC_ATTN_NORM, true)
+            .expect("gamma slot");
+        assert_eq!(g.len(), gamma_elems);
+        assert_eq!(model.io_trunk_bytes() - before, gate_bytes * 2 + gamma_bytes);
+        // ...and the gamma-once cache must NOT re-count on a hit.
+        model
+            .block_gamma_slot(0, &plans[0], slot::HC_ATTN_NORM, true)
+            .expect("gamma slot cached");
+        assert_eq!(model.io_trunk_bytes() - before, gate_bytes * 2 + gamma_bytes);
+        drop(plans);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// PLE attribution: gathering k rows adds exactly k × row_bytes (the
+    /// brief's byte math), accumulated across gathers; gather values stay
+    /// correct (the counter is pure bookkeeping).
+    #[test]
+    fn io_ple_counter_counts_gathered_rows() {
+        use std::io::Write;
+        let embed_dim = 8usize;
+        let row_bytes = embed_dim * 2; // BF16 rows
+        let row_count = 4usize;
+
+        let path = std::env::temp_dir()
+            .join(format!("barellm_io_ple_{}.barellm", std::process::id()));
+        {
+            // Row 0 = BF16 1.0 (bits 0x3F80, little-endian) everywhere;
+            // rows 1-3 = zeros.
+            let mut bytes = vec![0u8; row_count * row_bytes];
+            for pair in bytes[..row_bytes].chunks_mut(2) {
+                pair[0] = 0x80;
+                pair[1] = 0x3F;
+            }
+            File::create(&path)
+                .expect("create io ple file")
+                .write_all(&bytes)
+                .expect("write ple rows");
+        }
+
+        let file = File::open(&path).expect("open io ple file");
+        let info = BarellmTensorInfo {
+            name: "per_layer_token_embd.weight".to_string(),
+            dtype: "BF16".to_string(),
+            shape: vec![embed_dim, row_count],
+            offset: 0,
+            size: (row_count * row_bytes) as u64,
+        };
+        let rows = BarellmPleRows::new(&file, &info, embed_dim).expect("ple rows");
+        assert_eq!(rows.io_ple_bytes(), 0);
+
+        // Gather 3 rows: 3 × row_bytes.
+        let mut out = vec![0.0f32; 3 * embed_dim];
+        rows.gather(&[0, 2, 3], &mut out);
+        assert_eq!(rows.io_ple_bytes(), 3 * row_bytes as u64);
+        // Row 0 decoded as BF16 1.0 — gather behavior unchanged.
+        assert!(out[..embed_dim].iter().all(|&v| v == 1.0));
+
+        // One more gathered row accumulates: 4 × row_bytes.
+        let mut out1 = vec![0.0f32; embed_dim];
+        rows.gather(&[1], &mut out1);
+        assert_eq!(rows.io_ple_bytes(), 4 * row_bytes as u64);
 
         let _ = std::fs::remove_file(&path);
     }
@@ -1881,6 +2097,7 @@ mod tests {
             plans: std::cell::RefCell::new(plans),
             validated: std::cell::RefCell::new(HashSet::new()),
             gamma_cache: std::cell::RefCell::new(HashMap::new()),
+            io_trunk_bytes: AtomicU64::new(0),
         }
     }
 
@@ -2283,6 +2500,7 @@ mod tests {
             plans: std::cell::RefCell::new(plans),
             validated: std::cell::RefCell::new(HashSet::new()),
             gamma_cache: std::cell::RefCell::new(HashMap::new()),
+            io_trunk_bytes: AtomicU64::new(0),
         }
     }
 

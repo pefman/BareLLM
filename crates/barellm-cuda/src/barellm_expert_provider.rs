@@ -12,6 +12,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use barellm_core::model::loader::ModelConfig;
@@ -62,6 +63,13 @@ pub struct BarellmExpertProvider {
     
     /// Estimated VRAM usage in MiB.
     vram_used_mib: usize,
+
+    /// Expert NVFP4 bytes read from the .barellm file on cold misses
+    /// (todo #64 Phase 0 IO attribution): `3 × (n_ff*n_embd/64)*36` per
+    /// [`Self::load_expert_cold`] — exactly the bytes actually read.
+    /// `AtomicU64` per the epic's one-counter-per-source rule (the other
+    /// two sources — trunk and PLE — count on the .barellm loader side).
+    io_expert_bytes: AtomicU64,
 }
 
 impl BarellmExpertProvider {
@@ -78,7 +86,15 @@ impl BarellmExpertProvider {
             hits_vram: 0,
             hits_cold: 0,
             vram_used_mib: 0,
+            io_expert_bytes: AtomicU64::new(0),
         }
+    }
+
+    /// Expert NVFP4 bytes read from the file on cold misses so far
+    /// (todo #64 IO attribution). The provider is shared across a server's
+    /// requests, so callers report end-of-decode DELTAS of this counter.
+    pub fn io_expert_bytes(&self) -> u64 {
+        self.io_expert_bytes.load(Ordering::Relaxed)
     }
 
     /// Read and dequantize one expert's gate/up/down from .barellm.
@@ -147,6 +163,11 @@ impl BarellmExpertProvider {
         self.file.read_exact(&mut down_nvfp4).map_err(|e| {
             DecodeError::Other(format!("read {down_key}: {e}"))
         })?;
+
+        // todo #64: attribute the NVFP4 bytes actually read (gate+up+down)
+        // to the expert counter — 3 × per_expert_bytes per cold load.
+        self.io_expert_bytes
+            .fetch_add((per_expert_bytes * 3) as u64, Ordering::Relaxed);
 
         // Dequantize to f32.
         let mut gate_f32 = vec![0.0f32; per_expert_elems];
@@ -370,5 +391,98 @@ impl ExpertProvider for BarellmExpertProvider {
         }
 
         Ok(MoEReady::Dev(dev_experts))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Dummy config for the cold-load byte math: only `n_experts` and
+    /// `n_embd` are consulted by `load_expert_cold` (field list mirrors
+    /// barellm-cli's `slice_test_cfg` test helper).
+    fn io_test_cfg(n_experts: usize, n_embd: usize) -> ModelConfig {
+        ModelConfig {
+            block_count: 1,
+            trunk_layers: 1,
+            nextn_predict_layers: 0,
+            context_length: 1024,
+            n_embd,
+            n_head: 16,
+            n_head_kv: 2,
+            key_length: 256,
+            value_length: 256,
+            rope_dim: 64,
+            rope_sections: [11, 11, 10],
+            theta: 1e7,
+            rms_eps: 1e-6,
+            n_experts,
+            top_k: 8,
+            n_ff_expert: 64,
+            n_ff_shared: 64,
+            ssm_conv_kernel: 4,
+            ssm_state: 128,
+            ssm_groups: 16,
+            ssm_dt_rank: 32,
+            ssm_inner: 4096,
+            full_attention_interval: 4,
+            hc_count: 4,
+            hc_lowrank: 256,
+            indexer_heads: 4,
+            indexer_key_dim: 128,
+            indexer_top_k: 2048,
+            recurrent_layers: vec![true],
+            compress_ratios: vec![0],
+        }
+    }
+
+    /// todo #64: the expert counter attributes every byte a cold load
+    /// actually reads — `3 × (n_ff*n_embd/64*36)` per expert (the brief's
+    /// byte math), accumulated per cold load. Validation failures before
+    /// any read do not count. GPU-free: file IO + CPU dequant only.
+    #[test]
+    fn io_expert_counter_counts_cold_load_bytes() {
+        use std::io::Write;
+        let n_experts = 2usize;
+        let n_ff = 64usize;
+        let n_embd = 128usize;
+        let per_elems = n_ff * n_embd; // 8192
+        let per_bytes = (per_elems / 64) * 36; // 4608 — NVFP4 per matrix
+        let tensor_bytes = (n_experts * per_bytes) as u64;
+
+        // Three fused tensors (gate/up/down), each n_experts contiguous
+        // per-expert NVFP4 blobs of zero bytes (dequant-safe).
+        let path = std::env::temp_dir()
+            .join(format!("barellm_expert_io_{}.barellm", std::process::id()));
+        {
+            File::create(&path)
+                .expect("create expert io file")
+                .write_all(&vec![0u8; (3 * tensor_bytes) as usize])
+                .expect("write expert bytes");
+        }
+
+        let mut tensor_info = HashMap::new();
+        tensor_info.insert("blk.0.ffn_gate_exps.weight".to_string(), 0);
+        tensor_info.insert("blk.0.ffn_up_exps.weight".to_string(), tensor_bytes);
+        tensor_info.insert(
+            "blk.0.ffn_down_exps.weight".to_string(),
+            tensor_bytes * 2,
+        );
+        let file = File::open(&path).expect("open expert io file");
+        let mut provider =
+            BarellmExpertProvider::new(file, tensor_info, io_test_cfg(n_experts, n_embd), 8, n_ff);
+
+        assert_eq!(provider.io_expert_bytes(), 0);
+        // Cold load eid 0: gate+up+down = 3 × per_bytes.
+        provider.load_expert_cold(0, 0).expect("cold load eid 0");
+        assert_eq!(provider.io_expert_bytes(), (per_bytes * 3) as u64);
+        // Cold load eid 1 accumulates (different slice, same math).
+        provider.load_expert_cold(0, 1).expect("cold load eid 1");
+        assert_eq!(provider.io_expert_bytes(), (per_bytes * 3 * 2) as u64);
+        // Out-of-range eid fails validation BEFORE any read: no count.
+        assert!(provider.load_expert_cold(0, n_experts).is_err());
+        assert_eq!(provider.io_expert_bytes(), (per_bytes * 3 * 2) as u64);
+
+        let _ = std::fs::remove_file(&path);
     }
 }
