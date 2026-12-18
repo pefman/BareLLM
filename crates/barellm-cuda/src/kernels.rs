@@ -1604,11 +1604,21 @@ pub fn gpu_topk(kernel: &Kernel, values: &[f32], k: usize) -> Result<(Vec<f32>, 
 /// 3. `out[d] = Σ_s (exps[s]/sum)·v[s,d]` (ascending).
 /// A fully-masked row (`m == -inf`) writes zeros.
 ///
-/// TIER 2 (tolerance): `expf` in pass 2 (same divergence class as softmax /
-/// sigmoid). One thread per (t, h) doing the three serial passes in the CPU's
-/// ascending order, so the only divergence is `expf`. Under `-fmad=false` the
-/// `+`/`·`/`/` rounding matches. Blocks = `n_q * n_q_heads`, 1 thread each
-/// (the serial softmax reduction is simplest and bit-faithful this way).
+/// Storage: deliberately NO score/exp arrays — `n_kv` reaches
+/// context_length (1,048,576), so no stack or shared buffer can hold a row
+/// (the old fixed `scores[4096]` stack array overflowed past 4096 tokens —
+/// correctness T0-2). Passes 2-3 recompute the ascending-d dots on the fly
+/// instead: same read-only inputs and op order, so bit-identical scores and
+/// expf results, O(1) extra state, any `n_kv`. Pass 3 accumulates s-major
+/// into `out[]`; each output element still sums ascending-s with identical
+/// operands.
+///
+/// TIER 2 (tolerance): `expf` in passes 2-3 (same divergence class as
+/// softmax / sigmoid). One thread per (t, h) doing the three serial passes in
+/// the CPU's ascending order, so the only divergence is `expf`. Under
+/// `-fmad=false` the `+`/`·`/`/` rounding matches. Blocks = `n_q * n_q_heads`,
+/// 1 thread each (the serial softmax reduction is simplest and bit-faithful
+/// this way).
 pub const ATTENTION_SEL_KERNEL_SRC: &str = r#"
 // NVRTC does not predefine INFINITY; derive ±inf from the bit pattern so the
 // kernel compiles without <math_constants.h> (keeps the load flag set minimal).
@@ -1656,9 +1666,11 @@ extern "C" __global__ void attention_sel(
         return;
     }
 
-    // Pass 2: exps + sum (ascending). Recompute scores into a local array.
-    // n_kv can be large; use a stack buffer sized for the model (<= 4096).
-    float scores[4096];
+    // Pass 2: exps + sum (ascending). Scores are recomputed on the fly --
+    // no score array: n_kv reaches context_length (1,048,576), so no stack
+    // or shared buffer can hold a row. Recomputing the same ascending-d dot
+    // from the same read-only inputs is bit-identical (and yields the same
+    // expf results), at O(1) extra state.
     float sum = 0.0f;
     for (int s = 0; s < n_kv; ++s) {
         int k_off = s * kv_row_len + hkv * head_dim;
@@ -1668,18 +1680,31 @@ extern "C" __global__ void attention_sel(
         }
         float sc = dot * kq_scale + sel[t * n_kv + s];
         float e = expf(sc - m);
-        scores[s] = e;
         sum += e;
     }
 
-    // Pass 3: probability-weighted value mix (ascending).
-    for (int d = 0; d < head_dim; ++d) {
-        float acc = 0.0f;
-        for (int s = 0; s < n_kv; ++s) {
-            int v_off = s * kv_row_len + hkv * head_dim + d;
-            acc += (scores[s] / sum) * v[v_off];
+    // Pass 3: probability-weighted value mix. e[s] = expf(sc[s] - m) is
+    // recomputed per s (ascending, same dot as passes 1-2) and divided by
+    // the final sum once per s; the weighted values accumulate straight
+    // into out[] s-major. For each d the add sequence is unchanged
+    // (ascending s, identical operands, separate mul + add under
+    // -fmad=false), so results are bit-identical to a register-accumulator
+    // version -- and the per-(t, h) out slice is head_dim floats
+    // (L1-resident), so the read-modify-write adds no DRAM traffic.
+    for (int d = 0; d < head_dim; ++d) out[out_off + d] = 0.0f;
+    for (int s = 0; s < n_kv; ++s) {
+        int k_off = s * kv_row_len + hkv * head_dim;
+        float dot = 0.0f;
+        for (int d = 0; d < head_dim; ++d) {
+            dot += q[q_off + d] * k[k_off + d];
         }
-        out[out_off + d] = acc;
+        float sc = dot * kq_scale + sel[t * n_kv + s];
+        float e = expf(sc - m);
+        float p = e / sum;
+        int v_off = s * kv_row_len + hkv * head_dim;
+        for (int d = 0; d < head_dim; ++d) {
+            out[out_off + d] += p * v[v_off + d];
+        }
     }
 }
 "#;
