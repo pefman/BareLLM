@@ -83,10 +83,11 @@ pub(crate) fn json_string(s: &str) -> String {
     out
 }
 
-/// Response id: `<prefix>-<16 hex>`. Entropy source without deps: time
-/// nanos ^ pid ^ an atomic counter, mixed through the splitmix64
-/// finalizer (the repo's deterministic-hash pattern).
-pub(crate) fn new_id(prefix: &str) -> String {
+/// 16-hex entropy for wire ids: time nanos ^ pid ^ an atomic counter,
+/// mixed through the splitmix64 finalizer (the repo's deterministic-hash
+/// pattern). Composed into ids by [`new_id`] (OpenAI surfaces) and by
+/// the Anthropic surface (`msg_`/`toolu_` underscore prefixes).
+pub(crate) fn id_hex() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
@@ -98,7 +99,14 @@ pub(crate) fn new_id(prefix: &str) -> String {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
-    format!("{prefix}-{z:016x}")
+    format!("{z:016x}")
+}
+
+/// Response id: `<prefix>-<16 hex>` (OpenAI surfaces: chatcmpl/cmpl/
+/// resp/msg/fc). Anthropic's underscore prefixes compose [`id_hex`]
+/// directly.
+pub(crate) fn new_id(prefix: &str) -> String {
+    format!("{prefix}-{}", id_hex())
 }
 
 /// OpenAI-style error body (pinned shape, no `code` key):
@@ -111,7 +119,7 @@ pub fn error_body(message: &str) -> String {
 }
 
 /// Server-side error body (same shape, `server_error` type).
-fn server_error_body(message: &str) -> String {
+pub(crate) fn server_error_body(message: &str) -> String {
     format!(
         r#"{{"error":{{"message":{},"type":"server_error"}}}}"#,
         json_string(message)
@@ -401,8 +409,9 @@ fn parse_tools(t: &json::Json) -> Result<Vec<ToolSpec>, String> {
 /// Serialize a wire JSON value to JSON text (json.dumps-style separators
 /// ", "/": "). The renderer re-parses + re-serializes with tojson parity
 /// anyway; integral floats emit as integers so the renderer's `json_parse`
-/// keeps Int-ness (`5`, not `5.0`) in the prompt.
-fn json_text(v: &json::Json) -> String {
+/// keeps Int-ness (`5`, not `5.0`) in the prompt. Reused by the Anthropic
+/// surface (tool_use `input` objects <-> assistant tool-call arguments).
+pub(crate) fn json_text(v: &json::Json) -> String {
     match v {
         json::Json::Null => "null".to_string(),
         json::Json::Bool(b) => b.to_string(),

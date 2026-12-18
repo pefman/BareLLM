@@ -15,6 +15,10 @@
 //!   [`crate::api::openai_chat::handle_chat_completions`].
 //! - `POST /v1/completions`   — raw-prompt completion:
 //!   [`crate::api::openai_chat::handle_completions`].
+//! - `POST /v1/responses`     — OpenAI Responses API surface (todo #59):
+//!   [`crate::api::openai_responses::handle_responses`].
+//! - `POST /v1/messages`      — Anthropic Messages surface (todo #59):
+//!   [`crate::api::anthropic::handle_messages`].
 //!
 //! Hardening (todo #58 pin): request bodies are capped at
 //! [`crate::api::openai_chat::MAX_BODY`] (8 MiB) and rejected with a 413
@@ -31,11 +35,13 @@ use std::io::{BufRead, BufReader, Read};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 
+use crate::api::anthropic::handle_messages;
 use crate::api::core::Engine;
 use crate::api::openai_chat::{
     error_body, handle_chat_completions, handle_completions, json_string, unix_now, write_error,
     write_json, MAX_BODY,
 };
+use crate::api::openai_responses::handle_responses;
 
 /// Start the server and serve requests until the listener errors or the
 /// process is signalled. Blocks. Single-user: handles one connection at a
@@ -120,6 +126,8 @@ fn handle_connection(
             handle_chat_completions(&mut stream, engine, &body)
         }
         ("POST", "/v1/completions") => handle_completions(&mut stream, engine, &body),
+        ("POST", "/v1/responses") => handle_responses(&mut stream, engine, &body),
+        ("POST", "/v1/messages") => handle_messages(&mut stream, engine, &body),
         _ => write_error(
             &mut stream,
             404,
@@ -221,5 +229,42 @@ mod tests {
             "{head}"
         );
         assert!(head.contains(r#"{"error":{"message""#), "{head}");
+    }
+
+    #[test]
+    fn responses_route_parses_before_engine() {
+        let engine = test_engine();
+        // The parse-error path (missing input) 400s without touching the
+        // engine at all.
+        let body = r#"{"max_output_tokens":8}"#;
+        let req = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let r = round_trip(&engine, &req);
+        assert!(r.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{r}");
+        assert!(r.contains(r#""type":"invalid_request_error""#), "{r}");
+        assert!(r.contains("input"), "{r}");
+    }
+
+    #[test]
+    fn messages_route_parses_before_engine() {
+        let engine = test_engine();
+        // Missing max_tokens (required) 400s with the Anthropic error
+        // shape, without touching the engine.
+        let body = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+        let req = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let r = round_trip(&engine, &req);
+        assert!(r.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{r}");
+        assert!(
+            r.contains(r#""type":"invalid_request_error""#),
+            "{r}"
+        );
+        assert!(r.contains("max_tokens"), "{r}");
     }
 }
