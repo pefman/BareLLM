@@ -13,7 +13,7 @@
 //! The block loader mirrors the GGUF loader's layout logic but reads
 //! tensors from the `.barellm` file via [`BarellmFileReader`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -122,38 +122,237 @@ pub struct BarellmTensorInfo {
 }
 
 // ---------------------------------------------------------------------------
+// Per-block tensor descriptor table (task 1.8: P12/F5/A5/X3)
+// ---------------------------------------------------------------------------
+
+/// One precomputed tensor slot: everything `read_f32`/`block_gamma` used to
+/// look up per load via `format!` + `HashMap` hash. Built once per block at
+/// load; the hot path does array indexing instead (F5).
+#[derive(Debug, Clone)]
+struct TensorDesc {
+    /// Full tensor name — error messages only, never touched on the hot path.
+    name: String,
+    dtype: String,
+    /// ABSOLUTE file position (`.barellm` offsets are absolute, unlike GGUF
+    /// data-region-relative).
+    offset: u64,
+    size: u64,
+    /// Element count (shape product) — the decoded f32 length.
+    num_elems: usize,
+}
+
+/// Slot indices into a block's descriptor table — the LEGACY read order of
+/// `load_block_inner` (common 14, linear 7, QSA 10, PLE 6, MTP 6). Pinning
+/// the order keeps the refactor provably value-identical: same tensors, same
+/// sequence, same error precedence (the first missing tensor in read order
+/// fails first, exactly as the format!+lookup chain did).
+mod slot {
+    // Common (always read).
+    pub const HC_ATTN_NORM: usize = 0;
+    pub const HC_FFN_NORM: usize = 1;
+    pub const HC_ATTN_UP: usize = 2;
+    pub const HC_FFN_UP: usize = 3;
+    pub const HC_ATTN_DOWN_INJECT: usize = 4;
+    pub const HC_FFN_DOWN_INJECT: usize = 5;
+    pub const FFN_GATE_INP: usize = 6;
+    pub const FFN_GATE_INP_SHEXP: usize = 7;
+    pub const GATE_EXPS: usize = 8; // eager loads only
+    pub const UP_EXPS: usize = 9; // eager loads only
+    pub const DOWN_EXPS: usize = 10; // eager loads only
+    pub const SH_GATE: usize = 11;
+    pub const SH_UP: usize = 12;
+    pub const SH_DOWN: usize = 13;
+    // Linear (GDN) family.
+    pub const ATTN_QKV_GATE: usize = 14;
+    pub const SSM_CONV1D: usize = 15;
+    pub const SSM_A: usize = 16;
+    pub const SSM_DT_BIAS: usize = 17;
+    pub const SSM_NORM: usize = 18;
+    pub const SSM_OUT: usize = 19;
+    pub const SSM_BETA_ALPHA: usize = 20;
+    // QSA (full-attention) family.
+    pub const ATTN_Q: usize = 21;
+    pub const ATTN_K: usize = 22;
+    pub const ATTN_V: usize = 23;
+    pub const ATTN_OUTPUT: usize = 24;
+    pub const ATTN_Q_NORM: usize = 25;
+    pub const ATTN_K_NORM: usize = 26;
+    pub const INDEX_Q: usize = 27;
+    pub const INDEX_K: usize = 28;
+    pub const INDEX_Q_NORM: usize = 29;
+    pub const INDEX_K_NORM: usize = 30;
+    // PLE family.
+    pub const PLE_KEY: usize = 31;
+    pub const PLE_VALUE: usize = 32;
+    pub const PLE_CONV1D: usize = 33;
+    pub const PLE_NORM_QUERY: usize = 34;
+    pub const PLE_NORM_KEY: usize = 35;
+    pub const PLE_NORM_CONV: usize = 36;
+    // MTP/nextn family.
+    pub const NEXTN_HC_HEAD_UP: usize = 37;
+    pub const NEXTN_HC_HEAD_DOWN: usize = 38;
+    pub const NEXTN_HC_HEAD_NORM: usize = 39;
+    pub const NEXTN_ENORM: usize = 40;
+    pub const NEXTN_EH_PROJ: usize = 41;
+    pub const NEXTN_HNORM: usize = 42;
+    pub const COUNT: usize = 43;
+}
+
+/// One block's precomputed slot table. `slots[i]` is `None` when the file
+/// lacks that tensor — access then reproduces the legacy
+/// `MissingTensor(format!("blk.{bid}.{suffix}"))` error exactly.
+struct BlockPlan {
+    /// Tensor-name suffixes in slot order — error messages only.
+    suffixes: [&'static str; slot::COUNT],
+    slots: [Option<TensorDesc>; slot::COUNT],
+}
+
+impl BlockPlan {
+    /// The descriptor for slot `idx`, or the legacy `MissingTensor` error
+    /// (same name string the format!+lookup chain produced).
+    fn slot_or_err(&self, bid: usize, idx: usize) -> Result<&TensorDesc> {
+        self.slots[idx].as_ref().ok_or_else(|| {
+            LoadError::MissingTensor(format!("blk.{bid}.{}", self.suffixes[idx]))
+        })
+    }
+}
+
+/// Build one block's descriptor table from the file's tensor map (task 1.8
+/// F5: the `format!` churn + hash lookups move to load time, once per block).
+fn build_plan_from(bid: usize, tensors: &HashMap<String, BarellmTensorInfo>) -> BlockPlan {
+    // (suffix, slot) in LEGACY read order — see `mod slot`.
+    const TABLE: [(&'static str, usize); slot::COUNT] = [
+        ("hc_attn_norm.weight", slot::HC_ATTN_NORM),
+        ("hc_ffn_norm.weight", slot::HC_FFN_NORM),
+        ("hc_attn_up.weight", slot::HC_ATTN_UP),
+        ("hc_ffn_up.weight", slot::HC_FFN_UP),
+        ("hc_attn_down_inject.weight", slot::HC_ATTN_DOWN_INJECT),
+        ("hc_ffn_down_inject.weight", slot::HC_FFN_DOWN_INJECT),
+        ("ffn_gate_inp.weight", slot::FFN_GATE_INP),
+        ("ffn_gate_inp_shexp.weight", slot::FFN_GATE_INP_SHEXP),
+        ("ffn_gate_exps.weight", slot::GATE_EXPS),
+        ("ffn_up_exps.weight", slot::UP_EXPS),
+        ("ffn_down_exps.weight", slot::DOWN_EXPS),
+        ("ffn_gate_shexp.weight", slot::SH_GATE),
+        ("ffn_up_shexp.weight", slot::SH_UP),
+        ("ffn_down_shexp.weight", slot::SH_DOWN),
+        ("attn_qkv_gate.weight", slot::ATTN_QKV_GATE),
+        ("ssm_conv1d.weight", slot::SSM_CONV1D),
+        ("ssm_a", slot::SSM_A),
+        ("ssm_dt.bias", slot::SSM_DT_BIAS),
+        ("ssm_norm.weight", slot::SSM_NORM),
+        ("ssm_out.weight", slot::SSM_OUT),
+        ("ssm_beta_alpha.weight", slot::SSM_BETA_ALPHA),
+        ("attn_q.weight", slot::ATTN_Q),
+        ("attn_k.weight", slot::ATTN_K),
+        ("attn_v.weight", slot::ATTN_V),
+        ("attn_output.weight", slot::ATTN_OUTPUT),
+        ("attn_q_norm.weight", slot::ATTN_Q_NORM),
+        ("attn_k_norm.weight", slot::ATTN_K_NORM),
+        ("indexer.q_proj.weight", slot::INDEX_Q),
+        ("indexer.k_proj.weight", slot::INDEX_K),
+        ("indexer.q_norm.weight", slot::INDEX_Q_NORM),
+        ("indexer.k_norm.weight", slot::INDEX_K_NORM),
+        ("ple_key.weight", slot::PLE_KEY),
+        ("ple_value.weight", slot::PLE_VALUE),
+        ("ple_conv1d.weight", slot::PLE_CONV1D),
+        ("ple_norm_query.weight", slot::PLE_NORM_QUERY),
+        ("ple_norm_key.weight", slot::PLE_NORM_KEY),
+        ("ple_norm_conv.weight", slot::PLE_NORM_CONV),
+        ("nextn.hc_head_up.weight", slot::NEXTN_HC_HEAD_UP),
+        ("nextn.hc_head_down.weight", slot::NEXTN_HC_HEAD_DOWN),
+        ("nextn.hc_head_norm.weight", slot::NEXTN_HC_HEAD_NORM),
+        ("nextn.enorm.weight", slot::NEXTN_ENORM),
+        ("nextn.eh_proj.weight", slot::NEXTN_EH_PROJ),
+        ("nextn.hnorm.weight", slot::NEXTN_HNORM),
+    ];
+    debug_assert_eq!(TABLE.len(), slot::COUNT);
+    let mut slots: Vec<Option<TensorDesc>> = vec![None; slot::COUNT];
+    for &(suffix, idx) in &TABLE {
+        let name = format!("blk.{bid}.{suffix}");
+        if let Some(t) = tensors.get(&name) {
+            slots[idx] = Some(TensorDesc {
+                name: t.name.clone(),
+                dtype: t.dtype.clone(),
+                offset: t.offset,
+                size: t.size,
+                num_elems: t.shape.iter().product(),
+            });
+        }
+    }
+    BlockPlan {
+        suffixes: TABLE.map(|(s, _)| s),
+        slots: slots.try_into().expect("slot table length"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // File-backed tensor reader
 // ---------------------------------------------------------------------------
 
 pub struct BarellmFileReader {
     file: File,
     tensors: HashMap<String, BarellmTensorInfo>,
+    /// Reusable raw-byte buffer (task 1.8 F4/P13): tensor bytes are read
+    /// here instead of a fresh `vec![0u8]` per tensor — it grows to the
+    /// largest tensor once, then every later read reuses it. The decoded
+    /// f32 output is still owned (it goes into `BlockWeights`), but its
+    /// zero-init pass is gone (chunked decode in [`decode_to_f32`]).
+    raw_scratch: Vec<u8>,
+}
+
+/// Positional `read_at` with a partial-read loop (task 1.8 P13/F3): one
+/// syscall per tensor instead of a `seek`+`read_exact` pair, no file-cursor
+/// state, no `try_clone` per read. Loops over partial reads
+/// (signal-interrupted syscalls), preserving `read_exact`'s all-or-nothing
+/// contract. Precedent: the PLE gather path ([`BarellmPleRows::gather`]).
+fn read_at_pos(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut done = 0;
+    while done < buf.len() {
+        match file.read_at(&mut buf[done..], offset + done as u64) {
+            Ok(0) => {
+                return Err(LoadError::Incomplete(format!(
+                    "read_at {offset}: short read ({done}/{})",
+                    buf.len()
+                )))
+            }
+            Ok(n) => done += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                return Err(LoadError::Incomplete(format!("read_at {offset}: {e}")))
+            }
+        }
+    }
+    Ok(())
 }
 
 impl BarellmFileReader {
+    /// Positional read (task 1.8 P13/F3) — see [`read_at_pos`].
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        read_at_pos(&mut self.file, offset, buf)
+    }
+
+    /// Read `len` bytes at `offset` into the reusable scratch (task 1.8 F4:
+    /// one buffer, many tensors). The file and the scratch are disjoint
+    /// field borrows, so both can be mutably borrowed in one call.
+    fn read_raw_scratch(&mut self, offset: u64, len: usize) -> Result<()> {
+        self.raw_scratch.resize(len, 0);
+        read_at_pos(&mut self.file, offset, &mut self.raw_scratch)
+    }
+
     pub fn read_tensor(&mut self, name: &str) -> Result<Vec<u8>> {
         let info = self
             .tensors
             .get(name)
             .ok_or_else(|| LoadError::MissingTensor(name.to_string()))?;
         let mut buf = vec![0u8; info.size as usize];
-        self.file
-            .seek(SeekFrom::Start(info.offset))
-            .map_err(|e| LoadError::Incomplete(format!("seek {name}: {e}")))?;
-        self.file
-            .read_exact(&mut buf)
-            .map_err(|e| LoadError::Incomplete(format!("read {name}: {e}")))?;
+        self.read_at(info.offset, &mut buf)?;
         Ok(buf)
     }
 
     pub fn read_bytes(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        self.file
-            .seek(SeekFrom::Start(offset))
-            .map_err(|e| LoadError::Incomplete(format!("seek {offset}: {e}")))?;
-        self.file
-            .read_exact(buf)
-            .map_err(|e| LoadError::Incomplete(format!("read {offset}: {e}")))?;
-        Ok(())
+        self.read_at(offset, buf)
     }
 
     pub fn has_tensor(&self, name: &str) -> bool {
@@ -171,23 +370,42 @@ impl BarellmFileReader {
 
 fn decode_to_f32(dtype: &str, raw: &[u8], num_elems: usize) -> Result<Vec<f32>> {
     match dtype {
+        // Task 1.8 F4/P13: chunked stream-dequant — no zero-init pass
+        // (`vec![0.0; n]` + scatter): decoded chunks are pushed into a
+        // capacity-exact Vec, then `resize` covers a short-raw tail. Same
+        // bytes, same order: for i < min(chunks, num_elems) the value is
+        // identical to the legacy scatter; the tail stays 0.0 exactly as
+        // the legacy zero-init left it (a raw buffer shorter than
+        // num_elems*elem_size keeps the old zero semantics; extra trailing
+        // bytes are ignored as before).
         "F32" => {
-            let mut out = vec![0.0f32; num_elems];
-            for (i, chunk) in raw.chunks_exact(4).enumerate() {
-                if i >= num_elems { break; }
-                out[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let mut out = Vec::with_capacity(num_elems);
+            for chunk in raw.chunks_exact(4) {
+                if out.len() >= num_elems {
+                    break;
+                }
+                out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
             }
+            out.resize(num_elems, 0.0);
             Ok(out)
         }
         "BF16" => {
-            let mut out = vec![0.0f32; num_elems];
-            for (i, chunk) in raw.chunks_exact(2).enumerate() {
-                if i >= num_elems { break; }
+            let mut out = Vec::with_capacity(num_elems);
+            for chunk in raw.chunks_exact(2) {
+                if out.len() >= num_elems {
+                    break;
+                }
                 let bits = u16::from_le_bytes([chunk[0], chunk[1]]) as u32;
-                out[i] = f32::from_bits(bits << 16);
+                out.push(f32::from_bits(bits << 16));
             }
+            out.resize(num_elems, 0.0);
             Ok(out)
         }
+        // NVFP4 keeps the zero-init buffer: `dequantize_row_nvfp4`'s
+        // partial-block tail semantics rely on it, and dequantization is
+        // row-local, so chunking would save nothing here. The experts are
+        // the only NVFP4 tensors and they stream per routed expert
+        // (`read_expert_slice`), not through the eager tensor loop.
         "NVFP4" => {
             let mut out = vec![0.0f32; num_elems];
             dequantize_row_nvfp4(&mut out, raw, num_elems);
@@ -288,6 +506,19 @@ pub struct BarellmLoadedModel {
     pub ple: PleConfig,
     pub top: TopWeights,
     file_handle: File,
+    /// Per-block descriptor tables (task 1.8 F5/A5/X3), built once at load;
+    /// index = bid. Out-of-range bids rebuild on demand (exact legacy
+    /// behavior: name lookup, first-missing-tensor error).
+    plans: std::cell::RefCell<Vec<BlockPlan>>,
+    /// `(bid, include_experts)` pairs already validated (task 1.8 P12/A5:
+    /// validate-once — shapes are static per block; the ~30 length checks +
+    /// family loops re-ran per block per token on bytes that never change).
+    /// Failures are never cached, so a bad file still fails identically.
+    validated: std::cell::RefCell<HashSet<(usize, bool)>>,
+    /// Mirrored gammas keyed by `(bid, slot)` (task 1.8 P12/A5: gamma-once —
+    /// the mirror re-ran ~80×/token on bytes that never change); later
+    /// loads clone the cached value.
+    gamma_cache: std::cell::RefCell<HashMap<(usize, usize), Vec<f32>>>,
 }
 
 impl BarellmLoadedModel {
@@ -358,33 +589,47 @@ impl BarellmLoadedModel {
         }
         let per_expert_bytes = (per_expert_elems / NVFP4_BLOCK_ELEMS) * NVFP4_BLOCK_BYTES;
 
+        // Descriptor table (task 1.8 F5): array indexing instead of
+        // format!+hash for the three fused expert tensors. Out-of-range
+        // bids rebuild on demand (exact legacy behavior).
+        let plans_guard = self.plans.borrow();
+        let built_plan;
+        let plan = match plans_guard.get(bid) {
+            Some(p) => p,
+            None => {
+                built_plan = self.build_plan(bid);
+                &built_plan
+            }
+        };
+
         let mut reader = self.reader.borrow_mut();
         let mut slice = ExpertSlice {
             gate: vec![0.0f32; per_expert_elems],
             up: vec![0.0f32; per_expert_elems],
             down: vec![0.0f32; per_expert_elems],
         };
-        for (proj, dst) in [
-            ("gate", &mut slice.gate),
-            ("up", &mut slice.up),
-            ("down", &mut slice.down),
+        for (idx, dst) in [
+            (slot::GATE_EXPS, &mut slice.gate),
+            (slot::UP_EXPS, &mut slice.up),
+            (slot::DOWN_EXPS, &mut slice.down),
         ] {
-            let name = format!("blk.{bid}.ffn_{proj}_exps.weight");
-            let off = {
-                let info = reader
-                    .tensor_info(&name)
-                    .ok_or_else(|| LoadError::MissingTensor(name.clone()))?;
-                if info.dtype != "NVFP4" {
-                    return Err(LoadError::BadTensor {
-                        name,
-                        detail: format!("dtype {} — expert slices are NVFP4-packed", info.dtype),
-                    });
-                }
-                info.offset + eid as u64 * per_expert_bytes as u64
-            };
-            let mut raw = vec![0u8; per_expert_bytes];
-            reader.read_bytes(off, &mut raw)?;
-            dequantize_row_nvfp4(dst, &raw, per_expert_elems);
+            let desc = plan.slot_or_err(bid, idx)?;
+            if desc.dtype != "NVFP4" {
+                return Err(LoadError::BadTensor {
+                    name: desc.name.clone(),
+                    detail: format!(
+                        "dtype {} — expert slices are NVFP4-packed",
+                        desc.dtype
+                    ),
+                });
+            }
+            let off = desc.offset + eid as u64 * per_expert_bytes as u64;
+            // Reusable scratch instead of a fresh `vec![0u8]` per read
+            // (task 1.8 F4); dequantization stays row-local, so the slice
+            // is byte-identical to the eager path's chunk of the same
+            // tensor.
+            reader.read_raw_scratch(off, per_expert_bytes)?;
+            dequantize_row_nvfp4(dst, &reader.raw_scratch, per_expert_elems);
         }
         Ok(slice)
     }
@@ -397,95 +642,153 @@ impl BarellmLoadedModel {
         let conv_kernel = self.ple.conv_kernel;
         let is_mtp = bid >= self.config.trunk_layers;
 
+        // Descriptor table (task 1.8 F5/A5/X3): one `plans` borrow for the
+        // whole load; every tensor is array-indexed by slot — no `format!`,
+        // no hash lookup per tensor. Out-of-range bids rebuild on demand
+        // (exact legacy behavior: name lookup, first-missing error).
+        let plans_guard = self.plans.borrow();
+        let built_plan;
+        let plan = match plans_guard.get(bid) {
+            Some(p) => p,
+            None => {
+                built_plan = self.build_plan(bid);
+                &built_plan
+            }
+        };
+
         let mut blk = BlockWeights {
-            hc_attn_norm: self.block_gamma(bid, "hc_attn_norm.weight", true)?,
-            hc_ffn_norm: self.block_gamma(bid, "hc_ffn_norm.weight", true)?,
-            hc_attn_up: self.read_f32(&format!("blk.{bid}.hc_attn_up.weight"))?,
-            hc_ffn_up: self.read_f32(&format!("blk.{bid}.hc_ffn_up.weight"))?,
-            hc_attn_down_inject: self.read_f32(&format!("blk.{bid}.hc_attn_down_inject.weight"))?,
-            hc_ffn_down_inject: self.read_f32(&format!("blk.{bid}.hc_ffn_down_inject.weight"))?,
-            ffn_gate_inp: self.read_f32(&format!("blk.{bid}.ffn_gate_inp.weight"))?,
-            ffn_gate_inp_shexp: self.read_f32(&format!("blk.{bid}.ffn_gate_inp_shexp.weight"))?,
+            hc_attn_norm: self.block_gamma_slot(bid, plan, slot::HC_ATTN_NORM, true)?,
+            hc_ffn_norm: self.block_gamma_slot(bid, plan, slot::HC_FFN_NORM, true)?,
+            hc_attn_up: self.read_slot(bid, plan, slot::HC_ATTN_UP)?,
+            hc_ffn_up: self.read_slot(bid, plan, slot::HC_FFN_UP)?,
+            hc_attn_down_inject: self.read_slot(bid, plan, slot::HC_ATTN_DOWN_INJECT)?,
+            hc_ffn_down_inject: self.read_slot(bid, plan, slot::HC_FFN_DOWN_INJECT)?,
+            ffn_gate_inp: self.read_slot(bid, plan, slot::FFN_GATE_INP)?,
+            ffn_gate_inp_shexp: self.read_slot(bid, plan, slot::FFN_GATE_INP_SHEXP)?,
             gate_exps: if include_experts {
-                self.read_f32(&format!("blk.{bid}.ffn_gate_exps.weight"))?
+                self.read_slot(bid, plan, slot::GATE_EXPS)?
             } else {
                 Vec::new()
             },
             up_exps: if include_experts {
-                self.read_f32(&format!("blk.{bid}.ffn_up_exps.weight"))?
+                self.read_slot(bid, plan, slot::UP_EXPS)?
             } else {
                 Vec::new()
             },
             down_exps: if include_experts {
-                self.read_f32(&format!("blk.{bid}.ffn_down_exps.weight"))?
+                self.read_slot(bid, plan, slot::DOWN_EXPS)?
             } else {
                 Vec::new()
             },
-            sh_gate: self.read_f32(&format!("blk.{bid}.ffn_gate_shexp.weight"))?,
-            sh_up: self.read_f32(&format!("blk.{bid}.ffn_up_shexp.weight"))?,
-            sh_down: self.read_f32(&format!("blk.{bid}.ffn_down_shexp.weight"))?,
+            sh_gate: self.read_slot(bid, plan, slot::SH_GATE)?,
+            sh_up: self.read_slot(bid, plan, slot::SH_UP)?,
+            sh_down: self.read_slot(bid, plan, slot::SH_DOWN)?,
             ..Default::default()
         };
 
         if is_linear {
-            blk.attn_qkv_gate = Some(self.read_f32(&format!("blk.{bid}.attn_qkv_gate.weight"))?);
-            blk.ssm_conv1d = Some(self.read_f32(&format!("blk.{bid}.ssm_conv1d.weight"))?);
-            blk.ssm_a = Some(self.read_f32(&format!("blk.{bid}.ssm_a"))?);
-            blk.ssm_dt_bias = Some(self.read_f32(&format!("blk.{bid}.ssm_dt.bias"))?);
-            blk.ssm_norm = Some(self.read_f32(&format!("blk.{bid}.ssm_norm.weight"))?);
-            blk.ssm_out = Some(self.read_f32(&format!("blk.{bid}.ssm_out.weight"))?);
-            blk.ssm_beta_alpha = Some(self.read_f32(&format!("blk.{bid}.ssm_beta_alpha.weight"))?);
+            blk.attn_qkv_gate = Some(self.read_slot(bid, plan, slot::ATTN_QKV_GATE)?);
+            blk.ssm_conv1d = Some(self.read_slot(bid, plan, slot::SSM_CONV1D)?);
+            blk.ssm_a = Some(self.read_slot(bid, plan, slot::SSM_A)?);
+            blk.ssm_dt_bias = Some(self.read_slot(bid, plan, slot::SSM_DT_BIAS)?);
+            blk.ssm_norm = Some(self.read_slot(bid, plan, slot::SSM_NORM)?);
+            blk.ssm_out = Some(self.read_slot(bid, plan, slot::SSM_OUT)?);
+            blk.ssm_beta_alpha = Some(self.read_slot(bid, plan, slot::SSM_BETA_ALPHA)?);
         }
 
         if is_full_attn {
-            blk.attn_q = Some(self.read_f32(&format!("blk.{bid}.attn_q.weight"))?);
-            blk.attn_k = Some(self.read_f32(&format!("blk.{bid}.attn_k.weight"))?);
-            blk.attn_v = Some(self.read_f32(&format!("blk.{bid}.attn_v.weight"))?);
-            blk.attn_output = Some(self.read_f32(&format!("blk.{bid}.attn_output.weight"))?);
-            blk.attn_q_norm = Some(self.read_f32(&format!("blk.{bid}.attn_q_norm.weight"))?);
-            blk.attn_k_norm = Some(self.read_f32(&format!("blk.{bid}.attn_k_norm.weight"))?);
-            blk.index_q = Some(self.read_f32(&format!("blk.{bid}.indexer.q_proj.weight"))?);
-            blk.index_k = Some(self.read_f32(&format!("blk.{bid}.indexer.k_proj.weight"))?);
-            blk.index_q_norm = Some(self.read_f32(&format!("blk.{bid}.indexer.q_norm.weight"))?);
-            blk.index_k_norm = Some(self.read_f32(&format!("blk.{bid}.indexer.k_norm.weight"))?);
+            blk.attn_q = Some(self.read_slot(bid, plan, slot::ATTN_Q)?);
+            blk.attn_k = Some(self.read_slot(bid, plan, slot::ATTN_K)?);
+            blk.attn_v = Some(self.read_slot(bid, plan, slot::ATTN_V)?);
+            blk.attn_output = Some(self.read_slot(bid, plan, slot::ATTN_OUTPUT)?);
+            blk.attn_q_norm = Some(self.read_slot(bid, plan, slot::ATTN_Q_NORM)?);
+            blk.attn_k_norm = Some(self.read_slot(bid, plan, slot::ATTN_K_NORM)?);
+            blk.index_q = Some(self.read_slot(bid, plan, slot::INDEX_Q)?);
+            blk.index_k = Some(self.read_slot(bid, plan, slot::INDEX_K)?);
+            blk.index_q_norm = Some(self.read_slot(bid, plan, slot::INDEX_Q_NORM)?);
+            blk.index_k_norm = Some(self.read_slot(bid, plan, slot::INDEX_K_NORM)?);
         }
 
         if is_ple {
-            blk.ple_key = Some(self.read_f32(&format!("blk.{bid}.ple_key.weight"))?);
-            blk.ple_value = Some(self.read_f32(&format!("blk.{bid}.ple_value.weight"))?);
-            blk.ple_conv1d = Some(self.read_f32(&format!("blk.{bid}.ple_conv1d.weight"))?);
-            blk.ple_norm_query = Some(self.block_gamma(bid, "ple_norm_query.weight", false)?);
-            blk.ple_norm_key = Some(self.block_gamma(bid, "ple_norm_key.weight", false)?);
-            blk.ple_norm_conv = Some(self.block_gamma(bid, "ple_norm_conv.weight", false)?);
+            blk.ple_key = Some(self.read_slot(bid, plan, slot::PLE_KEY)?);
+            blk.ple_value = Some(self.read_slot(bid, plan, slot::PLE_VALUE)?);
+            blk.ple_conv1d = Some(self.read_slot(bid, plan, slot::PLE_CONV1D)?);
+            blk.ple_norm_query =
+                Some(self.block_gamma_slot(bid, plan, slot::PLE_NORM_QUERY, false)?);
+            blk.ple_norm_key = Some(self.block_gamma_slot(bid, plan, slot::PLE_NORM_KEY, false)?);
+            blk.ple_norm_conv = Some(self.block_gamma_slot(bid, plan, slot::PLE_NORM_CONV, false)?);
             blk.validate_ple(&self.config, bid, conv_kernel)?;
         }
 
         if is_mtp {
-            blk.nextn_hc_head_up = Some(self.read_f32(&format!("blk.{bid}.nextn.hc_head_up.weight"))?);
-            blk.nextn_hc_head_down = Some(self.read_f32(&format!("blk.{bid}.nextn.hc_head_down.weight"))?);
-            blk.nextn_hc_head_norm = Some(self.block_gamma(bid, "nextn.hc_head_norm.weight", true)?);
-            blk.nextn_enorm = Some(self.read_f32(&format!("blk.{bid}.nextn.enorm.weight"))?);
-            blk.nextn_eh_proj = Some(self.read_f32(&format!("blk.{bid}.nextn.eh_proj.weight"))?);
-            blk.nextn_hnorm = Some(self.block_gamma(bid, "nextn.hnorm.weight", true)?);
+            blk.nextn_hc_head_up = Some(self.read_slot(bid, plan, slot::NEXTN_HC_HEAD_UP)?);
+            blk.nextn_hc_head_down = Some(self.read_slot(bid, plan, slot::NEXTN_HC_HEAD_DOWN)?);
+            blk.nextn_hc_head_norm =
+                Some(self.block_gamma_slot(bid, plan, slot::NEXTN_HC_HEAD_NORM, true)?);
+            blk.nextn_enorm = Some(self.read_slot(bid, plan, slot::NEXTN_ENORM)?);
+            blk.nextn_eh_proj = Some(self.read_slot(bid, plan, slot::NEXTN_EH_PROJ)?);
+            blk.nextn_hnorm = Some(self.block_gamma_slot(bid, plan, slot::NEXTN_HNORM, true)?);
         }
 
-        if include_experts {
-            blk.validate(&self.config, bid)?;
-        } else {
-            blk.validate_streaming(&self.config, bid)?;
+        // Validate-once (task 1.8 P12/A5): shapes are static per
+        // (bid, mode) — the first success per key is cached and later loads
+        // skip the ~30 length checks + family loops. A failure propagates
+        // BEFORE the key is cached, so a bad file still fails identically
+        // on every load. Eager and streaming validate differently (the
+        // streaming check skips the routed-expert lengths and the nextn
+        // section), so the mode is part of the key.
+        let vkey = (bid, include_experts);
+        let already_validated = self.validated.borrow().contains(&vkey);
+        if !already_validated {
+            if include_experts {
+                blk.validate(&self.config, bid)?;
+            } else {
+                blk.validate_streaming(&self.config, bid)?;
+            }
+            self.validated.borrow_mut().insert(vkey);
         }
         Ok(blk)
     }
 
-    fn read_f32(&self, name: &str) -> Result<Vec<f32>> {
-        let mut reader = self.reader.borrow_mut();
-        read_barellm_f32(&mut reader, name)
+    /// Build this block's descriptor table from the file's tensor map.
+    fn build_plan(&self, bid: usize) -> BlockPlan {
+        let tensors = &self.reader.borrow().tensors;
+        build_plan_from(bid, tensors)
     }
 
-    fn block_gamma(&self, bid: usize, suffix: &str, fold_one_plus_w: bool) -> Result<Vec<f32>> {
-        let name = format!("blk.{bid}.{suffix}");
-        let src = self.read_f32(&name)?;
-        Ok(mirror_hc_gamma(&src, self.config.n_embd, self.config.hc_count, fold_one_plus_w))
+    /// Read descriptor slot `idx` as f32 (task 1.8: array indexing instead
+    /// of `format!`+hash; reusable raw scratch; chunked decode — F4/F5).
+    fn read_slot(&self, bid: usize, plan: &BlockPlan, idx: usize) -> Result<Vec<f32>> {
+        let desc = plan.slot_or_err(bid, idx)?;
+        let mut reader = self.reader.borrow_mut();
+        reader.read_raw_scratch(desc.offset, desc.size as usize)?;
+        decode_to_f32(&desc.dtype, &reader.raw_scratch, desc.num_elems)
+    }
+
+    /// Gamma slot read + mirror, cached per `(bid, slot)` — the mirror runs
+    /// ONCE per block per process (task 1.8 gamma-once, P12/A5); later
+    /// loads clone the cached value (bit-identical: same bytes, same order).
+    fn block_gamma_slot(
+        &self,
+        bid: usize,
+        plan: &BlockPlan,
+        idx: usize,
+        fold_one_plus_w: bool,
+    ) -> Result<Vec<f32>> {
+        let key = (bid, idx);
+        if let Some(v) = self.gamma_cache.borrow().get(&key) {
+            return Ok(v.clone());
+        }
+        let desc = plan.slot_or_err(bid, idx)?;
+        let src = {
+            let mut reader = self.reader.borrow_mut();
+            reader.read_raw_scratch(desc.offset, desc.size as usize)?;
+            decode_to_f32(&desc.dtype, &reader.raw_scratch, desc.num_elems)?
+        };
+        let mirrored =
+            mirror_hc_gamma(&src, self.config.n_embd, self.config.hc_count, fold_one_plus_w);
+        self.gamma_cache.borrow_mut().insert(key, mirrored.clone());
+        Ok(mirrored)
     }
 
     /// PLE row source.
@@ -588,7 +891,14 @@ pub fn load_barellm_model<P: AsRef<Path>>(path: P) -> Result<BarellmLoadedModel>
             .try_clone()
             .map_err(|e| LoadError::Incomplete(format!("clone file: {e}")))?,
         tensors,
+        raw_scratch: Vec::new(),
     };
+
+    // Descriptor tables (task 1.8 F5/A5/X3): built once per block at load —
+    // the hot path array-indexes instead of `format!`+hash per tensor.
+    let plans: Vec<BlockPlan> = (0..model_config.block_count)
+        .map(|bid| build_plan_from(bid, &reader.tensors))
+        .collect();
 
     // Load eager top-level weights.
     let top = load_barellm_top(&mut reader, &model_config)?;
@@ -599,6 +909,9 @@ pub fn load_barellm_model<P: AsRef<Path>>(path: P) -> Result<BarellmLoadedModel>
         ple: ple_config,
         top,
         file_handle: file,
+        plans: std::cell::RefCell::new(plans),
+        validated: std::cell::RefCell::new(HashSet::new()),
+        gamma_cache: std::cell::RefCell::new(HashMap::new()),
     })
 }
 
@@ -695,6 +1008,9 @@ pub fn load_vocab_from_barellm<P: AsRef<Path>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use barellm_core::dtype::f32_to_bf16_bits;
+    use barellm_core::model::expert_cache::HostExpertCache;
+    use barellm_core::model::graph::{decode_token, DecodeState, GraphError};
     use barellm_core::quant::nvfp4::quantize_row_nvfp4;
     use barellm_core::test_helpers::det_f32s;
     use std::io::{Read, Seek, SeekFrom};
@@ -809,10 +1125,13 @@ mod tests {
             );
         }
 
+        let plans: Vec<BlockPlan> =
+            (0..1).map(|bid| build_plan_from(bid, &tensors)).collect();
         let model = BarellmLoadedModel {
             reader: std::cell::RefCell::new(BarellmFileReader {
                 file: file.try_clone().unwrap(),
                 tensors,
+                raw_scratch: Vec::new(),
             }),
             config: slice_test_cfg(n_experts, n_ff, n_embd),
             ple: PleConfig {
@@ -830,6 +1149,9 @@ mod tests {
             },
             top: TopWeights::default(),
             file_handle: file,
+            plans: std::cell::RefCell::new(plans),
+            validated: std::cell::RefCell::new(HashSet::new()),
+            gamma_cache: std::cell::RefCell::new(HashMap::new()),
         };
 
         // Each expert's slice must equal the row-local dequant of ITS bytes
@@ -865,6 +1187,744 @@ mod tests {
 
         // Out-of-range eid is an error, not a garbage read.
         assert!(model.read_expert_slice(0, n_experts).is_err());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 1.8 — loader hot-path cleanup parity guard (T1 bit-exact).
+    //
+    // The cleanup (positional `read_at`, precomputed per-bid descriptor
+    // table, single-buffer decode, validate-once, gamma-once) is pure
+    // bookkeeping/IO mechanics: same bytes, same order. This guard pins that
+    // contract at every loader entry point:
+    //
+    //   Part 1 — `load_block` / `load_block_streaming` / `read_expert_slice`
+    //            must produce BIT-IDENTICAL `BlockWeights` / `ExpertSlice`.
+    //            Full arrays are too big to embed, so each is folded into an
+    //            FNV-1a-64 digest over field name + length + every element's
+    //            exact `to_bits()`; the goldens were captured by RUNNING the
+    //            pre-cleanup loader — never hand-written.
+    //   Part 2 — `decode_token` end-to-end through the file loader + the
+    //            route-then-fetch expert path (task 1.3 semantics: route
+    //            first, fetch only routed experts) must reproduce the
+    //            captured logits bit-for-bit across 4 positions (t = 0..3;
+    //            the QSA pool completes at t = 3).
+    //
+    // Geometry: small but FULLY config-driven — the trunk block is QSA
+    // (`full_attention_interval` 1), so `gdn_block`'s hardcoded GDN dims
+    // never constrain it; block 1 exercises the MTP/nextn slots.
+    // -----------------------------------------------------------------------
+
+    mod lp {
+        pub const NE: usize = 512; // n_embd
+        pub const HC: usize = 2; // hc_count
+        pub const LR: usize = 32; // hc_lowrank
+        pub const DIM_HC: usize = NE * HC; // hyper-connection stream width
+        pub const N_HEAD: usize = 4;
+        pub const N_HEAD_KV: usize = 1;
+        pub const HEAD_DIM: usize = 128; // key_length == value_length (>= rope_dim)
+        pub const N_EXPERTS: usize = 16;
+        pub const TOP_K: usize = 4;
+        pub const N_FF: usize = 64; // n_ff_expert == n_ff_shared
+        pub const IDX_HEADS: usize = 2;
+        pub const IDX_DIM: usize = 64; // indexer_key_dim (>= rope_dim)
+        pub const ROPE_DIM: usize = 64;
+        pub const KPOOL: usize = 4; // compress_ratios[0]
+        pub const VOCAB: usize = 64;
+        pub const TOKENS: [u32; 4] = [1, 2, 3, 4];
+    }
+
+    fn lp_cfg() -> ModelConfig {
+        ModelConfig {
+            block_count: 2,
+            trunk_layers: 1,
+            nextn_predict_layers: 1,
+            context_length: 1024,
+            n_embd: lp::NE,
+            n_head: lp::N_HEAD,
+            n_head_kv: lp::N_HEAD_KV,
+            key_length: lp::HEAD_DIM,
+            value_length: lp::HEAD_DIM,
+            rope_dim: lp::ROPE_DIM,
+            rope_sections: [11, 11, 10], // sums to rope_dim / 2
+            theta: 1e7,
+            rms_eps: 1e-6,
+            n_experts: lp::N_EXPERTS,
+            top_k: lp::TOP_K,
+            n_ff_expert: lp::N_FF,
+            n_ff_shared: lp::N_FF,
+            ssm_conv_kernel: 4,
+            ssm_state: 128,
+            ssm_groups: 16,
+            ssm_dt_rank: 32,
+            ssm_inner: 4096,
+            full_attention_interval: 1, // every trunk block is QSA
+            hc_count: lp::HC,
+            hc_lowrank: lp::LR,
+            indexer_heads: lp::IDX_HEADS,
+            indexer_key_dim: lp::IDX_DIM,
+            indexer_top_k: 64,
+            recurrent_layers: vec![false, false],
+            compress_ratios: vec![lp::KPOOL as u64, 0],
+        }
+    }
+
+    /// PLE disabled (isolates the loader/decode paths under test).
+    fn lp_ple() -> PleConfig {
+        PleConfig {
+            ple_layers: vec![],
+            ngram_size: 3,
+            heads_per_ngram: 8,
+            n_heads: 16,
+            conv_kernel: 4,
+            eos_token: 248_044,
+            image_token: 248_056,
+            embed_dim: 128,
+            multipliers: vec![1, 2, 3],
+            head_offsets: vec![0; 16],
+            head_vocab_sizes: vec![1; 16],
+        }
+    }
+
+    /// Deterministic tame noise in [-0.5, 0.5) — same fill scheme as the
+    /// graph.rs parity fixtures, distinct seed base.
+    fn lp_fill(n: usize, seed: u64) -> Vec<f32> {
+        let mut v = det_f32s(n, seed);
+        for x in v.iter_mut() {
+            *x -= 0.5;
+        }
+        v
+    }
+
+    fn lp_f32_bytes(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    fn lp_bf16_bytes(v: &[f32]) -> Vec<u8> {
+        v.iter()
+            .flat_map(|x| f32_to_bf16_bits(*x).to_le_bytes())
+            .collect()
+    }
+
+    /// Write the synthetic parity `.barellm`: block 0 (QSA) + block 1 (MTP)
+    /// + top weights. `ffn_gate_inp` is ALL ZEROS in both blocks (the
+    /// strict-< tie scan then pins the router to ids [0..TOP_K)). Experts
+    /// are NVFP4-quantized from tame f32 (lossy but deterministic — the
+    /// goldens capture post-quantization values). A few tensors ship as
+    /// BF16 to pin that decode branch too.
+    fn lp_write_file(path: &Path) {
+        let mut w = barellm_container::BarellmWriter::new("t", "Qwen4Exp", "t18-parity", "MIT");
+
+        // Seed stream (LCG, same pattern as the graph.rs fixtures); every
+        // tensor draws its values in write order.
+        let mut seed = 0x2b71c4de_9057f3a1u64;
+        let mut next_seed = || {
+            seed = seed
+                .wrapping_mul(2862933555777941757)
+                .wrapping_add(3037000493);
+            seed
+        };
+
+        let per_expert_elems = lp::N_FF * lp::NE;
+        let per_expert_bytes = (per_expert_elems / NVFP4_BLOCK_ELEMS) * NVFP4_BLOCK_BYTES;
+
+        for bid in 0..2 {
+            // -- Common slots (read by every block, eager and streaming).
+            w.add_tensor_auto(
+                &format!("blk.{bid}.hc_attn_norm.weight"),
+                vec![lp::DIM_HC],
+                "F32",
+                lp_f32_bytes(&lp_fill(lp::DIM_HC, next_seed())),
+            );
+            w.add_tensor_auto(
+                &format!("blk.{bid}.hc_ffn_norm.weight"),
+                vec![lp::DIM_HC],
+                // BF16 branch coverage.
+                "BF16",
+                lp_bf16_bytes(&lp_fill(lp::DIM_HC, next_seed())),
+            );
+            w.add_tensor_auto(
+                &format!("blk.{bid}.hc_attn_up.weight"),
+                vec![lp::DIM_HC * lp::LR],
+                "F32",
+                lp_f32_bytes(&lp_fill(lp::DIM_HC * lp::LR, next_seed())),
+            );
+            w.add_tensor_auto(
+                &format!("blk.{bid}.hc_ffn_up.weight"),
+                vec![lp::DIM_HC * lp::LR],
+                "F32",
+                lp_f32_bytes(&lp_fill(lp::DIM_HC * lp::LR, next_seed())),
+            );
+            w.add_tensor_auto(
+                &format!("blk.{bid}.hc_attn_down_inject.weight"),
+                vec![(lp::LR + lp::HC) * lp::DIM_HC],
+                "F32",
+                lp_f32_bytes(&lp_fill((lp::LR + lp::HC) * lp::DIM_HC, next_seed())),
+            );
+            w.add_tensor_auto(
+                &format!("blk.{bid}.hc_ffn_down_inject.weight"),
+                vec![(lp::LR + lp::HC) * lp::DIM_HC],
+                "F32",
+                lp_f32_bytes(&lp_fill((lp::LR + lp::HC) * lp::DIM_HC, next_seed())),
+            );
+            // All-zero router rows -> all probs equal -> ids [0..TOP_K).
+            w.add_tensor_auto(
+                &format!("blk.{bid}.ffn_gate_inp.weight"),
+                vec![lp::N_EXPERTS * lp::NE],
+                "F32",
+                vec![0u8; lp::N_EXPERTS * lp::NE * 4],
+            );
+            w.add_tensor_auto(
+                &format!("blk.{bid}.ffn_gate_inp_shexp.weight"),
+                vec![lp::NE],
+                "F32",
+                lp_f32_bytes(&lp_fill(lp::NE, next_seed())),
+            );
+            // Fused NVFP4 experts: n_experts contiguous per-expert blobs
+            // (the layout `read_expert_slice`'s offset math replicates).
+            for proj in ["gate", "up", "down"] {
+                let mut stacked = Vec::new();
+                for _eid in 0..lp::N_EXPERTS {
+                    let x: Vec<f32> = lp_fill(per_expert_elems, next_seed())
+                        .iter()
+                        .map(|v| 0.05 + v * 0.4)
+                        .collect();
+                    let mut bytes = vec![0u8; per_expert_bytes];
+                    quantize_row_nvfp4(&mut bytes, &x);
+                    stacked.extend_from_slice(&bytes);
+                }
+                w.add_tensor_auto(
+                    &format!("blk.{bid}.ffn_{proj}_exps.weight"),
+                    vec![lp::N_EXPERTS * per_expert_elems],
+                    "NVFP4",
+                    stacked,
+                );
+            }
+            w.add_tensor_auto(
+                &format!("blk.{bid}.ffn_gate_shexp.weight"),
+                vec![lp::N_FF * lp::NE],
+                "F32",
+                lp_f32_bytes(&lp_fill(lp::N_FF * lp::NE, next_seed())),
+            );
+            w.add_tensor_auto(
+                &format!("blk.{bid}.ffn_up_shexp.weight"),
+                vec![lp::N_FF * lp::NE],
+                "F32",
+                lp_f32_bytes(&lp_fill(lp::N_FF * lp::NE, next_seed())),
+            );
+            w.add_tensor_auto(
+                &format!("blk.{bid}.ffn_down_shexp.weight"),
+                vec![lp::NE * lp::N_FF],
+                "F32",
+                lp_f32_bytes(&lp_fill(lp::NE * lp::N_FF, next_seed())),
+            );
+
+            if bid == 0 {
+                // -- QSA family tensors (block 0 is full-attention).
+                w.add_tensor_auto(
+                    "blk.0.attn_q.weight",
+                    vec![lp::N_HEAD * 2 * lp::HEAD_DIM * lp::NE],
+                    "F32",
+                    lp_f32_bytes(&lp_fill(lp::N_HEAD * 2 * lp::HEAD_DIM * lp::NE, next_seed())),
+                );
+                w.add_tensor_auto(
+                    "blk.0.attn_k.weight",
+                    vec![lp::N_HEAD_KV * lp::HEAD_DIM * lp::NE],
+                    // BF16 branch coverage.
+                    "BF16",
+                    lp_bf16_bytes(&lp_fill(lp::N_HEAD_KV * lp::HEAD_DIM * lp::NE, next_seed())),
+                );
+                w.add_tensor_auto(
+                    "blk.0.attn_v.weight",
+                    vec![lp::N_HEAD_KV * lp::HEAD_DIM * lp::NE],
+                    "F32",
+                    lp_f32_bytes(&lp_fill(lp::N_HEAD_KV * lp::HEAD_DIM * lp::NE, next_seed())),
+                );
+                w.add_tensor_auto(
+                    "blk.0.attn_output.weight",
+                    vec![lp::NE * lp::N_HEAD * lp::HEAD_DIM],
+                    "F32",
+                    lp_f32_bytes(&lp_fill(lp::NE * lp::N_HEAD * lp::HEAD_DIM, next_seed())),
+                );
+                w.add_tensor_auto(
+                    "blk.0.attn_q_norm.weight",
+                    vec![lp::HEAD_DIM],
+                    "F32",
+                    lp_f32_bytes(&lp_fill(lp::HEAD_DIM, next_seed())),
+                );
+                w.add_tensor_auto(
+                    "blk.0.attn_k_norm.weight",
+                    vec![lp::HEAD_DIM],
+                    "F32",
+                    lp_f32_bytes(&lp_fill(lp::HEAD_DIM, next_seed())),
+                );
+                w.add_tensor_auto(
+                    "blk.0.indexer.q_proj.weight",
+                    vec![lp::IDX_HEADS * lp::IDX_DIM * lp::NE],
+                    "F32",
+                    lp_f32_bytes(&lp_fill(lp::IDX_HEADS * lp::IDX_DIM * lp::NE, next_seed())),
+                );
+                w.add_tensor_auto(
+                    "blk.0.indexer.k_proj.weight",
+                    vec![lp::IDX_DIM * lp::NE],
+                    "F32",
+                    lp_f32_bytes(&lp_fill(lp::IDX_DIM * lp::NE, next_seed())),
+                );
+                w.add_tensor_auto(
+                    "blk.0.indexer.q_norm.weight",
+                    vec![lp::IDX_DIM],
+                    "F32",
+                    lp_f32_bytes(&lp_fill(lp::IDX_DIM, next_seed())),
+                );
+                w.add_tensor_auto(
+                    "blk.0.indexer.k_norm.weight",
+                    vec![lp::IDX_DIM],
+                    "BF16",
+                    lp_bf16_bytes(&lp_fill(lp::IDX_DIM, next_seed())),
+                );
+            } else {
+                // -- MTP/nextn tensors (block 1 >= trunk_layers).
+                w.add_tensor_auto(
+                    "blk.1.nextn.hc_head_up.weight",
+                    vec![lp::DIM_HC * lp::LR],
+                    "F32",
+                    lp_f32_bytes(&lp_fill(lp::DIM_HC * lp::LR, next_seed())),
+                );
+                w.add_tensor_auto(
+                    "blk.1.nextn.hc_head_down.weight",
+                    vec![lp::LR * lp::DIM_HC],
+                    "F32",
+                    lp_f32_bytes(&lp_fill(lp::LR * lp::DIM_HC, next_seed())),
+                );
+                w.add_tensor_auto(
+                    "blk.1.nextn.hc_head_norm.weight",
+                    vec![lp::DIM_HC],
+                    "F32",
+                    lp_f32_bytes(&lp_fill(lp::DIM_HC, next_seed())),
+                );
+                w.add_tensor_auto(
+                    "blk.1.nextn.enorm.weight",
+                    vec![lp::NE],
+                    "BF16",
+                    lp_bf16_bytes(&lp_fill(lp::NE, next_seed())),
+                );
+                w.add_tensor_auto(
+                    "blk.1.nextn.eh_proj.weight",
+                    vec![4096 * lp::NE],
+                    "F32",
+                    lp_f32_bytes(&lp_fill(4096 * lp::NE, next_seed())),
+                );
+                w.add_tensor_auto(
+                    "blk.1.nextn.hnorm.weight",
+                    vec![lp::DIM_HC],
+                    "F32",
+                    lp_f32_bytes(&lp_fill(lp::DIM_HC, next_seed())),
+                );
+            }
+        }
+
+        // -- Top weights (loaded via the real `load_barellm_top` path;
+        //    `shape[0]` is the vocab size, so these ship 2-D).
+        w.add_tensor_auto(
+            "token_embd.weight",
+            vec![lp::VOCAB, lp::NE],
+            "F32",
+            lp_f32_bytes(&lp_fill(lp::VOCAB * lp::NE, next_seed())),
+        );
+        w.add_tensor_auto(
+            "output.weight",
+            vec![lp::VOCAB, lp::NE],
+            "F32",
+            lp_f32_bytes(&lp_fill(lp::VOCAB * lp::NE, next_seed())),
+        );
+        w.add_tensor_auto(
+            "output_hc_norm.weight",
+            vec![lp::DIM_HC],
+            "F32",
+            lp_f32_bytes(&lp_fill(lp::DIM_HC, next_seed())),
+        );
+        w.add_tensor_auto(
+            "output_hc_up.weight",
+            vec![lp::DIM_HC * lp::LR],
+            "BF16",
+            lp_bf16_bytes(&lp_fill(lp::DIM_HC * lp::LR, next_seed())),
+        );
+        w.add_tensor_auto(
+            "output_hc_down.weight",
+            vec![lp::LR * lp::DIM_HC],
+            "F32",
+            lp_f32_bytes(&lp_fill(lp::LR * lp::DIM_HC, next_seed())),
+        );
+
+        w.write(path).expect("write synthetic parity barellm");
+    }
+
+    /// Parse the file's tensor table and construct `BarellmLoadedModel`
+    /// directly — bypasses `ModelConfig::from_kv` real-geometry validation
+    /// (same pattern as `expert_slice_offset_math`). Top weights go through
+    /// the REAL `load_barellm_top` path (gamma mirroring included).
+    fn lp_load_model(path: &Path) -> BarellmLoadedModel {
+        let mut file = File::open(path).expect("open parity file");
+        let mut header = [0u8; 32];
+        file.read_exact(&mut header).unwrap();
+        let meta_offset = u64::from_le_bytes(header[16..24].try_into().unwrap());
+        let meta_size = u64::from_le_bytes(header[24..32].try_into().unwrap()) as usize;
+        file.seek(SeekFrom::Start(meta_offset)).unwrap();
+        let mut meta_buf = vec![0u8; meta_size];
+        file.read_exact(&mut meta_buf).unwrap();
+        let metadata: barellm_container::metadata::BarellmMetadata =
+            serde_json::from_slice(&meta_buf).unwrap();
+        let mut tensors = HashMap::new();
+        for t in &metadata.tensors {
+            tensors.insert(
+                t.name.clone(),
+                BarellmTensorInfo {
+                    name: t.name.clone(),
+                    dtype: t.dtype.clone(),
+                    shape: t.shape.clone(),
+                    offset: t.offset,
+                    size: t.size,
+                },
+            );
+        }
+        let cfg = lp_cfg();
+        let ple = lp_ple();
+        let plans: Vec<BlockPlan> =
+            (0..cfg.block_count).map(|bid| build_plan_from(bid, &tensors)).collect();
+        let mut reader = BarellmFileReader {
+            file: file.try_clone().unwrap(),
+            tensors,
+            raw_scratch: Vec::new(),
+        };
+        let top = load_barellm_top(&mut reader, &cfg).expect("top weights");
+        BarellmLoadedModel {
+            reader: std::cell::RefCell::new(reader),
+            config: cfg,
+            ple,
+            top,
+            file_handle: file,
+            plans: std::cell::RefCell::new(plans),
+            validated: std::cell::RefCell::new(HashSet::new()),
+            gamma_cache: std::cell::RefCell::new(HashMap::new()),
+        }
+    }
+
+    // -- FNV-1a-64 digests: full arrays are too big to embed, so every
+    //    loaded structure is folded into one u64 over field name + length +
+    //    each element's exact f32 bits. Deterministic across runs; any byte
+    //    divergence (value, order, length, presence) changes it.
+
+    const LP_FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+    fn lp_fnv(mut h: u64, bytes: &[u8]) -> u64 {
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(PRIME);
+        }
+        h
+    }
+
+    fn lp_digest_vec(h: u64, name: &str, v: &[f32]) -> u64 {
+        let mut h = lp_fnv(h, name.as_bytes());
+        h = lp_fnv(h, &v.len().to_le_bytes());
+        for &x in v {
+            h = lp_fnv(h, &x.to_bits().to_le_bytes());
+        }
+        h
+    }
+
+    fn lp_digest_opt(h: u64, name: &str, v: &Option<Vec<f32>>) -> u64 {
+        match v {
+            None => lp_fnv(lp_fnv(h, name.as_bytes()), &[0xff]),
+            Some(inner) => {
+                lp_digest_vec(lp_fnv(lp_fnv(h, name.as_bytes()), &[0x00]), name, inner)
+            }
+        }
+    }
+
+    fn lp_digest_block(bw: &BlockWeights) -> u64 {
+        let mut h = lp_fnv(LP_FNV_OFFSET, b"BlockWeights");
+        // Common (always loaded).
+        h = lp_digest_vec(h, "hc_attn_norm", &bw.hc_attn_norm);
+        h = lp_digest_vec(h, "hc_ffn_norm", &bw.hc_ffn_norm);
+        h = lp_digest_vec(h, "hc_attn_up", &bw.hc_attn_up);
+        h = lp_digest_vec(h, "hc_ffn_up", &bw.hc_ffn_up);
+        h = lp_digest_vec(h, "hc_attn_down_inject", &bw.hc_attn_down_inject);
+        h = lp_digest_vec(h, "hc_ffn_down_inject", &bw.hc_ffn_down_inject);
+        h = lp_digest_vec(h, "ffn_gate_inp", &bw.ffn_gate_inp);
+        h = lp_digest_vec(h, "ffn_gate_inp_shexp", &bw.ffn_gate_inp_shexp);
+        h = lp_digest_vec(h, "gate_exps", &bw.gate_exps);
+        h = lp_digest_vec(h, "up_exps", &bw.up_exps);
+        h = lp_digest_vec(h, "down_exps", &bw.down_exps);
+        h = lp_digest_vec(h, "sh_gate", &bw.sh_gate);
+        h = lp_digest_vec(h, "sh_up", &bw.sh_up);
+        h = lp_digest_vec(h, "sh_down", &bw.sh_down);
+        // Linear (GDN) — absent on this geometry.
+        h = lp_digest_opt(h, "attn_qkv_gate", &bw.attn_qkv_gate);
+        h = lp_digest_opt(h, "ssm_conv1d", &bw.ssm_conv1d);
+        h = lp_digest_opt(h, "ssm_a", &bw.ssm_a);
+        h = lp_digest_opt(h, "ssm_dt_bias", &bw.ssm_dt_bias);
+        h = lp_digest_opt(h, "ssm_norm", &bw.ssm_norm);
+        h = lp_digest_opt(h, "ssm_out", &bw.ssm_out);
+        h = lp_digest_opt(h, "ssm_beta_alpha", &bw.ssm_beta_alpha);
+        // QSA.
+        h = lp_digest_opt(h, "attn_q", &bw.attn_q);
+        h = lp_digest_opt(h, "attn_k", &bw.attn_k);
+        h = lp_digest_opt(h, "attn_v", &bw.attn_v);
+        h = lp_digest_opt(h, "attn_output", &bw.attn_output);
+        h = lp_digest_opt(h, "attn_q_norm", &bw.attn_q_norm);
+        h = lp_digest_opt(h, "attn_k_norm", &bw.attn_k_norm);
+        h = lp_digest_opt(h, "index_q", &bw.index_q);
+        h = lp_digest_opt(h, "index_k", &bw.index_k);
+        h = lp_digest_opt(h, "index_q_norm", &bw.index_q_norm);
+        h = lp_digest_opt(h, "index_k_norm", &bw.index_k_norm);
+        // PLE — absent on this geometry.
+        h = lp_digest_opt(h, "ple_key", &bw.ple_key);
+        h = lp_digest_opt(h, "ple_value", &bw.ple_value);
+        h = lp_digest_opt(h, "ple_conv1d", &bw.ple_conv1d);
+        h = lp_digest_opt(h, "ple_norm_query", &bw.ple_norm_query);
+        h = lp_digest_opt(h, "ple_norm_key", &bw.ple_norm_key);
+        h = lp_digest_opt(h, "ple_norm_conv", &bw.ple_norm_conv);
+        // MTP.
+        h = lp_digest_opt(h, "nextn_hc_head_up", &bw.nextn_hc_head_up);
+        h = lp_digest_opt(h, "nextn_hc_head_down", &bw.nextn_hc_head_down);
+        h = lp_digest_opt(h, "nextn_hc_head_norm", &bw.nextn_hc_head_norm);
+        h = lp_digest_opt(h, "nextn_enorm", &bw.nextn_enorm);
+        h = lp_digest_opt(h, "nextn_eh_proj", &bw.nextn_eh_proj);
+        h = lp_digest_opt(h, "nextn_hnorm", &bw.nextn_hnorm);
+        h
+    }
+
+    fn lp_digest_expert(sl: &ExpertSlice) -> u64 {
+        let mut h = lp_fnv(LP_FNV_OFFSET, b"ExpertSlice");
+        h = lp_digest_vec(h, "gate", &sl.gate);
+        h = lp_digest_vec(h, "up", &sl.up);
+        h = lp_digest_vec(h, "down", &sl.down);
+        h
+    }
+
+    fn lp_digest_top(t: &TopWeights) -> u64 {
+        let mut h = lp_fnv(LP_FNV_OFFSET, b"TopWeights");
+        h = lp_fnv(h, &t.vocab_size.to_le_bytes());
+        h = lp_digest_vec(h, "token_embd", &t.token_embd);
+        h = lp_digest_vec(h, "output", &t.output);
+        h = lp_digest_vec(h, "out_hc_norm", &t.out_hc_norm);
+        h = lp_digest_vec(h, "out_hc_up", &t.out_hc_up);
+        h = lp_digest_vec(h, "out_hc_down", &t.out_hc_down);
+        h
+    }
+
+    /// `PleRowSource` that is never consulted when `ple_layers` is empty.
+    struct LpNoPleRows;
+    impl PleRowSource for LpNoPleRows {
+        fn row_width(&self) -> usize {
+            128
+        }
+        fn row_count(&self) -> usize {
+            16
+        }
+        fn gather(&self, _rows: &[usize], out: &mut [f32]) {
+            out.fill(0.0);
+        }
+    }
+
+    // Goldens — captured by RUNNING the pre-cleanup loader (2026-12-18,
+    // bit-identical across two separate runs); never hand-written.
+    const GOLDEN_BLK0_EAGER: u64 = 0x17ed379158bc1085;
+    const GOLDEN_BLK1_MTP: u64 = 0x009301ff9769eed5;
+    const GOLDEN_BLK0_STREAM: u64 = 0x643a736d52823d86;
+    const GOLDEN_BLK1_MTP_STREAM: u64 = 0xd75820e5ef4fea51;
+    const GOLDEN_TOP: u64 = 0xa4246b28199a8a0e;
+    const GOLDEN_EXPERT: [u64; lp::N_EXPERTS] = [
+        0xd4d91333a4da1401, 0xd1212f50f0649fa7, 0x909ac684812482d5, 0x7b2c347311ea2928,
+        0x258ea26f9eb88c2f, 0x94002738574cda69, 0x8dcaaf797f378b27, 0xd5fd9680c362c23b,
+        0xaa4b71adfd8b526f, 0x4f06077358e5d124, 0x6c3972c468727bba, 0xfdd17f943db18ec7,
+        0xf5d0c9f8024d8d39, 0xae1be2b6485d56d4, 0x32c6841333e8a777, 0x0ab201fad703f67a,
+    ];
+    const GOLDEN_LOGITS: [[u32; lp::VOCAB]; 4] = [
+        [ // position 0, token 1
+            0xbdf3a8f6, 0x40e0f44a, 0x3e83bab4, 0xc07e6152, 0x404911fc, 0xbfc1ecdd, 0xbf17baa2, 0xbfd6fa08,
+            0x3fa91c47, 0xbf44533d, 0x4018c13c, 0x4044b938, 0xc06ec1b8, 0x401358bf, 0xc034a990, 0xbf11c5cf,
+            0x3debead5, 0xbfd42d91, 0xbfaad76a, 0x403950ee, 0xc05ea0ee, 0xc0cf2429, 0xbdca0aad, 0x3fce5b00,
+            0x3c84d1d2, 0xbf813918, 0xbf399558, 0x4029f58e, 0x40030940, 0x40903aef, 0xbfe03f1f, 0x40daa8b2,
+            0x40982034, 0x3fa8583e, 0xbf062241, 0xc019f29c, 0xc0b860cf, 0x3f5c7e03, 0x407c1fa4, 0x411b4d6b,
+            0xc00ad045, 0xc0569748, 0xc098a865, 0x3f9c9959, 0xbeceb274, 0xc00ee5e0, 0xc0855808, 0x3f915b9e,
+            0x3fd0c20d, 0xbf9badc3, 0x40e24054, 0x4041db08, 0xbeecf671, 0xbf69f94f, 0x3fc9cf51, 0x3fe982c7,
+            0xc021b006, 0xc0565372, 0xbe344d28, 0x408abd93, 0x40ba2c92, 0xc0e7a961, 0x4086c3d0, 0xc0f54e67,
+        ],
+        [ // position 1, token 2
+            0x3fd57259, 0x3fd6372b, 0xc0858c44, 0xc0d6dc73, 0x3fa62089, 0xbfc7c941, 0x401b7019, 0xbed3b440,
+            0x3e3dd092, 0xc094b0b5, 0x405c2a4b, 0xbf883005, 0x407b8224, 0x40b60e86, 0x3f195c94, 0xbf113cba,
+            0xbfc77a3b, 0x3fdc18df, 0x3ef806e6, 0x3fab2ca6, 0x3fd884fc, 0x4022be40, 0xbf9afbd2, 0x3e883114,
+            0x40e0ccd0, 0xc0daa7ae, 0x408a709e, 0xc03cd237, 0xc101d445, 0x40431c41, 0x3f5f5a9e, 0xc08ee286,
+            0xbf2eeb8d, 0xc091e5ea, 0xbf19208a, 0xbcf923f8, 0xbf8e2500, 0x3f67ec71, 0x41056986, 0xc049b0d7,
+            0xbeb216a2, 0x3f4ebe6b, 0xc000783c, 0x3f957e16, 0x4096927b, 0xbfbec7a3, 0xbfa7cf61, 0xc0cbefc0,
+            0xbf80a628, 0xbfbcce32, 0x3e5dace0, 0xc06d7e79, 0xc0be2e94, 0x3fe7c3c2, 0x3f05d131, 0xbfce0f03,
+            0x40598f91, 0xbf1443af, 0xbf435811, 0xbf9bbe68, 0x40862c56, 0x3f28f3e0, 0xbfbb5c13, 0xbf44c458,
+        ],
+        [ // position 2, token 3
+            0xc08e1ac8, 0x3f747ea7, 0x3f5dcefa, 0x4038cc7a, 0xc04a1824, 0x40012738, 0xc100d800, 0xc0ccd56e,
+            0xbfffe956, 0xc0085f40, 0x3f86bf17, 0x3ff2fb52, 0xc069ddd9, 0xc0359c75, 0xc0c3026d, 0x3fe1ebba,
+            0x40d97668, 0x406fc60a, 0x4053025a, 0x3f990c30, 0x403b0f1b, 0xc08f2e14, 0x3e3f2c96, 0x40b0ca7f,
+            0x3f009588, 0xc036281b, 0x402d22ee, 0x4063796b, 0x3f6e5ab9, 0xc07b0771, 0xbf03cbd2, 0x4063cc21,
+            0x4020a5fd, 0xbf8e4da5, 0xbf4fc39f, 0x3ec06c3b, 0x3fcf7df8, 0xbfb37545, 0x4127dd1b, 0xbf436b55,
+            0x408b167f, 0xc0971556, 0x3f888b8a, 0x40807a48, 0xbf4d5381, 0xc0272a75, 0xbfa6e228, 0xc0a5e27c,
+            0x410bef19, 0x40286fd2, 0x3f9a67f4, 0xc0bdbb8f, 0x3e1b69dc, 0x4091ecd7, 0x3fc7d940, 0xbf0c8465,
+            0x410abaf0, 0xc055359b, 0xbf89ffb7, 0xc090c9d5, 0xc070e618, 0xc02b49c9, 0x4058569c, 0x4087c516,
+        ],
+        [ // position 3, token 4
+            0x4041df1c, 0x406eb512, 0xbf8f7be2, 0xc0a98ee6, 0xbfc5e0b5, 0x3e71d51e, 0x4054ff8c, 0xbf6b7900,
+            0x404d18ef, 0x3f9fe1af, 0x407e6518, 0x40bbe902, 0x3ca6c930, 0x3f9d239e, 0x3dce5246, 0x410e916e,
+            0xc097d762, 0xc0c71814, 0xc091c833, 0x405894ed, 0x3fad40e8, 0xc04ff620, 0xbfa73c64, 0x3da72c9a,
+            0x3ff3bfd0, 0xc09bea1a, 0xbfa708dc, 0x3fb11e00, 0xc05c8f94, 0x3f72bce0, 0x3ec315ca, 0x4058ed65,
+            0x40999a64, 0xbdb6779c, 0x40b2a009, 0x3f3445d6, 0xbfac95ae, 0x40043fee, 0x401d3cf8, 0xc0098bb2,
+            0xc0c20457, 0x406c39bc, 0xc04fd4d9, 0x40d256ec, 0x4077d820, 0x4084c01e, 0x4036b58a, 0xc01b5d21,
+            0xbf88e522, 0xc01e8e0b, 0x40242924, 0xc0059b9b, 0xc1242628, 0x404bf8d2, 0xc00bb912, 0xc0c84b26,
+            0x3fa14fb0, 0x4026ea63, 0x40885f35, 0xbeffd5c2, 0x40d40094, 0xbf869631, 0xbeb3423e, 0x3fd7af06,
+        ],
+    ];
+
+    #[test]
+    fn loader_cleanup_parity() {
+        let path = std::env::temp_dir().join(format!(
+            "barellm_loader_parity_{}.barellm",
+            std::process::id()
+        ));
+        lp_write_file(&path);
+        let model = lp_load_model(&path);
+
+        // -- Part 1: every loader entry point, byte-identical structures.
+        let blk0 = model.load_block(0).expect("load_block(0)");
+        let blk1 = model.load_block(1).expect("load_block(1)");
+        let s0 = model
+            .load_block_streaming(0)
+            .expect("load_block_streaming(0)");
+        let s1 = model
+            .load_block_streaming(1)
+            .expect("load_block_streaming(1)");
+        // Streaming strips routed experts (the bank serves them on demand);
+        // eager keeps them.
+        for s in [&s0, &s1] {
+            assert!(
+                s.gate_exps.is_empty() && s.up_exps.is_empty() && s.down_exps.is_empty(),
+                "streaming block must not carry routed experts"
+            );
+        }
+        assert!(!blk0.gate_exps.is_empty() && !blk1.gate_exps.is_empty());
+
+        let mut expert_digests = [0u64; lp::N_EXPERTS];
+        for (eid, d) in expert_digests.iter_mut().enumerate() {
+            let sl = model
+                .read_expert_slice(0, eid)
+                .unwrap_or_else(|e| panic!("read_expert_slice(0, {eid}): {e}"));
+            *d = lp_digest_expert(&sl);
+        }
+        // Error shape preserved: out-of-range eid is an error, not garbage.
+        assert!(model.read_expert_slice(0, lp::N_EXPERTS).is_err());
+        // Repeated load (interleaved with other entry points) must be
+        // identical — pins the gamma-once / validate-once paths.
+        let blk0_again = model.load_block(0).expect("load_block(0) again");
+        assert_eq!(
+            lp_digest_block(&blk0_again),
+            lp_digest_block(&blk0),
+            "repeated eager load diverged from the first"
+        );
+
+        let digests = [
+            ("blk0_eager", lp_digest_block(&blk0), GOLDEN_BLK0_EAGER),
+            ("blk1_mtp", lp_digest_block(&blk1), GOLDEN_BLK1_MTP),
+            (
+                "blk0_stream",
+                lp_digest_block(&s0),
+                GOLDEN_BLK0_STREAM,
+            ),
+            (
+                "blk1_mtp_stream",
+                lp_digest_block(&s1),
+                GOLDEN_BLK1_MTP_STREAM,
+            ),
+            ("top", lp_digest_top(&model.top), GOLDEN_TOP),
+        ];
+
+        // -- Part 2: decode_token end-to-end through the FILE loader +
+        //    route-then-fetch expert path (task 1.3 semantics preserved).
+        let mut state = DecodeState::new(&model.config, &model.ple);
+        // Cap 0 disables the RAM tier: every routed expert re-fetches every
+        // token (overflow path), so the fetch counter sees the raw route.
+        let mut cache = HostExpertCache::host(0);
+        let mut fetches: Vec<(usize, usize)> = Vec::new();
+        let mut logits_bits: Vec<Vec<u32>> = Vec::new();
+        {
+            let mut load_block = |bid: usize| -> std::result::Result<BlockWeights, GraphError> {
+                model.load_block_streaming(bid).map_err(|e| {
+                    GraphError::Other(format!("block {bid} load failed: {e}"))
+                })
+            };
+            let mut fetch =
+                |bid: usize, eid: usize| -> std::result::Result<ExpertSlice, GraphError> {
+                    fetches.push((bid, eid));
+                    model.read_expert_slice(bid, eid).map_err(|e| {
+                        GraphError::Other(format!("expert {bid}.{eid} fetch failed: {e}"))
+                    })
+                };
+            for &tok in lp::TOKENS.iter() {
+                let logits = decode_token(
+                    &model.config,
+                    &model.ple,
+                    &model.top,
+                    &mut load_block,
+                    &mut fetch,
+                    &mut cache,
+                    &LpNoPleRows,
+                    &mut state,
+                    tok,
+                )
+                .expect("parity decode");
+                assert_eq!(logits.len(), lp::VOCAB);
+                logits_bits.push(logits.iter().map(|f| f.to_bits()).collect());
+            }
+        }
+
+        // Route-then-fetch non-vacuity: exactly TOP_K fetches per token (the
+        // zero router pins ids [0..TOP_K)), single-block trunk, cap-0 cache
+        // re-reads every token. The QSA path ran: pool completed at t = 3.
+        assert_eq!(fetches.len(), lp::TOKENS.len() * lp::TOP_K);
+        assert!(fetches
+            .iter()
+            .all(|&(bid, eid)| bid == 0 && eid < lp::TOP_K));
+        assert_eq!(state.qsa[0].n_pool, 1);
+
+        // -- Report this run's captured values (golden-capture pass), then
+        //    pin them.
+        for (name, d, _) in &digests {
+            println!("GOLDEN {name}: {d:#018x}");
+        }
+        for (eid, d) in expert_digests.iter().enumerate() {
+            println!("GOLDEN expert[{eid}]: {d:#018x}");
+        }
+        for (i, bits) in logits_bits.iter().enumerate() {
+            println!("GOLDEN logits[{i}]: {bits:#x?}");
+        }
+
+        for (name, got, want) in &digests {
+            assert_eq!(
+                *got, *want,
+                "{name} digest diverged from the captured pre-cleanup golden"
+            );
+        }
+        for (eid, got) in expert_digests.iter().enumerate() {
+            assert_eq!(*got, GOLDEN_EXPERT[eid], "expert {eid} slice diverged");
+        }
+        for (i, bits) in logits_bits.iter().enumerate() {
+            assert_eq!(
+                bits,
+                &GOLDEN_LOGITS[i].to_vec(),
+                "token {} (position {i}) logit bits diverged from the captured golden",
+                lp::TOKENS[i]
+            );
+        }
 
         let _ = std::fs::remove_file(&path);
     }

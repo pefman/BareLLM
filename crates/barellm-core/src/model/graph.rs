@@ -238,6 +238,21 @@ pub fn decode_token(
     let mut lin_idx = 0;
     let mut fa_idx = 0;
 
+    // Task 1.8 scratch reuse (P12/A5): the per-block buffers hoisted out of
+    // the trunk loop. Each is FULLY overwritten by its consumer before any
+    // read — `hc_combine` writes every `out[idx]` (hyperconn.rs:243-250),
+    // `matvec_f32` asserts `out.len() == m` and writes every element,
+    // `moe_forward` zero-fills first, `PleRowSource::gather` fills every
+    // row — so reusing them is bit-identical to per-iteration allocation:
+    // same values, same order, only the allocation moves (T1). At Qwen4
+    // geometry this removes the per-block `attn_mix.mixed` clone plus six
+    // buffer allocs per block per token (40 blocks).
+    let mut combine_scratch: Vec<f32> = vec![0.0; dim * hc * nt];
+    let mut block_out: Vec<f32> = vec![0.0; dim];
+    let mut ffn_out: Vec<f32> = vec![0.0; dim];
+    let mut logits_router: Vec<f32> = vec![0.0; cfg.n_experts];
+    let mut emb_ple: Vec<f32> = vec![0.0; ple_cfg.n_heads * ple_cfg.embed_dim];
+
     // Trunk loop: 40 layers. Each block is loaded by the driver, used, and
     // dropped before the next iteration so only one block is resident.
     for bid in 0..cfg.trunk_layers {
@@ -260,8 +275,9 @@ pub fn decode_token(
             // Convert i32 to usize for gather.
             let rows_usize: Vec<usize> = rows.iter().map(|&r| r as usize).collect();
 
-            // Gather embedding rows.
-            let mut emb_ple = vec![0.0; ple_cfg.n_heads * ple_cfg.embed_dim];
+            // Gather embedding rows (hoisted scratch: both PleRowSource
+            // impls fill every row — out[0..rows*row_width] — so reuse is
+            // bit-identical, T1.8 A5).
             ple_rows.gather(&rows_usize, &mut emb_ple);
 
             // PLE forward.
@@ -307,8 +323,11 @@ pub fn decode_token(
             cfg.rms_eps,
         );
 
-        let cur = attn_mix.mixed.clone();
-        let mut block_out = vec![0.0; dim];
+        // T1.8 (A5): borrow instead of clone — `attn_mix` is immutable for
+        // the rest of the iteration, and the clone was a full `dim`-copy per
+        // block per token. `block_out`/`ffn_out`/`logits_router` come from
+        // the hoisted scratch above (fully overwritten before read, T1).
+        let cur = &attn_mix.mixed;
 
         // Layer type: linear (GDN) or full-attention (QSA).
         if cfg.layer_is_linear(bid) {
@@ -316,7 +335,7 @@ pub fn decode_token(
             gdn_block(
                 cfg,
                 &blk,
-                &cur,
+                cur,
                 mrope_pos[0],
                 t,
                 &mut block_out,
@@ -329,7 +348,7 @@ pub fn decode_token(
                 cfg,
                 &blk,
                 bid,
-                &cur,
+                cur,
                 mrope_pos,
                 t,
                 &state.inv_freq,
@@ -347,9 +366,19 @@ pub fn decode_token(
 
         // Attention combine.
         if let Some(ref inject) = attn_mix.inject {
-            let mut res_hc_new = vec![0.0; dim * hc * nt];
-            hc_combine(&mut res_hc_new, &res_hc, &block_out, inject, dim, hc, nt);
-            res_hc = res_hc_new;
+            // T1.8 (P12/A5): reuse the hoisted scratch instead of a
+            // per-combine alloc. In-place (out == residual) is provably safe
+            // elementwise — `hc_combine` reads `residual[idx]` then writes
+            // `out[idx]` at the same slot (hyperconn.rs:243-250), and `w` is
+            // precomputed from the separate `inject` buffer — but it is not
+            // expressible in safe Rust (`&mut [f32]` + `&[f32]` to the same
+            // slice is forbidden; raw-pointer aliasing would be UB under
+            // Stacked Borrows/Miri). Swap buffers instead: the same two
+            // allocations ping-pong, zero extra allocs. `hc_combine` writes
+            // every `out[idx]` unconditionally, so stale scratch contents can
+            // never leak — bit-identical to the fresh-alloc path (T1).
+            hc_combine(&mut combine_scratch, &res_hc, &block_out, inject, dim, hc, nt);
+            std::mem::swap(&mut combine_scratch, &mut res_hc);
         }
 
         // FFN mix.
@@ -368,10 +397,9 @@ pub fn decode_token(
             cfg.rms_eps,
         );
 
-        let mut ffn_out = vec![0.0; dim];
-
-        // MoE FFN.
-        let mut logits_router = vec![0.0; cfg.n_experts];
+        // MoE FFN (`ffn_out`/`logits_router` from the hoisted scratch —
+        // `moe_forward` zero-fills `out` internally and `matvec_f32` writes
+        // every element, so reuse is bit-identical, T1.8).
         matvec_f32(
             blk.ffn_gate_inp.as_slice(),
             cfg.n_experts,
@@ -447,11 +475,11 @@ pub fn decode_token(
             shared.as_ref(),
         );
 
-        // FFN combine.
+        // FFN combine (same scratch ping-pong as the attention combine —
+        // T1.8, see the comment there for the aliasing decision).
         if let Some(ref inject) = ffn_mix.inject {
-            let mut res_hc_new = vec![0.0; dim * hc * nt];
-            hc_combine(&mut res_hc_new, &res_hc, &ffn_out, inject, dim, hc, nt);
-            res_hc = res_hc_new;
+            hc_combine(&mut combine_scratch, &res_hc, &ffn_out, inject, dim, hc, nt);
+            std::mem::swap(&mut combine_scratch, &mut res_hc);
         }
     }
 
@@ -582,15 +610,19 @@ fn gdn_block(
     // explicit: this is a *sigmoid* output gate, not the Qwen3.5 GDN *silu*.
     let mut normed = vec![0.0; 4096];
     for h in 0..32 {
-        let slice = h * 128..(h + 1) * 128;
+        // T1.8 (A5): plain bounds instead of a cloned `Range` per iteration
+        // (~64 Range allocs per GDN block per token). Same slices, same
+        // values — bookkeeping only.
+        let lo = h * 128;
+        let hi = lo + 128;
         rmsnorm_1pw(
-            &mut normed[slice.clone()],
-            &attn_out[slice.clone()],
+            &mut normed[lo..hi],
+            &attn_out[lo..hi],
             blk.ssm_norm.as_ref().unwrap(),
             cfg.rms_eps,
         );
         for j in 0..128 {
-            normed[slice.start + j] *= sigmoid(z[slice.start + j]);
+            normed[lo + j] *= sigmoid(z[lo + j]);
         }
     }
 
