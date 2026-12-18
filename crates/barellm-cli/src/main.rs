@@ -51,7 +51,7 @@ Commands:
                                        Cross-check tokenizer against a fixture
   gen <model.barellm> <prompt> [--max-tokens N] [--seed N] [--temp T] [--chat]
                                        Greedy/temperature decode (CPU reference)
-                                       --chat: apply Qwen4 chat template formatting
+                                       --chat: render through the Qwen4 chat template
   serve <model.barellm> [--host H] [--port P] [--model ID]
                                        OpenAI-compatible /v1 HTTP server
   quantize <in.gguf> --type q4_k|nvfp4 --output <out.gguf> [--skip n1,n2]
@@ -340,7 +340,7 @@ Options:
   --max-tokens N    generate at most N tokens (default 32)
   --seed N          RNG seed for temperature sampling (default 0)
   --temp T          sampling temperature; 0 = greedy argmax (default 0)
-  --chat            apply the Qwen4 chat template around the prompt
+  --chat            render through the Qwen4 chat template (single user turn)
 ";
 
 /// Expand a shard-1 path to the full ordered shard set by scanning the
@@ -665,15 +665,17 @@ fn run_decode<D: Decoder>(
     Ok(())
 }
 
-/// Apply Qwen4 chat template formatting to a prompt.
-/// Wraps the user prompt with the expected special token format:
-/// `<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n`
-/// This is required for Qwen4 models to produce coherent output.
-fn apply_chat_template(user_prompt: &str) -> String {
-    format!(
-        "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
-        user_prompt
-    )
+/// `gen --chat` stays SINGLE-SHOT for 1.0 (interactive REPL explicitly out
+/// of scope): wrap the prompt as one user turn and render through the real
+/// Qwen4 chat template.
+fn gen_chat_messages(prompt: &str) -> Vec<chat_template::ChatMessage> {
+    vec![chat_template::ChatMessage {
+        role: chat_template::Role::User,
+        content: prompt.to_string(),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        reasoning_content: None,
+    }]
 }
 
 /// `gen <shard1.gguf> <prompt> [--max-tokens N] [--seed N] [--temp T]` —
@@ -859,9 +861,15 @@ fn gen_cmd(args: &[String]) -> i32 {
     };
     eprintln!("  loaded tokenizer ({} vocab entries)", vocab.id_to_token.len());
 
-    // Apply chat template if --chat flag is set.
+    // Apply the chat template if --chat flag is set.
     let final_prompt = if use_chat_template {
-        apply_chat_template(&prompt)
+        match chat_template::render(&gen_chat_messages(&prompt), None, true, true) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("barellm gen: {e}");
+                return 1;
+            }
+        }
     } else {
         prompt.clone()
     };
@@ -1481,6 +1489,41 @@ mod tests {
 
     fn arg(s: &str) -> Vec<String> {
         vec![s.to_string()]
+    }
+
+    // -- gen --chat: single-shot prompt wrapping + template byte-parity ------
+
+    #[test]
+    fn gen_chat_messages_wraps_single_user_turn() {
+        let msgs = gen_chat_messages("hi");
+        assert_eq!(msgs.len(), 1, "gen --chat is single-shot: exactly one message");
+        assert_eq!(msgs[0].role, chat_template::Role::User);
+        assert_eq!(msgs[0].content, "hi");
+        assert!(msgs[0].tool_calls.is_empty());
+        assert_eq!(msgs[0].tool_call_id, None);
+        assert_eq!(msgs[0].reasoning_content, None);
+    }
+
+    #[test]
+    fn gen_chat_render_matches_golden_case() {
+        // The CLI path (wrap one user turn -> render) must be byte-identical
+        // to the HF golden for the same input, proving gen --chat uses the
+        // real template rather than the old hand-rolled one-liner.
+        let msgs = gen_chat_messages("Hello");
+        let rendered = chat_template::render(&msgs, None, true, true)
+            .expect("render must succeed for a plain user turn");
+        let fixture: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/chat_template_goldens.json"
+            ))
+            .expect("golden fixture missing — run: python3 tools/chat_template_goldens.py"),
+        )
+        .expect("golden fixture must be valid JSON");
+        let expected = fixture["single_user_thinking_on"]["expected"]
+            .as_str()
+            .expect("case expected string");
+        assert_eq!(rendered, expected, "gen --chat render must byte-match the golden");
     }
 
     // -- tok helpers: build minimal tokenizer-bearing GGUF blobs ------------
