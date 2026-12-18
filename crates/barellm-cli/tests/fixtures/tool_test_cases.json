@@ -1,0 +1,327 @@
+{
+  "_readme": [
+    "BareLLM v1.0 Task 6 (todo #60): tool-call end-to-end scenarios run by",
+    "tools/serve_test.sh against a live `barellm serve` on the real campaign",
+    "model. Each scenario is self-contained: `request` is sent verbatim to the",
+    "endpoint (gen_chat uses `prompt`/`max_tokens` instead); `expect` is the",
+    "verdict spec the rig's python harness evaluates. Structure is asserted,",
+    "coherence is eyeballed from the recorded output (the rig saves every",
+    "response + timing to the SDD ledger).",
+    "",
+    "NOTE on finish_reason: the decode loop runs the FULL max_tokens (there is",
+    "no EOS early-stop in 1.0), so a plain-text answer reports finish_reason",
+    "== \"length\" unless a stop sequence is hit. Scenario 3 therefore asserts a",
+    "coherent (non-empty) answer, NOT finish_reason==stop. Tool-call scenarios",
+    "report \"tool_calls\"/\"tool_use\" because n_calls>0 wins the matrix.",
+    "",
+    "NOTE on time: every scenario generates exactly max_tokens tokens (~6.6 s",
+    "each on the dev box, IO-bound), so max_tokens is the GPU-time knob. It is",
+    "set just above the expected output (tool call ~40-60 tokens; a reasoned",
+    "tool call ~100-140). enable_thinking is OFF except scenario 2 (which pins",
+    "reasoning-before-content streaming) and gen_chat (the template forces it)."
+  ],
+  "tool": {
+    "name": "get_weather",
+    "description": "Get the current weather for a city.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "city": {
+          "type": "string",
+          "description": "The city name, e.g. Paris."
+        }
+      },
+      "required": ["city"]
+    }
+  },
+  "prompt": "What is the weather in Paris? Use the tool.",
+  "scenarios": [
+    {
+      "id": "chat_buffered_tool_call",
+      "endpoint": "chat_buffered",
+      "note": "Buffered /v1/chat/completions + tools -> a tool call.",
+      "request": {
+        "model": "qwen4",
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris? Use the tool."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Get the current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "city": {
+                    "type": "string",
+                    "description": "The city name, e.g. Paris."
+                  }
+                },
+                "required": ["city"]
+              }
+            }
+          }
+        ],
+        "max_tokens": 80,
+        "temperature": 0,
+        "enable_thinking": false
+      },
+      "expect": {
+        "finish_reason": "tool_calls",
+        "tool_name": "get_weather",
+        "tool_arg_contains": {
+          "city": "Paris"
+        },
+        "no_control_token_leak": true
+      }
+    },
+    {
+      "id": "chat_stream_tool_call",
+      "endpoint": "chat_stream",
+      "note": "Streaming /v1/chat/completions + tools, thinking ON: SSE arrives, reasoning deltas precede the other deltas, the assembled tool call is correct, and the stream ends with [DONE].",
+      "request": {
+        "model": "qwen4",
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris? Use the tool."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Get the current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "city": {
+                    "type": "string",
+                    "description": "The city name, e.g. Paris."
+                  }
+                },
+                "required": ["city"]
+              }
+            }
+          }
+        ],
+        "max_tokens": 144,
+        "temperature": 0,
+        "stream": true,
+        "enable_thinking": true
+      },
+      "expect": {
+        "sse_has_done": true,
+        "sse_reasoning_first": true,
+        "sse_finish_reason": "tool_calls",
+        "tool_name": "get_weather",
+        "tool_arg_contains": {
+          "city": "Paris"
+        }
+      }
+    },
+    {
+      "id": "chat_multiturn_tool_result",
+      "endpoint": "chat_buffered",
+      "note": "Multi-turn: a role:tool result round-trips and the model gives a coherent text answer. Asserts a non-empty answer, NOT finish_reason (see _readme: no EOS early-stop => \"length\").",
+      "request": {
+        "model": "qwen4",
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris? Use the tool."
+          },
+          {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "call_0",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Paris\"}"
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "call_0",
+            "content": "Sunny, 22°C."
+          },
+          {
+            "role": "user",
+            "content": "Thanks! Should I bring an umbrella?"
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Get the current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "city": {
+                    "type": "string",
+                    "description": "The city name, e.g. Paris."
+                  }
+                },
+                "required": ["city"]
+              }
+            }
+          }
+        ],
+        "max_tokens": 64,
+        "temperature": 0,
+        "enable_thinking": false
+      },
+      "expect": {
+        "content_nonempty": true,
+        "no_control_token_leak": true
+      }
+    },
+    {
+      "id": "responses_tool_call",
+      "endpoint": "responses",
+      "note": "The same tool scenario via /v1/responses (FLAT tool shape) -> a function_call output item.",
+      "request": {
+        "model": "qwen4",
+        "input": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris? Use the tool."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "name": "get_weather",
+            "description": "Get the current weather for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string",
+                  "description": "The city name, e.g. Paris."
+                }
+              },
+              "required": ["city"]
+            }
+          }
+        ],
+        "max_output_tokens": 80,
+        "temperature": 0,
+        "enable_thinking": false
+      },
+      "expect": {
+        "finish_reason": "tool_calls",
+        "tool_name": "get_weather",
+        "tool_arg_contains": {
+          "city": "Paris"
+        }
+      }
+    },
+    {
+      "id": "messages_tool_call",
+      "endpoint": "messages",
+      "note": "The same tool scenario via /v1/messages (Anthropic tool shape) -> a tool_use block.",
+      "request": {
+        "model": "qwen4",
+        "max_tokens": 80,
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris? Use the tool."
+          }
+        ],
+        "tools": [
+          {
+            "name": "get_weather",
+            "description": "Get the current weather for a city.",
+            "input_schema": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string",
+                  "description": "The city name, e.g. Paris."
+                }
+              },
+              "required": ["city"]
+            }
+          }
+        ],
+        "temperature": 0,
+        "enable_thinking": false
+      },
+      "expect": {
+        "finish_reason": "tool_use",
+        "tool_name": "get_weather",
+        "tool_arg_contains": {
+          "city": "Paris"
+        }
+      }
+    },
+    {
+      "id": "gen_chat_smoke",
+      "endpoint": "gen_chat",
+      "note": "gen --chat single-shot smoke: template-rendered, coherent (structural check only; the raw output includes think markers, so only control-token leaks are flagged). Full output is recorded for eyeballing.",
+      "prompt": "What is the capital of France?",
+      "max_tokens": 64,
+      "expect": {
+        "stdout_nonempty": true,
+        "min_alpha_chars": 20,
+        "no_control_token_leak": true
+      }
+    },
+    {
+      "id": "disconnect_resilience",
+      "endpoint": "disconnect",
+      "note": "curl --max-time 1 kills a streaming request mid-flight; the server must still answer /health afterwards. The server keeps decoding the (short) request after the client goes away — single-threaded — so /health is polled until it responds.",
+      "request": {
+        "model": "qwen4",
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris? Use the tool."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Get the current weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "city": {
+                    "type": "string",
+                    "description": "The city name, e.g. Paris."
+                  }
+                },
+                "required": ["city"]
+              }
+            }
+          }
+        ],
+        "max_tokens": 16,
+        "temperature": 0,
+        "stream": true,
+        "enable_thinking": false
+      },
+      "expect": {
+        "health_after": true,
+        "curl_rc": 28
+      }
+    }
+  ]
+}

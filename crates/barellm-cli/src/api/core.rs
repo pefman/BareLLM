@@ -501,6 +501,26 @@ pub struct GpuCtx {
     pub(crate) vram_experts: usize,
 }
 
+/// VRAM expert-cache slot count from free VRAM and per-expert cost (both
+/// MiB). Reserves headroom for the non-expert VRAM a decode needs — per-token
+/// block uploads, KV cache, activations, output head, driver context,
+/// allocator fragmentation — so a generation that fills the expert cache
+/// cannot OOM the card. A flat 1.5 GiB reserve sized the cache to fill
+/// ~12.7 GiB of a 16 GiB card and OOMed once decode routed to enough
+/// distinct experts (task-6 rig); reserve the larger of 1.5 GiB and 40% of
+/// free VRAM instead, so the headroom scales with the card. `free_mib == 0`
+/// (VRAM query failed) keeps the 320-slot whole-model workset floor.
+#[cfg(feature = "gpu")]
+fn expert_vram_slots(free_mib: usize, per_expert_mib: usize) -> usize {
+    if free_mib == 0 {
+        return 320;
+    }
+    // 40% of free VRAM (2/5), floored at 1.5 GiB for non-expert decode state.
+    let reserve_mib = (free_mib * 2 / 5).max(1536);
+    let usable = free_mib.saturating_sub(reserve_mib);
+    (usable / per_expert_mib).max(64)
+}
+
 #[cfg(feature = "gpu")]
 impl GpuCtx {
     /// Build the GPU decode context: VRAM-derived expert slot sizing (or an
@@ -519,24 +539,16 @@ impl GpuCtx {
 
         // Size the expert cache from *actual* free VRAM at startup, not a
         // hardcoded guess. Each resident expert is 12 MiB (3 × 4 MiB f32
-        // for gate/up/down). Reserve 1.5 GiB for decode buffers, KV cache,
-        // eager top weights, and allocator fragmentation; a fixed default
-        // of ~1200 OOMed at 11.3 GiB resident on the 16 GiB card.
+        // for gate/up/down). The headroom policy lives in `expert_vram_slots`.
         let vram_experts = match expert_cache {
             Some(n) => n,
             None => {
                 let per_expert_mib: usize = (expert_ffn * model.config.n_embd * 4 * 3) >> 20;
-                let reserve_mib: usize = 1536; // decode buffers + KV + fragmentation
                 let free_mib = barellm_cuda::Cuda::init()
                     .and_then(|c| c.mem_info())
                     .map(|(free, _total)| free >> 20)
                     .unwrap_or(0);
-                if free_mib == 0 {
-                    320 // whole-model workset floor on query failure
-                } else {
-                    let usable = free_mib.saturating_sub(reserve_mib);
-                    (usable / per_expert_mib).max(64)
-                }
+                expert_vram_slots(free_mib, per_expert_mib)
             }
         };
 
@@ -974,5 +986,60 @@ mod tests {
         assert_eq!(FinishReason::Stop.as_str(), "stop");
         assert_eq!(FinishReason::ToolCalls.as_str(), "tool_calls");
         assert_eq!(FinishReason::Length.as_str(), "length");
+    }
+
+    // -- expert VRAM cache sizing (task-6 OOM fix) ---------------------------
+    //
+    // The 16 GiB dev card OOMed in the task-6 rig: the old flat 1.5 GiB
+    // reserve sized the expert cache to (14538 − 1536)/12 = 1083 slots
+    // = 12.7 GiB, and with ~2.2 GiB of non-expert VRAM (block uploads, KV,
+    // activations, driver) a generation that filled the cache exceeded the
+    // ~14.2 GiB free. The fix reserves the larger of 1.5 GiB and 40% of free
+    // VRAM, so the cache can never grow past what leaves real headroom.
+
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn expert_vram_slots_leaves_40_percent_headroom_on_a_16gb_card() {
+        // 16 GiB card, ~14.2 GiB free, 12 MiB/expert. reserve = max(1536,
+        // 14538*2/5 = 5815) = 5815; usable = 8723; 8723/12 = 726 slots
+        // (~8.5 GiB), leaving ~5.7 GiB for non-expert VRAM.
+        assert_eq!(expert_vram_slots(14538, 12), 726);
+    }
+
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn expert_vram_slots_is_below_the_ooming_1083() {
+        // Regression guard: the flat 1.5 GiB reserve produced 1083 slots
+        // here and OOMed. The headroom fix must produce strictly fewer.
+        assert!(
+            expert_vram_slots(14538, 12) < 1083,
+            "cache must not grow back to the OOMing 1083-slot size"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn expert_vram_slots_scales_with_a_larger_card() {
+        // 32 GiB card, ~29.3 GiB free: reserve = max(1536, 30000*2/5 =
+        // 12000) = 12000; usable = 18000; 18000/12 = 1500 slots. The fix
+        // scales with the card rather than reserving a fixed amount.
+        assert_eq!(expert_vram_slots(30000, 12), 1500);
+    }
+
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn expert_vram_slots_zero_free_vram_keeps_workset_floor() {
+        // VRAM query failure (free == 0) → 320-slot whole-model workset
+        // floor, unchanged by the headroom fix.
+        assert_eq!(expert_vram_slots(0, 12), 320);
+    }
+
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn expert_vram_slots_reserve_floor_dominates_tiny_free_vram() {
+        // Tiny free VRAM: the 40% term (2000*2/5 = 800 MiB) is below the
+        // 1.5 GiB floor, so the floor wins. usable = 2000 − 1536 = 464;
+        // 464/12 = 38 → raised to the 64-slot minimum.
+        assert_eq!(expert_vram_slots(2000, 12), 64);
     }
 }
