@@ -2770,6 +2770,215 @@ pub fn gpu_attention_sel_dev(
     Ok(out)
 }
 
+/// NVFP4 dequant kernel source (parity with `dequantize_row_nvfp4`).
+///
+/// Structure (llama.cpp checkout `~/.unsloth/llama.cpp`, read directly;
+/// structure only — the ARITHMETIC is the CPU golden's, cited below):
+/// - `ggml/src/ggml-cuda/convert.cu:465-491` (`dequantize_block_nvfp4`):
+///   one thread block per 64-element NVFP4 block, 32 threads;
+///   `sub = tid / 8`, `j = tid % 8` (:480-481); scale decode
+///   `ggml_cuda_ue4m3_to_fp32` (software fallback
+///   `ggml/src/ggml-cuda/common.cuh:917-944`); nibble byte
+///   `qs[sub*8 + j]`; outputs `d * kvalues[q & 0x0F]` at
+///   `base + sub*16 + j` and `d * kvalues[q >> 4]` at `+8` (:486-490).
+///   Launcher geometry `<<<nb, 32>>>` (`convert.cu:501`).
+/// - Block layout (4 UE4M3 scale bytes + 32 packed nibble bytes = 36) and
+///   constants `QK_NVFP4` 64 / `QK_NVFP4_SUB` 16:
+///   `ggml/src/ggml-common.h:236-242`; the doubled E2M1 value table
+///   (`kvalues_fp4`, aliased `kvalues_mxfp4`):
+///   `ggml/src/ggml-common.h:1179-1182`.
+///
+/// Arithmetic is the VERBATIM CPU golden (`barellm-core::quant::nvfp4`,
+/// `crates/barellm-core/src/quant/nvfp4.rs` — the golden defines
+/// "bit-exact", not the math intuition):
+/// - `ue4m3_to_fp32` (:53-65) including its `pow2_f32` bit-exponent trick
+///   (:44-47) — the reference's `ldexpf` fallback is the same arithmetic;
+/// - the doubled value table (:39-41) transcribed verbatim as a switch
+///   (index 8 is +0.0 — the sign of a zero-scale product depends on it,
+///   so nothing is recomputed from the nibble);
+/// - `KVALUES_MXFP4[code] * d` (:237-238): ONE f32 multiply per element,
+///   no accumulation — no reduction order to perturb; `-fmad=false`
+///   (global compile option, [`nvrtc_compile_to_ptx`]) keeps the multiply
+///   uncontracted for callers that compose it.
+/// - Partial trailing blocks mirror the golden's block-local `count`
+///   guards (:232-248): the guard compares against the block-local count,
+///   NOT the nibble offset (the golden's own n=100 regression, :447-470).
+///   The reference launcher instead asserts `k % QK_NVFP4 == 0`
+///   (`convert.cu:499`) — this kernel mirrors the CPU golden so it is a
+///   drop-in replacement for `dequantize_row_nvfp4` at any `n`.
+///
+/// Tier 1 (bit-exact): decode + one multiply per element on identical f32
+/// operands (IEEE-754 RNE on GPU and CPU). Parity-tested on-device against
+/// the CPU golden in the tests below (gpu-gated: skips without a usable
+/// device).
+pub const NVFP4_DEQUANT_KERNEL_SRC: &str = r#"
+// Doubled E2M1 value table — verbatim transcription of the CPU golden's
+// KVALUES_MXFP4 (barellm-core nvfp4.rs:39-41; == llama.cpp
+// ggml-common.h:1179-1182 kvalues_fp4). Index 8 is +0.0 (sign lives in the
+// upper half, zero stays positive): a zero scale times a negative code is
+// -0.0, times code 8 is +0.0 — the sign of the product depends on the
+// table entry, so this is transcribed, never recomputed from the nibble.
+static __device__ __forceinline__ float kvalue_mxfp4(int q) {
+    switch (q) {
+        case 0:  return 0.0f;
+        case 1:  return 1.0f;
+        case 2:  return 2.0f;
+        case 3:  return 3.0f;
+        case 4:  return 4.0f;
+        case 5:  return 6.0f;
+        case 6:  return 8.0f;
+        case 7:  return 12.0f;
+        case 8:  return 0.0f;
+        case 9:  return -1.0f;
+        case 10: return -2.0f;
+        case 11: return -3.0f;
+        case 12: return -4.0f;
+        case 13: return -6.0f;
+        case 14: return -8.0f;
+        case 15: return -12.0f;
+        default: return 0.0f; // q is a nibble (0..=15): unreachable
+    }
+}
+
+// 2^k via bit exponent — verbatim CPU golden pow2_f32 (nvfp4.rs:44-47);
+// k in [-126, 127] (the golden's debug_assert range).
+static __device__ __forceinline__ float pow2_f32(int k) {
+    return __int_as_float((127 + k) << 23);
+}
+
+// UE4M3 byte -> f32 sub-block scale — verbatim CPU golden ue4m3_to_fp32
+// (nvfp4.rs:53-65; the llama.cpp CUDA software fallback, common.cuh:930-941,
+// is the same arithmetic via ldexpf). Codes 0x00/0x7F decode to 0.0; the
+// raw decode is multiplied by 0.5 (the reference's half-scale convention).
+static __device__ __forceinline__ float ue4m3_to_fp32(unsigned char x) {
+    if (x == 0 || x == 0x7F) {
+        return 0.0f;
+    }
+    int exp = (x >> 3) & 0x0F;
+    int man = x & 0x07;
+    float raw;
+    if (exp == 0) {
+        raw = (float) man * pow2_f32(-9);
+    } else {
+        raw = (1.0f + (float) man / 8.0f) * pow2_f32(exp - 7);
+    }
+    return raw * 0.5f;
+}
+
+extern "C" __global__ void nvfp4_dequant(
+    const unsigned char* __restrict__ bits,
+    float* __restrict__ out,
+    int n)
+{
+    // One thread block per 64-element NVFP4 block, 32 threads
+    // (convert.cu:465-491 geometry): sub = tid/8, j = tid%8.
+    const int i = blockIdx.x;
+    const long long base = (long long) i * 64; // element offset of block i
+    if (base >= n) return;
+    // Partial-trailing-block count — block-local, mirroring the CPU golden
+    // (nvfp4.rs:232): guards compare against `count` HERE, not the nibble
+    // offset (the golden's n=100 regression, nvfp4.rs:447-470).
+    long long count = (long long) n - base;
+    if (count > 64) count = 64;
+    // Block bytes: 4 UE4M3 scale bytes then 32 packed nibbles (36 total;
+    // ggml-common.h:238-241 block_nvfp4 { d[4], qs[32] }).
+    const unsigned char* src = bits + (long long) i * 36;
+    const int sub = threadIdx.x / 8;
+    const int j = threadIdx.x % 8;
+    // Sub-block scale decode (verbatim golden, ue4m3_to_fp32).
+    const float d = ue4m3_to_fp32(src[sub]);
+    // Packed nibble byte: low = element j, high = element 8+j of the
+    // sub-block (nvfp4.rs:13-15 layout).
+    const unsigned char q = src[4 + sub * 8 + j];
+    // Per-element arithmetic (verbatim golden, nvfp4.rs:237-238): table
+    // value * scale — one f32 multiply each, no accumulation.
+    const float v0 = kvalue_mxfp4(q & 0x0F) * d;
+    const float v1 = kvalue_mxfp4(q >> 4) * d;
+    // Block-local element indices (nvfp4.rs:241-248).
+    const int lo = sub * 16 + j;
+    const int hi = lo + 8;
+    if (lo < count) out[base + lo] = v0;
+    if (hi < count) out[base + hi] = v1;
+}
+"#;
+
+/// GPU nvfp4_dequant (Tier 1, bit-exact): dequantize `n` elements from
+/// packed NVFP4 blocks into f32.
+///
+/// `bits` holds the packed blocks — 36 bytes per 64-element block: 4 UE4M3
+/// sub-block scale bytes + 32 packed E2M1 nibble bytes (scales are EMBEDDED
+/// in the block; there is no separate scale buffer). Must be at least
+/// `n.div_ceil(64) * 36` bytes — exactly the CPU golden's contract
+/// (`dequantize_row_nvfp4`, nvfp4.rs:216-228).
+///
+/// `n` may be ANY length: a partial trailing block dequantizes with the
+/// golden's block-local guards (the llama.cpp reference launcher instead
+/// asserts `k % QK_NVFP4 == 0`, convert.cu:499 — this wrapper mirrors the
+/// CPU golden, so it is a drop-in replacement for `dequantize_row_nvfp4`).
+///
+/// Launch geometry is fixed by the kernel's thread mapping: one thread
+/// block per 64-element NVFP4 block, 32 threads (convert.cu:501) — hence
+/// no `block_dim` parameter (topk precedent: geometry is part of the
+/// kernel's contract). Parity-tested against
+/// `barellm_core::quant::nvfp4::dequantize_row_nvfp4` in the tests below
+/// (gpu-gated: skips without a usable device).
+pub fn gpu_nvfp4_dequant(
+    kernel: &Kernel,
+    bits: &[u8],
+    n: usize,
+    ctx: &ExecCtx,
+) -> Result<Vec<f32>, CudaError> {
+    use barellm_core::quant::nvfp4::{NVFP4_BLOCK_BYTES, NVFP4_BLOCK_ELEMS};
+    let n_blocks = n.div_ceil(NVFP4_BLOCK_ELEMS);
+    assert!(
+        bits.len() >= n_blocks * NVFP4_BLOCK_BYTES,
+        "gpu_nvfp4_dequant: bits buffer too small ({} < {})",
+        bits.len(),
+        n_blocks * NVFP4_BLOCK_BYTES
+    );
+    if n == 0 {
+        return Ok(vec![]);
+    }
+
+    // Scratch arena + pinned staging (todo #33): see gpu_rmsnorm_1pw. Only
+    // the required block prefix is staged (`bits` may be larger).
+    let nb = n_blocks * NVFP4_BLOCK_BYTES;
+    let no = n * std::mem::size_of::<f32>();
+    let dbits = ctx.scratch(nb)?;
+    let dout = ctx.scratch(no)?;
+    let mut sbits = ctx.stage(nb)?;
+    sbits.fill(&bits[..nb]);
+    ctx.h2d_async(&dbits, &sbits)?;
+
+    let mut abits: CUdeviceptr = dbits.ptr();
+    let mut aout: CUdeviceptr = dout.ptr();
+    let mut an: i32 = n as i32;
+    let arg_ptrs: [*mut std::ffi::c_void; 3] = [
+        &mut abits as *mut CUdeviceptr as *mut _,
+        &mut aout as *mut CUdeviceptr as *mut _,
+        &mut an as *mut i32 as *mut _,
+    ];
+    // One thread block per 64-element NVFP4 block, 32 threads (fixed by the
+    // kernel's sub/j mapping — convert.cu:501).
+    kernel.launch((n_blocks as u32, 1, 1), (32, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError {
+            code: last,
+            message: "cudaGetLastError after launch".into(),
+            context: "gpu_nvfp4_dequant",
+        });
+    }
+
+    // Sync D2H = the op's one host wait; drains the stream (todo #33).
+    let mut out = vec![0.0f32; n];
+    ctx.d2h_sync(&dout, &mut out)?;
+    ctx.give(dbits);
+    ctx.give(dout);
+    ctx.unstage(sbits);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2783,6 +2992,7 @@ mod tests {
     use barellm_core::ops::softmax::softmax;
     use barellm_core::ops::ssm_conv::ssm_conv_decode_step;
     use barellm_core::ops::topk::topk;
+    use barellm_core::quant::nvfp4::{dequantize_row_nvfp4, quantize_row_nvfp4, NVFP4_BLOCK_BYTES, NVFP4_BLOCK_ELEMS};
 
     /// Build the rmsnorm kernel, or skip if no GPU is available.
     ///
@@ -3923,6 +4133,62 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         let (gv, gi) = gpu_topk(&k, &eq, 5, &ctx).expect("gpu topk equal");
         assert_eq!(gi, ci.iter().map(|&i| i as i32).collect::<Vec<_>>(), "topk indices (all-equal)");
         assert_eq!(gv, cv, "topk values (all-equal)");
+    }
+
+    /// Parity (Tier 1): GPU `nvfp4_dequant` must match the CPU golden
+    /// `dequantize_row_nvfp4` bit-for-bit.
+    ///
+    /// Rows go through the CPU quantize path (`quantize_row_nvfp4`: amax/6
+    /// UE4M3 sub-block scales + strict-`<` nibble selection) from
+    /// deterministic LCG inputs — no hand-written bytes; the golden is the
+    /// CPU dequantize of the SAME packed blocks. Sizes: one block (64),
+    /// 64 blocks (4096), and the expert-row shape 512x2048 = 1,048,576
+    /// elements (16,384 blocks). Dequant is decode-only (scale decode + one
+    /// multiply per element — no accumulation), so the thread mapping cannot
+    /// perturb the bits: Tier 1 bit-exact parity is expected (and the
+    /// kernel mirrors the golden's operation order verbatim).
+    #[test]
+    fn gpu_nvfp4_dequant_matches_cpu_golden() {
+        let k = match kernel_from_src(NVFP4_DEQUANT_KERNEL_SRC, "nvfp4_dequant") {
+            Some(k) => k,
+            None => return,
+        };
+        for &(n, seed) in &[
+            (64usize, 0x4e56_4650_0000_0001u64),
+            (4096, 0x4e56_4650_0000_0002),
+            (512 * 2048, 0x4e56_4650_0000_0003),
+        ] {
+            let x = lcg_range(n, 4.0, seed);
+            let mut bits = vec![0u8; n.div_ceil(NVFP4_BLOCK_ELEMS) * NVFP4_BLOCK_BYTES];
+            assert_eq!(quantize_row_nvfp4(&mut bits, &x), n / NVFP4_BLOCK_ELEMS);
+            let mut cpu = vec![0.0f32; n];
+            dequantize_row_nvfp4(&mut cpu, &bits, n);
+            let gpu = gpu_nvfp4_dequant(&k, &bits, n, &test_ctx()).expect("gpu nvfp4_dequant");
+            assert_bit_exact(&gpu, &cpu, "nvfp4_dequant");
+        }
+    }
+
+    /// Parity (Tier 1): partial trailing block — n = 100 (not a multiple of
+    /// 64). The CPU golden's contract dequantizes a partial last block with
+    /// block-local guards (nvfp4.rs:232-248); the GPU wrapper mirrors that
+    /// contract, and the three sizes above are all multiples of 64, so this
+    /// case keeps the guard path from being untested code. Mirrors the CPU
+    /// golden's own n=100 regression fixture (nvfp4.rs:447-470): the second
+    /// block stays zeroed.
+    #[test]
+    fn gpu_nvfp4_dequant_partial_block_matches_cpu_golden() {
+        let k = match kernel_from_src(NVFP4_DEQUANT_KERNEL_SRC, "nvfp4_dequant") {
+            Some(k) => k,
+            None => return,
+        };
+        let n = 100usize;
+        let x = lcg_range(n, 4.0, 0x4e56_4650_0000_0004);
+        let mut bits = vec![0u8; 2 * NVFP4_BLOCK_BYTES];
+        assert_eq!(quantize_row_nvfp4(&mut bits, &x), 1);
+        let mut cpu = vec![0.0f32; n];
+        dequantize_row_nvfp4(&mut cpu, &bits, n);
+        let gpu = gpu_nvfp4_dequant(&k, &bits, n, &test_ctx()).expect("gpu nvfp4_dequant partial");
+        assert_bit_exact(&gpu, &cpu, "nvfp4_dequant partial");
     }
 
     /// Diagnostic (not a parity gate): does the GPU's `expf`/`logf`/`sqrtf`
