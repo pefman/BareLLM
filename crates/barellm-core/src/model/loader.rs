@@ -237,9 +237,13 @@ pub struct ModelConfig {
     /// GDN layers, `false` at the 11 full-attention layers (incl. block 40).
     /// Cross-checked against [`ModelConfig::layer_is_linear`].
     pub recurrent_layers: Vec<bool>,
-    /// `qwen4exp.attention.compress_ratios` — 41 entries; value 4 at the 11
-    /// non-recurrent indices (others untraced — length-checked only, plan §11
-    /// open flag).
+    /// `qwen4exp.attention.compress_ratios` — one entry per block
+    /// (`block_count`: 40 for trunk-only `.barellm`, 41 incl. the MTP block
+    /// in GGUF). Value: `indexer_compress_ratio` (4) at full-attention
+    /// indices, 0 at recurrent/GDN indices (qwen4exp.py:95-101). The engine
+    /// agrees: `graph.rs` `qsa_block` errors on ratio 0 (and its comment
+    /// names index 0 as a ratio-0 GDN layer); `budget.rs` reads only
+    /// full-attention indices.
     pub compress_ratios: Vec<u64>,
 }
 

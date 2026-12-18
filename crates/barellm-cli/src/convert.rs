@@ -408,25 +408,40 @@ fn extract_config_kv(config: &serde_json::Value) -> Result<serde_json::Value, St
         .ok_or("missing text_config.moe_intermediate_size")?;
     let n_ff_shared = text.get("shared_expert_intermediate_size").and_then(|v| v.as_u64())
         .unwrap_or(n_ff_expert);
+    // GDN/indexer geometry keys. The reference converter reads all of these
+    // with hard `hparams[]` lookups (qwen.py:407-411, qwen4exp.py:92-95);
+    // a missing key fails loudly here instead of hiding behind a fallback
+    // default — the todo #51 bug class (wrong/absent key + silent default).
     let ssm_conv_kernel = text.get("linear_conv_kernel_dim").and_then(|v| v.as_u64())
-        .unwrap_or(4);
-    let ssm_state = 128; // Hardcoded per Qwen4 spec
+        .ok_or("missing text_config.linear_conv_kernel_dim")?;
+    // ssm.state_size ← linear_key_head_dim (qwen.py:408); was hardcoded 128.
+    let ssm_state = text.get("linear_key_head_dim").and_then(|v| v.as_u64())
+        .ok_or("missing text_config.linear_key_head_dim")?;
     let ssm_groups = text.get("linear_num_key_heads").and_then(|v| v.as_u64())
-        .unwrap_or(16);
-    let ssm_dt_rank = text.get("ssm_dt_rank").and_then(|v| v.as_u64())
-        .unwrap_or(32);
+        .ok_or("missing text_config.linear_num_key_heads")?;
+    // ssm.time_step_rank ← linear_num_value_heads (qwen.py:410); the old
+    // code read a nonexistent `ssm_dt_rank` key with fallback 32 — the
+    // right value by coincidence, wrong by key.
+    let ssm_dt_rank = text.get("linear_num_value_heads").and_then(|v| v.as_u64())
+        .ok_or("missing text_config.linear_num_value_heads")?;
     let interval = text.get("full_attention_interval").and_then(|v| v.as_u64())
         .ok_or("missing text_config.full_attention_interval")?;
     let indexer_heads = text.get("indexer_n_heads").and_then(|v| v.as_u64())
-        .unwrap_or(4);
+        .ok_or("missing text_config.indexer_n_heads")?;
     let indexer_key_dim = text.get("indexer_head_dim").and_then(|v| v.as_u64())
-        .unwrap_or(128);
+        .ok_or("missing text_config.indexer_head_dim")?;
     let indexer_top_k = text.get("indexer_budget").and_then(|v| v.as_u64())
-        .unwrap_or(2048);
+        .ok_or("missing text_config.indexer_budget")?;
     
     // Extract layer_types to build recurrent_layers boolean array.
     let layer_types = text.get("layer_types").and_then(|v| v.as_array())
         .ok_or("missing text_config.layer_types")?;
+    if layer_types.len() != num_layers as usize {
+        return Err(format!(
+            "text_config.layer_types has {} entries, expected num_hidden_layers={num_layers}",
+            layer_types.len()
+        ));
+    }
     let recurrent_layers: Vec<bool> = layer_types
         .iter()
         .map(|v| v.as_str() == Some("linear_attention"))
@@ -485,15 +500,33 @@ fn extract_config_kv(config: &serde_json::Value) -> Result<serde_json::Value, St
     
     // Use actual mrope_section from config.
     kv.insert("qwen4exp.rope.dimension_sections".to_string(), serde_json::json!(dimension_sections));
-    kv.insert("qwen4exp.attention.compress_ratios".to_string(), serde_json::json!(vec![4u64; num_layers as usize]));
+    // compress_ratios: `indexer_compress_ratio` (qwen4exp.py:95) at
+    // full_attention layers, 0 at linear_attention (qwen4exp.py:98-101).
+    // The engine agrees: graph.rs `qsa_block` errors on ratio 0 and its
+    // comment states index 0 (a GDN layer) carries ratio 0; budget.rs only
+    // reads full-attention indices. The MTP tail (`block_count -
+    // num_layers`) is empty here: nextn_predict_layers = 0 and
+    // block_count == num_hidden_layers. Was `vec![4; n]` — right values at
+    // the indices the engine reads, wrong at every GDN index.
+    let compress_ratio = text.get("indexer_compress_ratio").and_then(|v| v.as_u64())
+        .ok_or("missing text_config.indexer_compress_ratio")?;
+    let compress_ratios: Vec<u64> = recurrent_layers
+        .iter()
+        .map(|&linear| if linear { 0 } else { compress_ratio })
+        .collect();
+    kv.insert("qwen4exp.attention.compress_ratios".to_string(), serde_json::json!(compress_ratios));
     
     // ---- PLE config keys (needed by PleConfig::from_kv) ----
     let ngram_size = text.get("ngram_size").and_then(|v| v.as_u64())
         .ok_or("missing text_config.ngram_size")?;
     let heads_per_ngram = text.get("heads_per_ngram").and_then(|v| v.as_u64())
         .ok_or("missing text_config.heads_per_ngram")?;
-    let ple_conv_kernel = text.get("linear_conv_kernel_dim").and_then(|v| v.as_u64())
-        .ok_or("missing text_config.linear_conv_kernel_dim")?;
+    // PLE conv kernel ← `ple_conv_kernel_size` (qwen4exp.py:112), NOT
+    // `linear_conv_kernel_dim` (the GDN conv1d's key, qwen.py:407) — both
+    // are 4 in this checkpoint, so the wrong key was invisible (todo #51
+    // bug class).
+    let ple_conv_kernel = text.get("ple_conv_kernel_size").and_then(|v| v.as_u64())
+        .ok_or("missing text_config.ple_conv_kernel_size")?;
     // PLE hash cascade cutoff: `text_config.eos_token_id` — 248044 for
     // Qwen4-35B-A3B. NOT the top-level `image_token_id` (248056, its own
     // key below): HF's NGramEmbedding pads and resets its n-gram window at
@@ -537,9 +570,12 @@ fn extract_config_kv(config: &serde_json::Value) -> Result<serde_json::Value, St
     kv.insert("qwen4exp.ple.image_token_id".to_string(), serde_json::json!(image_token));
     kv.insert("qwen4exp.embedding_length_per_layer_input".to_string(), serde_json::json!(embed_per_layer));
     
-    // PLE ssm_inner: linear_value_head_dim * linear_num_value_heads.
-    let ssm_inner = text.get("linear_num_value_heads").and_then(|v| v.as_u64())
-        .unwrap_or(32) * text.get("linear_value_head_dim").and_then(|v| v.as_u64()).unwrap_or(128);
+    // ssm.inner_size = linear_value_head_dim × linear_num_value_heads
+    // (qwen.py:411); `ssm_dt_rank` above already holds
+    // linear_num_value_heads. Hard lookups, no fallbacks.
+    let value_head_dim = text.get("linear_value_head_dim").and_then(|v| v.as_u64())
+        .ok_or("missing text_config.linear_value_head_dim")?;
+    let ssm_inner = value_head_dim * ssm_dt_rank;
     kv.insert("qwen4exp.ssm.inner_size".to_string(), serde_json::json!(ssm_inner));
     
     Ok(serde_json::Value::Object(kv))
@@ -2058,7 +2094,7 @@ mod tests {
         let config = serde_json::json!({
             "image_token_id": 248056,
             "text_config": {
-                "num_hidden_layers": 40,
+                "num_hidden_layers": 4,
                 "num_experts": 256,
                 "num_experts_per_tok": 8,
                 "hidden_size": 2048,
@@ -2077,6 +2113,15 @@ mod tests {
                 "ngram_size": 3,
                 "heads_per_ngram": 8,
                 "linear_conv_kernel_dim": 4,
+                "ple_conv_kernel_size": 4,
+                "linear_key_head_dim": 128,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "linear_value_head_dim": 128,
+                "indexer_n_heads": 4,
+                "indexer_head_dim": 128,
+                "indexer_budget": 2048,
+                "indexer_compress_ratio": 4,
                 "eos_token_id": 248044,
                 "ple_layer_ids": [2],
             }
@@ -2110,7 +2155,7 @@ mod tests {
         let mut config = serde_json::json!({
             "image_token_id": 248056,
             "text_config": {
-                "num_hidden_layers": 40,
+                "num_hidden_layers": 1,
                 "num_experts": 256,
                 "num_experts_per_tok": 8,
                 "hidden_size": 2048,
@@ -2126,6 +2171,15 @@ mod tests {
                 "ngram_size": 3,
                 "heads_per_ngram": 8,
                 "linear_conv_kernel_dim": 4,
+                "ple_conv_kernel_size": 4,
+                "linear_key_head_dim": 128,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "linear_value_head_dim": 128,
+                "indexer_n_heads": 4,
+                "indexer_head_dim": 128,
+                "indexer_budget": 2048,
+                "indexer_compress_ratio": 4,
                 "eos_token_id": [248044, 248046],
                 "ple_layer_ids": [2],
             }
@@ -2141,6 +2195,161 @@ mod tests {
             .unwrap().remove("eos_token_id");
         let err = extract_config_kv(&config).unwrap_err();
         assert!(err.contains("eos_token_id"), "error names the missing key: {err}");
+    }
+
+    /// Same bug class as todo #51: KV values read from the WRONG config key
+    /// (or hardcoded / silently defaulted) happen to equal the real
+    /// checkpoint's values, so nothing breaks today — a config rename or a
+    /// second checkpoint would silently corrupt the metadata. Each value
+    /// below is deliberately DISTINCT from what the wrong key/hardcode/
+    /// fallback would produce, so the asserts pin key selection:
+    ///
+    /// - `ple.conv_kernel` ← `ple_conv_kernel_size` (qwen4exp.py:112), not
+    ///   `linear_conv_kernel_dim` (the GDN conv's key, qwen.py:407): 6 ≠ 4.
+    /// - `ssm.state_size` ← `linear_key_head_dim` (qwen.py:408), not the
+    ///   hardcoded 128: 96 ≠ 128.
+    /// - `ssm.time_step_rank` ← `linear_num_value_heads` (qwen.py:410), not
+    ///   the nonexistent `ssm_dt_rank` key with fallback 32: 8 ≠ 32.
+    /// - `ssm.group_count` ← `linear_num_key_heads` (qwen.py:409): 4 ≠ 16.
+    /// - `ssm.inner_size` = `linear_value_head_dim × linear_num_value_heads`
+    ///   (qwen.py:411): 64 × 8 = 512.
+    /// - `attention.compress_ratios` ← `indexer_compress_ratio` at
+    ///   `full_attention` indices, 0 at `linear_attention` (qwen4exp.py:95-
+    ///   101) — the engine's own contract agrees (graph.rs: "index 0 is a
+    ///   GDN layer with ratio 0"; loader.rs `compress_ratios` doc):
+    ///   [0, 0, 0, 4], not vec![4; n].
+    /// - indexer `head_count`/`key_length`/`top_k` ← `indexer_n_heads`/
+    ///   `indexer_head_dim`/`indexer_budget` (qwen4exp.py:92-94): 2/64/1024.
+    #[test]
+    fn test_extract_config_kv_key_selection_fidelity() {
+        let config = serde_json::json!({
+            "image_token_id": 248056,
+            "text_config": {
+                "num_hidden_layers": 4,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "hidden_size": 2048,
+                "hc_count": 4,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "max_position_embeddings": 1048576,
+                "rope_parameters": {"rope_theta": 10000000.0_f64, "mrope_section": [11, 11, 10]},
+                "moe_intermediate_size": 512,
+                "layer_types": [
+                    "linear_attention", "linear_attention",
+                    "linear_attention", "full_attention"
+                ],
+                "full_attention_interval": 4,
+                "ngram_size": 3,
+                "heads_per_ngram": 8,
+                "linear_conv_kernel_dim": 4,
+                "ple_conv_kernel_size": 6,
+                "linear_key_head_dim": 96,
+                "linear_num_key_heads": 4,
+                "linear_num_value_heads": 8,
+                "linear_value_head_dim": 64,
+                "indexer_n_heads": 2,
+                "indexer_head_dim": 64,
+                "indexer_budget": 1024,
+                "indexer_compress_ratio": 4,
+                "eos_token_id": 248044,
+                "ple_layer_ids": [2],
+            }
+        });
+        let kv = extract_config_kv(&config).expect("extract_config_kv failed");
+        let u = |k: &str| kv.get(k).and_then(|v| v.as_u64());
+        assert_eq!(u("qwen4exp.ple.conv_kernel"), Some(6),
+            "ple.conv_kernel reads ple_conv_kernel_size, not linear_conv_kernel_dim");
+        assert_eq!(u("qwen4exp.ssm.conv_kernel"), Some(4),
+            "ssm.conv_kernel keeps linear_conv_kernel_dim (qwen.py:407)");
+        assert_eq!(u("qwen4exp.ssm.state_size"), Some(96),
+            "ssm.state_size reads linear_key_head_dim (qwen.py:408)");
+        assert_eq!(u("qwen4exp.ssm.time_step_rank"), Some(8),
+            "ssm.time_step_rank reads linear_num_value_heads (qwen.py:410)");
+        assert_eq!(u("qwen4exp.ssm.group_count"), Some(4),
+            "ssm.group_count reads linear_num_key_heads (qwen.py:409)");
+        assert_eq!(u("qwen4exp.ssm.inner_size"), Some(512),
+            "ssm.inner_size = linear_value_head_dim × linear_num_value_heads (qwen.py:411)");
+        assert_eq!(
+            kv.get("qwen4exp.attention.compress_ratios")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().map(|x| x.as_u64()).collect::<Vec<_>>()),
+            Some(vec![Some(0), Some(0), Some(0), Some(4)]),
+            "compress_ratios: ratio at full_attention, 0 at linear_attention (qwen4exp.py:95-101)"
+        );
+        assert_eq!(u("qwen4exp.attention.indexer.head_count"), Some(2));
+        assert_eq!(u("qwen4exp.attention.indexer.key_length"), Some(64));
+        assert_eq!(u("qwen4exp.attention.indexer.top_k"), Some(1024));
+        assert_eq!(
+            kv.get("qwen4exp.attention.recurrent_layers")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().map(|x| x.as_bool()).collect::<Vec<_>>()),
+            Some(vec![Some(true), Some(true), Some(true), Some(false)]),
+        );
+    }
+
+    /// A missing key must fail loudly with the key named — the silent
+    /// `unwrap_or(default)` pattern is how todo #51's wrong-key read hid
+    /// (and how a renamed upstream key would hide again). Also pins the
+    /// `layer_types` length cross-check against `num_hidden_layers` (the
+    /// compress-ratio rule indexes layer_types per layer).
+    #[test]
+    fn test_extract_config_kv_missing_keys_error_loudly() {
+        let base = serde_json::json!({
+            "image_token_id": 248056,
+            "text_config": {
+                "num_hidden_layers": 4,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "hidden_size": 2048,
+                "hc_count": 4,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "max_position_embeddings": 1048576,
+                "rope_parameters": {"rope_theta": 10000000.0_f64, "mrope_section": [11, 11, 10]},
+                "moe_intermediate_size": 512,
+                "layer_types": [
+                    "linear_attention", "linear_attention",
+                    "linear_attention", "full_attention"
+                ],
+                "full_attention_interval": 4,
+                "ngram_size": 3,
+                "heads_per_ngram": 8,
+                "linear_conv_kernel_dim": 4,
+                "ple_conv_kernel_size": 4,
+                "linear_key_head_dim": 128,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "linear_value_head_dim": 128,
+                "indexer_n_heads": 4,
+                "indexer_head_dim": 128,
+                "indexer_budget": 2048,
+                "indexer_compress_ratio": 4,
+                "eos_token_id": 248044,
+                "ple_layer_ids": [2],
+            }
+        });
+        // Sanity: the base itself extracts.
+        extract_config_kv(&base).expect("base fixture must extract");
+        for key in [
+            "ple_conv_kernel_size",
+            "linear_key_head_dim",
+            "linear_num_value_heads",
+            "indexer_compress_ratio",
+        ] {
+            let mut config = base.clone();
+            config["text_config"].as_object_mut().unwrap().remove(key);
+            let err = extract_config_kv(&config).unwrap_err();
+            assert!(err.contains(key), "missing {key} must error naming it, got: {err}");
+        }
+        // layer_types length must match num_hidden_layers.
+        let mut config = base.clone();
+        config["text_config"]["layer_types"] =
+            serde_json::json!(["linear_attention", "linear_attention"]);
+        let err = extract_config_kv(&config).unwrap_err();
+        assert!(err.contains("layer_types"), "length mismatch must error: {err}");
     }
 
     #[test]
