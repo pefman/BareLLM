@@ -536,6 +536,56 @@ fn fold_a_log(raw: &[f32]) -> Vec<f32> {
     raw.iter().map(|&v| -v.exp()).collect()
 }
 
+/// Reorder V-head blocks from HF's grouped order to llama.cpp's tiled order
+/// along a consecutive block axis. `src` holds `num_v_heads = num_k_heads * r`
+/// blocks of `block_elems` consecutive elements; destination block `p`
+/// receives source block `(p % K) * r + (p / K)`.
+///
+/// Reference: qwen.py `_reorder_v_heads` (:536-560) — the torch chain
+/// `reshape(K, r, D).permute(1, 0, 2).reshape(-1)`. Grouped order: k-head `k`
+/// owns v-heads `[k*r, (k+1)*r)` (:490); tiled order puts k-head `p % K` at
+/// position `p` — the pairing every GDN kernel consumes (gdn.rs:78-79 ←
+/// ops.cpp:11357). `.barellm` stores HF grouped order (convert.rs concatenates
+/// the raw HF tensors); the GGUF converter reorders at conversion time, so the
+/// `.barellm` path reorders HERE at load. `r == 1` (K == num_v_heads) is the
+/// identity. Golden: /tmp/opencode/reorder_golden.py (2026-12-18).
+fn reorder_v_head_blocks(src: &[f32], num_k_heads: usize, block_elems: usize) -> Vec<f32> {
+    let mut out = vec![0.0; src.len()];
+    reorder_v_head_blocks_into(src, &mut out, num_k_heads, block_elems);
+    out
+}
+
+/// In-place-source variant: `dst` must not alias `src` (block copies assume
+/// disjoint buffers).
+fn reorder_v_head_blocks_into(
+    src: &[f32],
+    dst: &mut [f32],
+    num_k_heads: usize,
+    block_elems: usize,
+) {
+    assert_eq!(
+        src.len(),
+        dst.len(),
+        "reorder_v_head_blocks: src/dst length mismatch"
+    );
+    assert!(
+        block_elems > 0 && src.len() % block_elems == 0,
+        "reorder_v_head_blocks: len {} not a multiple of block {block_elems}",
+        src.len()
+    );
+    let n_blocks = src.len() / block_elems;
+    assert!(
+        num_k_heads > 0 && n_blocks % num_k_heads == 0,
+        "reorder_v_head_blocks: {n_blocks} blocks not divisible by K {num_k_heads}"
+    );
+    let r = n_blocks / num_k_heads;
+    for p in 0..n_blocks {
+        let b = (p % num_k_heads) * r + p / num_k_heads;
+        dst[p * block_elems..(p + 1) * block_elems]
+            .copy_from_slice(&src[b * block_elems..(b + 1) * block_elems]);
+    }
+}
+
 impl BarellmLoadedModel {
     /// Get tensor offset map for expert provider (tensor name → file offset).
     pub fn tensor_offsets(&self) -> HashMap<String, u64> {
@@ -702,17 +752,90 @@ impl BarellmLoadedModel {
         };
 
         if is_linear {
-            blk.attn_qkv_gate = Some(self.read_slot(bid, plan, slot::ATTN_QKV_GATE)?);
-            blk.ssm_conv1d = Some(self.read_slot(bid, plan, slot::SSM_CONV1D)?);
+            // todo #50: `.barellm` stores HF's GROUPED V-head order (convert.rs
+            // byte-concatenates the raw HF tensors), but every consumer pairs
+            // v-head `h` with k-head `h % K` — TILED order (gdn.rs:78-79 ←
+            // ops.cpp:11357). The reference GGUF converter reorders at
+            // conversion (qwen.py:661-715); this path reorders at load.
+            // Region layouts (K = ssm_groups 16, D = ssm_state 128,
+            // num_v = ssm_dt_rank 32):
+            //   attn_qkv_gate rows [q(K·D) | k(K·D) | v(num_v·D) | z(num_v·D)]
+            //     — reorder the v and z row bands, q/k pass through;
+            //   ssm_conv1d channels [qk(2·K·D) | v(num_v·D)], tap-fastest —
+            //     reorder the v channel band;
+            //   ssm_a / ssm_dt_bias [num_v] — full 1-element-block reorder
+            //     (ssm_a: reorder THEN fold, the reference order — qwen.py
+            //     :688-695 reorders, super() folds at :425-426);
+            //   ssm_out [ne, num_v·D] — reorder COLUMNS per row;
+            //   ssm_beta_alpha rows [beta(num_v) | alpha(num_v)] — both halves.
+            // ssm_norm is the head-SHARED gamma ([D]) — no head axis, no
+            // reorder (graph.rs:616-631 applies it per v-head as-is).
+            let k_heads = self.config.ssm_groups;
+            let head = self.config.ssm_state;
+            let num_v = self.config.ssm_dt_rank;
+            let ne = self.config.n_embd;
+
+            // attn_qkv_gate: reorder v rows + z rows.
+            let mut qkv_gate = self.read_slot(bid, plan, slot::ATTN_QKV_GATE)?;
+            let qk_elems = 2 * k_heads * head * ne;
+            let v_elems = num_v * head * ne;
+            let row_blk = head * ne;
+            let v =
+                reorder_v_head_blocks(&qkv_gate[qk_elems..qk_elems + v_elems], k_heads, row_blk);
+            qkv_gate[qk_elems..qk_elems + v_elems].copy_from_slice(&v);
+            let z = reorder_v_head_blocks(&qkv_gate[qk_elems + v_elems..], k_heads, row_blk);
+            qkv_gate[qk_elems + v_elems..].copy_from_slice(&z);
+            blk.attn_qkv_gate = Some(qkv_gate);
+
+            // ssm_conv1d: reorder v channels (128-channel blocks of
+            // 128*kernel tap-fastest elements).
+            let mut conv = self.read_slot(bid, plan, slot::SSM_CONV1D)?;
+            let kernel = self.config.ssm_conv_kernel;
+            let qk_ch_elems = 2 * k_heads * head * kernel;
+            let ch_blk = head * kernel;
+            let cv = reorder_v_head_blocks(&conv[qk_ch_elems..], k_heads, ch_blk);
+            conv[qk_ch_elems..].copy_from_slice(&cv);
+            blk.ssm_conv1d = Some(conv);
+
             // .barellm stores raw HF A_log (convert.rs applies no fold);
             // fold −exp at load (qwen.py:426-427; qwen4exp.cpp:1141 consumes
-            // the folded value as-is). GGUF shards ship pre-folded — that
-            // path reads as-is (barellm-gguf loader.rs).
-            blk.ssm_a = Some(fold_a_log(&self.read_slot(bid, plan, slot::SSM_A)?));
-            blk.ssm_dt_bias = Some(self.read_slot(bid, plan, slot::SSM_DT_BIAS)?);
+            // the folded value as-is). GGUF shards ship pre-folded AND
+            // pre-reordered — that path reads as-is (barellm-gguf loader.rs).
+            blk.ssm_a = Some(fold_a_log(&reorder_v_head_blocks(
+                &self.read_slot(bid, plan, slot::SSM_A)?,
+                k_heads,
+                1,
+            )));
+            blk.ssm_dt_bias = Some(reorder_v_head_blocks(
+                &self.read_slot(bid, plan, slot::SSM_DT_BIAS)?,
+                k_heads,
+                1,
+            ));
             blk.ssm_norm = Some(self.read_slot(bid, plan, slot::SSM_NORM)?);
-            blk.ssm_out = Some(self.read_slot(bid, plan, slot::SSM_OUT)?);
-            blk.ssm_beta_alpha = Some(self.read_slot(bid, plan, slot::SSM_BETA_ALPHA)?);
+
+            // ssm_out [ne, num_v·D]: reorder columns (128-col blocks) per row.
+            let out_raw = self.read_slot(bid, plan, slot::SSM_OUT)?;
+            let row_w = num_v * head;
+            let mut ssm_out = vec![0.0; out_raw.len()];
+            for r in 0..ne {
+                reorder_v_head_blocks_into(
+                    &out_raw[r * row_w..(r + 1) * row_w],
+                    &mut ssm_out[r * row_w..(r + 1) * row_w],
+                    k_heads,
+                    head,
+                );
+            }
+            blk.ssm_out = Some(ssm_out);
+
+            // ssm_beta_alpha: beta (rows 0..num_v) and alpha (rows
+            // num_v..2·num_v) each reorder in 1-row (ne-elem) blocks.
+            let mut ba = self.read_slot(bid, plan, slot::SSM_BETA_ALPHA)?;
+            let half = num_v * ne;
+            let beta = reorder_v_head_blocks(&ba[..half], k_heads, ne);
+            ba[..half].copy_from_slice(&beta);
+            let alpha = reorder_v_head_blocks(&ba[half..], k_heads, ne);
+            ba[half..].copy_from_slice(&alpha);
+            blk.ssm_beta_alpha = Some(ba);
         }
 
         if is_full_attn {
@@ -1833,6 +1956,368 @@ mod tests {
         assert!(got.iter().all(|&v| v < 0.0));
         let m = fold_a_log(&[-5.0, 0.0, 5.0]);
         assert!(m[0] > m[1] && m[1] > m[2], "fold must be monotone: {m:?}");
+    }
+
+    // -- todo #50: grouped→tiled V-head reorder -----------------------------
+    //
+    // `.barellm` stores the GDN weights in HF's GROUPED V-head order
+    // (convert.rs byte-concatenates `in_proj_qkv`/`in_proj_z` raw), but every
+    // consumer pairs v-head `h` with k-head `h % num_k_heads` — TILED order
+    // (gdn.rs:78-79, verbatim ops.cpp:11357). The reference GGUF converter
+    // reorders grouped→tiled at conversion (qwen.py `_reorder_v_heads`
+    // :536-560; region list :661-715), so the GGUF path is consistent — the
+    // `.barellm` path must reorder at LOAD (this file), mirroring fold_a_log.
+    //
+    // Goldens: independent Python port of the torch chain
+    // `reshape(K, r, D).permute(1, 0, 2).reshape(-1)` (/tmp/opencode/
+    // reorder_golden.py, run 2026-12-18 — AGENTS.md cross-check rule; never
+    // hand-written). Docstring anchor (qwen.py:490-493): grouped
+    // [G0_v0, G0_v1, G1_v0, G1_v1] → tiled [G0_v0, G1_v0, G0_v1, G1_v1].
+
+    /// Scaled synthetic GDN geometry for the wiring test. `attn_qkv_gate`
+    /// (12288×ne) and `ssm_conv1d` (8192×kernel) are hardcoded in
+    /// `BlockWeights::validate`, so the head geometry stays REAL; only the
+    /// row width (n_embd) shrinks.
+    mod lg {
+        pub const NE: usize = 16; // n_embd
+        pub const HC: usize = 2;
+        pub const LR: usize = 4;
+        pub const DIM: usize = NE * HC;
+        pub const N_EXPERTS: usize = 4;
+        pub const N_FF: usize = 8;
+        pub const VOCAB: usize = 32;
+        pub const K_HEADS: usize = 16; // ssm_groups
+        pub const NUM_V: usize = 32; // ssm_dt_rank
+        pub const HEAD: usize = 128; // ssm_state
+        pub const V_DIM: usize = 4096; // ssm_inner
+        pub const KERNEL: usize = 4;
+    }
+
+    fn lg_cfg() -> ModelConfig {
+        ModelConfig {
+            block_count: 1,
+            trunk_layers: 1,
+            nextn_predict_layers: 0,
+            context_length: 1024,
+            n_embd: lg::NE,
+            n_head: 4,
+            n_head_kv: 1,
+            key_length: 128,
+            value_length: 128,
+            rope_dim: 64,
+            rope_sections: [11, 11, 10],
+            theta: 1e7,
+            rms_eps: 1e-6,
+            n_experts: lg::N_EXPERTS,
+            top_k: 2,
+            n_ff_expert: lg::N_FF,
+            n_ff_shared: lg::N_FF,
+            ssm_conv_kernel: lg::KERNEL,
+            ssm_state: lg::HEAD,
+            ssm_groups: lg::K_HEADS,
+            ssm_dt_rank: lg::NUM_V,
+            ssm_inner: lg::V_DIM,
+            full_attention_interval: 4, // (0+1) % 4 != 0 → blk.0 is linear
+            hc_count: lg::HC,
+            hc_lowrank: lg::LR,
+            indexer_heads: 2,
+            indexer_key_dim: 64,
+            indexer_top_k: 64,
+            recurrent_layers: vec![true],
+            compress_ratios: vec![0],
+        }
+    }
+
+    /// Position-tagged pattern: element `i` = `i as f32`. Exact in f32 for
+    /// every tensor here (< 2^24 elements) and globally distinct, so any
+    /// mis-wired region/stride is visible as a value mismatch.
+    fn lg_idx(n: usize) -> Vec<f32> {
+        (0..n).map(|i| i as f32).collect()
+    }
+
+    /// Small-magnitude patterns for the tensors that meet `exp` (the fold
+    /// overflows on large inputs) — distinct per position, exact f32.
+    fn lg_a_pattern() -> Vec<f32> {
+        (0..lg::NUM_V).map(|i| i as f32 * 0.125 - 2.0).collect()
+    }
+    fn lg_dt_pattern() -> Vec<f32> {
+        (0..lg::NUM_V).map(|i| i as f32 * 0.25 - 4.0).collect()
+    }
+
+    /// Write the synthetic GDN `.barellm`: one linear trunk block (real head
+    /// geometry, ne=16) + top weights. Streaming load needs no expert
+    /// tensors. Names follow the plan table exactly (`ssm_a` / `ssm_dt.bias`
+    /// carry no `.weight` — convert.rs name map).
+    fn lg_write_file(path: &Path) {
+        let mut w = barellm_container::BarellmWriter::new(
+            "t",
+            "Qwen4Exp",
+            "t50-gdn-reorder",
+            "MIT",
+        );
+        let ne = lg::NE;
+        let dim = lg::DIM;
+        // Common slots.
+        w.add_tensor_auto("blk.0.hc_attn_norm.weight", vec![dim], "F32", lp_f32_bytes(&lg_idx(dim)));
+        w.add_tensor_auto("blk.0.hc_ffn_norm.weight", vec![dim], "F32", lp_f32_bytes(&lg_idx(dim)));
+        w.add_tensor_auto("blk.0.hc_attn_up.weight", vec![dim * lg::LR], "F32", lp_f32_bytes(&lg_idx(dim * lg::LR)));
+        w.add_tensor_auto("blk.0.hc_ffn_up.weight", vec![dim * lg::LR], "F32", lp_f32_bytes(&lg_idx(dim * lg::LR)));
+        w.add_tensor_auto("blk.0.hc_attn_down_inject.weight", vec![(lg::LR + lg::HC) * dim], "F32", lp_f32_bytes(&lg_idx((lg::LR + lg::HC) * dim)));
+        w.add_tensor_auto("blk.0.hc_ffn_down_inject.weight", vec![(lg::LR + lg::HC) * dim], "F32", lp_f32_bytes(&lg_idx((lg::LR + lg::HC) * dim)));
+        w.add_tensor_auto("blk.0.ffn_gate_inp.weight", vec![lg::N_EXPERTS * ne], "F32", lp_f32_bytes(&lg_idx(lg::N_EXPERTS * ne)));
+        w.add_tensor_auto("blk.0.ffn_gate_inp_shexp.weight", vec![ne], "F32", lp_f32_bytes(&lg_idx(ne)));
+        w.add_tensor_auto("blk.0.ffn_gate_shexp.weight", vec![lg::N_FF * ne], "F32", lp_f32_bytes(&lg_idx(lg::N_FF * ne)));
+        w.add_tensor_auto("blk.0.ffn_up_shexp.weight", vec![lg::N_FF * ne], "F32", lp_f32_bytes(&lg_idx(lg::N_FF * ne)));
+        w.add_tensor_auto("blk.0.ffn_down_shexp.weight", vec![ne * lg::N_FF], "F32", lp_f32_bytes(&lg_idx(ne * lg::N_FF)));
+        // GDN family (HF grouped order — what convert.rs stores raw).
+        let qkv_rows = 2 * lg::K_HEADS * lg::HEAD + 2 * lg::NUM_V * lg::HEAD; // 12288
+        w.add_tensor_auto("blk.0.attn_qkv_gate.weight", vec![qkv_rows * ne], "F32", lp_f32_bytes(&lg_idx(qkv_rows * ne)));
+        let conv_ch = 2 * lg::K_HEADS * lg::HEAD + lg::NUM_V * lg::HEAD; // 8192
+        w.add_tensor_auto("blk.0.ssm_conv1d.weight", vec![conv_ch * lg::KERNEL], "F32", lp_f32_bytes(&lg_idx(conv_ch * lg::KERNEL)));
+        w.add_tensor_auto("blk.0.ssm_a", vec![lg::NUM_V], "F32", lp_f32_bytes(&lg_a_pattern()));
+        w.add_tensor_auto("blk.0.ssm_dt.bias", vec![lg::NUM_V], "F32", lp_f32_bytes(&lg_dt_pattern()));
+        w.add_tensor_auto("blk.0.ssm_norm.weight", vec![lg::HEAD], "F32", lp_f32_bytes(&lg_idx(lg::HEAD)));
+        w.add_tensor_auto("blk.0.ssm_out.weight", vec![ne * lg::V_DIM], "F32", lp_f32_bytes(&lg_idx(ne * lg::V_DIM)));
+        w.add_tensor_auto("blk.0.ssm_beta_alpha.weight", vec![2 * lg::NUM_V * ne], "F32", lp_f32_bytes(&lg_idx(2 * lg::NUM_V * ne)));
+        // Top weights.
+        w.add_tensor_auto("token_embd.weight", vec![lg::VOCAB, ne], "F32", lp_f32_bytes(&lg_idx(lg::VOCAB * ne)));
+        w.add_tensor_auto("output.weight", vec![lg::VOCAB, ne], "F32", lp_f32_bytes(&lg_idx(lg::VOCAB * ne)));
+        w.add_tensor_auto("output_hc_norm.weight", vec![dim], "F32", lp_f32_bytes(&lg_idx(dim)));
+        w.add_tensor_auto("output_hc_up.weight", vec![dim * lg::LR], "F32", lp_f32_bytes(&lg_idx(dim * lg::LR)));
+        w.add_tensor_auto("output_hc_down.weight", vec![lg::LR * dim], "F32", lp_f32_bytes(&lg_idx(lg::LR * dim)));
+        w.write(path).expect("write synthetic GDN reorder barellm");
+    }
+
+    /// Same construction path as `lp_load_model` (bypasses the real-geometry
+    /// config validation) but with the scaled GDN config.
+    fn lg_load_model(path: &Path) -> BarellmLoadedModel {
+        let mut file = File::open(path).expect("open gdn reorder file");
+        let mut header = [0u8; 32];
+        file.read_exact(&mut header).unwrap();
+        let meta_offset = u64::from_le_bytes(header[16..24].try_into().unwrap());
+        let meta_size = u64::from_le_bytes(header[24..32].try_into().unwrap()) as usize;
+        file.seek(SeekFrom::Start(meta_offset)).unwrap();
+        let mut meta_buf = vec![0u8; meta_size];
+        file.read_exact(&mut meta_buf).unwrap();
+        let metadata: barellm_container::metadata::BarellmMetadata =
+            serde_json::from_slice(&meta_buf).unwrap();
+        let mut tensors = HashMap::new();
+        for t in &metadata.tensors {
+            tensors.insert(
+                t.name.clone(),
+                BarellmTensorInfo {
+                    name: t.name.clone(),
+                    dtype: t.dtype.clone(),
+                    shape: t.shape.clone(),
+                    offset: t.offset,
+                    size: t.size,
+                },
+            );
+        }
+        let cfg = lg_cfg();
+        let ple = lp_ple();
+        let plans: Vec<BlockPlan> =
+            (0..cfg.block_count).map(|bid| build_plan_from(bid, &tensors)).collect();
+        let mut reader = BarellmFileReader {
+            file: file.try_clone().unwrap(),
+            tensors,
+            raw_scratch: Vec::new(),
+        };
+        let top = load_barellm_top(&mut reader, &cfg).expect("top weights");
+        BarellmLoadedModel {
+            reader: std::cell::RefCell::new(reader),
+            config: cfg,
+            ple,
+            top,
+            file_handle: file,
+            plans: std::cell::RefCell::new(plans),
+            validated: std::cell::RefCell::new(HashSet::new()),
+            gamma_cache: std::cell::RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// The primitive must reproduce the independent Python port of
+    /// `_reorder_v_heads` (golden run 2026-12-18): small case, docstring
+    /// anchor, real-dims block mapping, r=1 identity.
+    #[test]
+    fn reorder_v_head_blocks_matches_python_reference() {
+        // Small case: K=2, r=2, D=3 over arange(12). Grouped blocks
+        // b0..b3 → tiled [b0, b2, b1, b3] (dst p <- src (p%2)*2 + (p/2)).
+        let input: Vec<f32> = (0..12).map(|i| i as f32).collect();
+        let want: Vec<f32> = vec![
+            0.0, 1.0, 2.0, 6.0, 7.0, 8.0, 3.0, 4.0, 5.0, 9.0, 10.0, 11.0,
+        ];
+        assert_eq!(reorder_v_head_blocks(&input, 2, 3), want);
+
+        // Docstring anchor (qwen.py:490-493), K=2, r=2, D=1.
+        let g = [0.0, 100.0, 200.0, 300.0]; // G0_v0, G0_v1, G1_v0, G1_v1
+        assert_eq!(
+            reorder_v_head_blocks(&g, 2, 1),
+            vec![0.0, 200.0, 100.0, 300.0],
+            "grouped→tiled must yield [G0_v0, G1_v0, G0_v1, G1_v1]"
+        );
+
+        // Real dims: K=16, r=2, D=128. Python golden dst→src block map
+        // (reorder_golden.py dst_to_src(16, 2)): dst p <- src (p%16)*2 + p/16.
+        const M: [usize; 32] = [
+            0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30,
+            1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31,
+        ];
+        assert_eq!(M[0], 0, "golden anchor: dst 0 <- src 0");
+        assert_eq!(M[1], 2, "golden anchor: dst 1 <- src 2");
+        assert_eq!(M[16], 1, "golden anchor: dst 16 <- src 1");
+        assert_eq!(M[31], 31, "golden anchor: dst 31 <- src 31");
+        let pat: Vec<f32> = (0..32 * 128)
+            .map(|i| (i / 128) as f32 * 1000.0 + (i % 128) as f32)
+            .collect();
+        let got = reorder_v_head_blocks(&pat, 16, 128);
+        for p in 0..32 {
+            for e in 0..128 {
+                assert_eq!(
+                    got[p * 128 + e],
+                    pat[M[p] * 128 + e],
+                    "real-dims dst block {p} != src block {}",
+                    M[p]
+                );
+            }
+        }
+
+        // r=1 (K == num_v models) must be the identity.
+        let id: Vec<f32> = (0..8).map(|i| i as f32).collect();
+        assert_eq!(reorder_v_head_blocks(&id, 4, 2), id, "r=1 must be identity");
+    }
+
+    /// End-to-end wiring: loading a synthetic GDN block must apply the
+    /// reorder to exactly the six affected tensors (qkv v rows, z rows,
+    /// conv v channels, ssm_a, dt_bias, beta/alpha rows, out_proj columns)
+    /// and leave q/k rows + ssm_norm untouched. Pattern input makes every
+    /// mis-wired region visible.
+    #[test]
+    fn loader_applies_gdn_v_reorder_at_load() {
+        let path = std::env::temp_dir().join(format!(
+            "barellm_gdn_reorder_{}.barellm",
+            std::process::id()
+        ));
+        lg_write_file(&path);
+        let model = lg_load_model(&path);
+        let blk = model
+            .load_block_streaming(0)
+            .expect("load synthetic GDN block");
+
+        // Python golden (reorder_golden.py): dst block p <- src block M[p].
+        const M: [usize; 32] = [
+            0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30,
+            1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31,
+        ];
+        let ne = lg::NE;
+        let head = lg::HEAD;
+
+        // -- attn_qkv_gate [12288, ne]: q/k rows pass through; v + z rows
+        //    reorder in 128-row blocks.
+        let qkv = blk.attn_qkv_gate.clone().expect("attn_qkv_gate");
+        let qk_elems = 2 * lg::K_HEADS * head * ne; // q(2048)+k(2048) rows
+        let v_base = qk_elems;
+        let z_base = v_base + lg::NUM_V * head * ne;
+        let row_blk = head * ne;
+        // qk(q+k rows) + v + z regions.
+        assert_eq!(qkv.len(), qk_elems + 2 * lg::NUM_V * head * ne);
+        for i in 0..qk_elems {
+            assert_eq!(qkv[i], i as f32, "q/k element {i} must pass through");
+        }
+        for p in 0..32 {
+            for e in 0..row_blk {
+                assert_eq!(
+                    qkv[v_base + p * row_blk + e],
+                    (v_base + M[p] * row_blk + e) as f32,
+                    "qkv v dst block {p} != src {}",
+                    M[p]
+                );
+                assert_eq!(
+                    qkv[z_base + p * row_blk + e],
+                    (z_base + M[p] * row_blk + e) as f32,
+                    "qkv z dst block {p} != src {}",
+                    M[p]
+                );
+            }
+        }
+
+        // -- ssm_conv1d [8192 ch, kernel]: qk channels pass through; v
+        //    channels reorder in 128-channel (128*kernel-elem) blocks.
+        let conv = blk.ssm_conv1d.clone().expect("ssm_conv1d");
+        let qk_ch_elems = 2 * lg::K_HEADS * head * lg::KERNEL; // 4096 ch × 4
+        let ch_blk = head * lg::KERNEL;
+        for i in 0..qk_ch_elems {
+            assert_eq!(conv[i], i as f32, "conv q/k channel elem {i} untouched");
+        }
+        for p in 0..32 {
+            for e in 0..ch_blk {
+                assert_eq!(
+                    conv[qk_ch_elems + p * ch_blk + e],
+                    (qk_ch_elems + M[p] * ch_blk + e) as f32,
+                    "conv v dst block {p} != src {}",
+                    M[p]
+                );
+            }
+        }
+
+        // -- ssm_a: reordered THEN folded (−exp), 1e-6 relative (the
+        //    fold_a_log test convention; f32 exp vs double may differ ULP).
+        let a = blk.ssm_a.clone().expect("ssm_a");
+        for p in 0..32 {
+            let raw = M[p] as f32 * 0.125 - 2.0;
+            let want = -raw.exp();
+            let rel = ((a[p] - want) / want).abs();
+            assert!(rel < 1e-6, "ssm_a [{p}]: got {}, want ~{want} (rel {rel})", a[p]);
+        }
+
+        // -- ssm_dt_bias: reordered, unfolded (exact f32).
+        let dt = blk.ssm_dt_bias.clone().expect("ssm_dt_bias");
+        for p in 0..32 {
+            assert_eq!(dt[p], M[p] as f32 * 0.25 - 4.0, "dt_bias [{p}]");
+        }
+
+        // -- ssm_norm: head-shared gamma — NO reorder (pin the exclusion).
+        let norm = blk.ssm_norm.clone().expect("ssm_norm");
+        for e in 0..head {
+            assert_eq!(norm[e], e as f32, "ssm_norm [{e}] must be untouched");
+        }
+
+        // -- ssm_out [ne, V_DIM]: COLUMNS reorder per row (128-col blocks).
+        let out = blk.ssm_out.clone().expect("ssm_out");
+        for r in 0..ne {
+            for p in 0..32 {
+                for e in 0..head {
+                    assert_eq!(
+                        out[r * lg::V_DIM + p * head + e],
+                        (r * lg::V_DIM + M[p] * head + e) as f32,
+                        "ssm_out row {r} dst col block {p} != src {}",
+                        M[p]
+                    );
+                }
+            }
+        }
+
+        // -- ssm_beta_alpha [2*NUM_V, ne]: beta (rows 0..32) and alpha
+        //    (rows 32..64) each reorder in 1-row (ne-elem) blocks.
+        let ba = blk.ssm_beta_alpha.clone().expect("ssm_beta_alpha");
+        for p in 0..32 {
+            for e in 0..ne {
+                assert_eq!(
+                    ba[p * ne + e],
+                    (M[p] * ne + e) as f32,
+                    "beta dst row {p} != src {}",
+                    M[p]
+                );
+                assert_eq!(
+                    ba[32 * ne + p * ne + e],
+                    (32 * ne + M[p] * ne + e) as f32,
+                    "alpha dst row {p} != src {}",
+                    M[p]
+                );
+            }
+        }
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
