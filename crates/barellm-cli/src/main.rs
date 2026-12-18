@@ -961,11 +961,14 @@ fn gen_cmd(args: &[String]) -> i32 {
             };
 
             // Wrap the block loader to return DecodeError instead of GraphError.
+            // Blocks stream WITHOUT routed experts (mirrors the CPU closure):
+            // routed MoE comes from the ExpertProvider above, so the eager
+            // expert reads were pure wasted IO (~17 GiB/token, task 2.3).
             let mut gpu_load_block = |bid: usize| -> std::result::Result<
                 barellm_core::model::loader::BlockWeights,
                 barellm_cuda::DecodeError,
             > {
-                model.load_block(bid).map_err(|e| {
+                model.load_block_streaming(bid).map_err(|e| {
                     barellm_cuda::DecodeError::Other(format!(
                         "block {bid} load failed: {e}"
                     ))
