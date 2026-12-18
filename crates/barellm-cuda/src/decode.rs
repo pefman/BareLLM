@@ -21,13 +21,14 @@
 use crate::composites::{HcMixKernels, HcMlpGpu, WeightSrc, gpu_hc_combine, gpu_hc_mix};
 use crate::device::ExecCtx;
 use crate::kernels::{
-    Kernel, gpu_attention_sel, gpu_gdn_decode_step, gpu_gdn_l2_norm, gpu_gdn_ssm_gate_batched,
-    gpu_idx_norm_rope_batched, gpu_matvec_f32, gpu_matvec_f32_dev, gpu_qk_norm_rope_batched,
-    gpu_sigmoid, gpu_silu, gpu_softplus, gpu_ssm_conv_decode_step,
+    Kernel, gpu_attention_sel, gpu_attention_sel_dev, gpu_gdn_decode_step, gpu_gdn_l2_norm,
+    gpu_gdn_ssm_gate_batched, gpu_idx_norm_rope_batched, gpu_matvec_f32, gpu_matvec_f32_dev,
+    gpu_qk_norm_rope_batched, gpu_sigmoid, gpu_silu, gpu_softplus, gpu_ssm_conv_decode_step,
 };
+use crate::kv::{KvAppend, KvCacheManager};
 use crate::moe_forward::{Expert, MoeKernels, moe_forward_gpu, moe_forward_gpu_dev};
 use crate::weights::{ResidencyState, ResolvedMat, ResidentBlockRefs};
-use barellm_core::model::graph::{DecodeState, GdnLayerState, GraphError, QsaLayerState};
+use barellm_core::model::graph::{DecodeState, GdnLayerState, GraphError};
 use barellm_core::model::loader::{BlockWeights, ModelConfig, PleConfig, PleRowSource, TopWeights};
 use barellm_core::ops::{
     moe::router_topk,
@@ -154,6 +155,12 @@ pub struct DecodeGpu {
     /// init first); wrappers borrow it per op and never hold arena borrows
     /// across a launch (see `crate::device::ExecCtx`).
     pub exec: ExecCtx,
+    /// Device-resident KV cache (todo #35): per-QSA-layer device k/v buffers
+    /// + the bounded indexer ring. `RefCell` for the same reason as
+    /// `weights` above (decode takes `&DecodeGpu` and initializes lazily);
+    /// the manager degrades to the host-cache path on any VRAM problem
+    /// (degrade-never-break — see `crate::kv`).
+    pub kv: RefCell<KvCacheManager>,
 }
 
 impl DecodeGpu {
@@ -188,6 +195,9 @@ impl DecodeGpu {
             // Residency initializes lazily on the first decode token
             // (`decode_token_gpu` → `ResidencyState::sync_model`).
             weights: RefCell::new(ResidencyState::Idle),
+            // KV cache initializes lazily on the first QSA append
+            // (`qsa_block_gpu` → `KvCacheManager::sync`).
+            kv: RefCell::new(KvCacheManager::new()),
             // Exec stream + scratch/pinned pools (todo #33). Stream creation
             // needs the CUDA context, which the caller establishes before
             // building DecodeGpu (CLI: `Cuda::init()` first).
@@ -375,9 +385,11 @@ where
             )?;
             lin_idx += 1;
         } else if cfg.layer_is_full_attention(bid) {
+            // Todo #35: the QSA mirror takes the whole decode state — the
+            // KV manager's degrade recovery downloads device history into
+            // every layer's host caches, so it needs all of them.
             qsa_block_gpu(
-                gpu, cfg, &blk, bid, bw, &cur, mrope_pos, t, &state.inv_freq,
-                &mut block_out, &mut state.qsa[fa_idx], bd,
+                gpu, cfg, &blk, bid, bw, &cur, mrope_pos, t, state, &mut block_out, fa_idx, bd,
             )?;
             fa_idx += 1;
         } else {
@@ -729,7 +741,11 @@ fn gdn_block_gpu(
 }
 
 /// QSA block GPU mirror (see graph.rs::qsa_block). `bw` carries this block's
-/// VRAM-resident weights (todo #32) or `None` when streaming.
+/// VRAM-resident weights (todo #32) or `None` when streaming. Todo #35: the
+/// block takes the whole [`DecodeState`] (not just this layer's
+/// [`QsaLayerState`](barellm_core::model::graph::QsaLayerState)) because the
+/// KV manager's degrade recovery downloads device history into EVERY
+/// layer's host caches; `fa_idx` is this layer's index in `state.qsa`.
 #[allow(clippy::too_many_arguments)]
 fn qsa_block_gpu(
     gpu: &DecodeGpu,
@@ -740,9 +756,9 @@ fn qsa_block_gpu(
     cur: &[f32],
     mrope_pos: [i32; 3],
     t: usize,
-    inv_freq: &[f32],
+    state: &mut DecodeState,
     out: &mut [f32],
-    state: &mut QsaLayerState,
+    fa_idx: usize,
     bd: u32,
 ) -> Result<()> {
     let dim = cfg.n_embd;
@@ -758,6 +774,19 @@ fn qsa_block_gpu(
         )));
     }
     let n_top_pool_cap = cfg.indexer_top_k / kpool;
+    let inv_freq = &state.inv_freq;
+
+    // ---- KV cache sync (todo #35) ----
+    // Sync the manager to this model's shape (no-op when the key matches;
+    // a shape change drops + re-inits; any failure degrades to host mode —
+    // never fails the decode). `device_kv` is then fixed for this block:
+    // device mode keeps the k/v rows + indexer ring cuda-side (bounded host
+    // RAM), host mode uses the graph caches + per-call staging (the old
+    // path). The mode cannot change between here and the append below
+    // (only `try_append_kv` changes it, and that comes later).
+    let row_len = n_head_kv * head_dim;
+    gpu.kv.borrow_mut().sync(state.qsa.len(), row_len, idx_dim);
+    let device_kv = gpu.kv.borrow().device_mode();
 
     // ---- Indexer key path ----
     let k_raw = matvec_w(
@@ -769,17 +798,35 @@ fn qsa_block_gpu(
         cur,
         bd,
     )?;
-    state.index_cache.extend_from_slice(&k_raw);
+    // Todo #35: device mode stores the indexer cell in the layer's bounded
+    // ring (the pool gather reads only the last kpool cells); host mode
+    // appends to the graph's index_cache (the old behavior).
+    if device_kv {
+        gpu.kv
+            .borrow_mut()
+            .index_append(fa_idx, t, &k_raw, idx_dim, kpool);
+    } else {
+        state.qsa[fa_idx].index_cache.extend_from_slice(&k_raw);
+    }
 
     // ---- Pool bookkeeping (host, identical to CPU) ----
     if (t + 1) % kpool == 0 {
         let first_member = t + 1 - kpool;
-        let mut gathered = vec![0.0; kpool * idx_dim];
-        for m in 0..kpool {
-            let cell = first_member + m;
-            gathered[m * idx_dim..(m + 1) * idx_dim]
-                .copy_from_slice(&state.index_cache[cell * idx_dim..(cell + 1) * idx_dim]);
-        }
+        // Todo #35: the gather window is the LAST kpool cells — device mode
+        // reads the bounded ring; host mode reads the graph cache (old code).
+        let gathered = if device_kv {
+            gpu.kv
+                .borrow()
+                .index_gather(fa_idx, first_member, kpool, idx_dim)
+        } else {
+            let mut gathered = vec![0.0; kpool * idx_dim];
+            for m in 0..kpool {
+                let cell = first_member + m;
+                gathered[m * idx_dim..(m + 1) * idx_dim]
+                    .copy_from_slice(&state.qsa[fa_idx].index_cache[cell * idx_dim..(cell + 1) * idx_dim]);
+            }
+            gathered
+        };
         let mut pooled = vec![0.0; idx_dim];
         pool_new_keys(
             &mut pooled,
@@ -790,13 +837,13 @@ fn qsa_block_gpu(
             cfg.rms_eps,
             kpool,
         );
-        state.kpool.extend_from_slice(&pooled);
+        state.qsa[fa_idx].kpool.extend_from_slice(&pooled);
         for m in 0..kpool {
-            state.pool_idxs.push((first_member + m) as i32);
+            state.qsa[fa_idx].pool_idxs.push((first_member + m) as i32);
         }
-        state.n_pool += 1;
+        state.qsa[fa_idx].n_pool += 1;
     }
-    let n_pool = state.n_pool;
+    let n_pool = state.qsa[fa_idx].n_pool;
 
     // ---- Query path + score ----
     let q_idx_full = matvec_w(
@@ -830,7 +877,7 @@ fn qsa_block_gpu(
     let mut score = vec![0.0; n_pool];
     let mask_zero = vec![0.0; n_pool];
     let weights = vec![1.0f32 / (idx_dim as f32).sqrt(); n_idx_h];
-    let kpool_slice = &state.kpool[..n_pool * idx_dim];
+    let kpool_slice = &state.qsa[fa_idx].kpool[..n_pool * idx_dim];
     if n_pool > 0 {
         indexer_scores(
             &mut score, &q_idx, kpool_slice, &weights, &mask_zero, idx_dim, n_idx_h,
@@ -851,7 +898,7 @@ fn qsa_block_gpu(
     build_sel_mask(
         &mut sel,
         &score,
-        &state.pool_idxs,
+        &state.qsa[fa_idx].pool_idxs,
         &tail_idxs,
         n_top_pool,
         kpool,
@@ -914,9 +961,10 @@ fn qsa_block_gpu(
         bd,
         &gpu.exec,
     )?;
-    state.k_cache.extend_from_slice(&k_normed);
-
-    // V: project raw, cache.
+    // V: project raw (todo #35: the k/v rows are appended device-side
+    // below when the KV cache is device-resident — in that mode the
+    // graph's host caches are NOT appended: the device buffers are the
+    // source of truth, so host RAM stays flat across the run).
     let v_cur = matvec_w(
         gpu,
         bw.and_then(|b| b.attn_v),
@@ -926,24 +974,85 @@ fn qsa_block_gpu(
         cur,
         bd,
     )?;
-    state.v_cache.extend_from_slice(&v_cur);
 
-    // attention_sel.
-    let mut attn_out = gpu_attention_sel(
-        &gpu.attn_sel,
-        &q_normed,
-        &state.k_cache,
-        &state.v_cache,
-        &sel,
-        1,
-        t + 1,
-        n_head,
-        n_head_kv,
-        head_dim,
-        1.0f32 / (head_dim as f32).sqrt(),
-        bd,
-        &gpu.exec,
-    )?;
+    // Todo #35: device-resident append, or the host fallback. The
+    // RefMut is scoped so the borrow ends before any arm can borrow the
+    // manager again (degrade recovery).
+    let append = {
+        let mut mgr = gpu.kv.borrow_mut();
+        mgr.try_append_kv(fa_idx, t, &k_normed, &v_cur, &gpu.exec)
+    };
+    let degrade_now = matches!(append, KvAppend::Degrade);
+    let mut attn_out = match append {
+        KvAppend::Device {
+            k_ptr,
+            v_ptr,
+            staged_k,
+            staged_v,
+        } => {
+            // Device-resident path: the kernel reads the appended rows in
+            // place; only q/sel shuttle per call (the O(context) k/v
+            // re-upload is gone). Same kernel text + same operand bytes =>
+            // the output bits are unchanged (T1; see crate::kv).
+            match gpu_attention_sel_dev(
+                &gpu.attn_sel,
+                &q_normed,
+                k_ptr,
+                v_ptr,
+                &sel,
+                1,
+                t + 1,
+                n_head,
+                n_head_kv,
+                head_dim,
+                1.0f32 / (head_dim as f32).sqrt(),
+                bd,
+                &gpu.exec,
+            ) {
+                Ok(o) => {
+                    // The wrapper's d2h_sync drained the stream before it
+                    // returned: the staged rows have been read (T2.5
+                    // lifecycle) — return the slots to the pool.
+                    gpu.exec.unstage(staged_k);
+                    gpu.exec.unstage(staged_v);
+                    o
+                }
+                // Error path: the slots drop (Pinned::drop's best-effort
+                // cudaFreeHost synchronizes the device's use of the
+                // buffer — no leak, no race with in-flight copies).
+                Err(e) => return Err(e.into()),
+            }
+        }
+        // Host mode (degraded earlier, or device mode never engaged):
+        // append to the graph's host caches and re-stage per call — the
+        // pre-todo-#35 behavior.
+        KvAppend::Host | KvAppend::Degrade => {
+            if degrade_now {
+                // Mid-run degrade: download the device-resident k/v
+                // history (and reconstruct the indexer ring's window)
+                // into the host caches FIRST, so the host path never
+                // reads a cache missing its past.
+                gpu.kv.borrow_mut().download_history(&mut state.qsa);
+            }
+            state.qsa[fa_idx].k_cache.extend_from_slice(&k_normed);
+            state.qsa[fa_idx].v_cache.extend_from_slice(&v_cur);
+            gpu_attention_sel(
+                &gpu.attn_sel,
+                &q_normed,
+                &state.qsa[fa_idx].k_cache,
+                &state.qsa[fa_idx].v_cache,
+                &sel,
+                1,
+                t + 1,
+                n_head,
+                n_head_kv,
+                head_dim,
+                1.0f32 / (head_dim as f32).sqrt(),
+                bd,
+                &gpu.exec,
+            )?
+        }
+    };
 
     // apply_attn_gate: cur *= sigmoid(gate).
     let gate_sig = gpu_sigmoid(&gpu.sigmoid, &gate, bd, &gpu.exec)?;

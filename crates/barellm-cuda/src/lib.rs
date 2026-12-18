@@ -29,6 +29,7 @@ pub mod composites;
 pub mod decode;
 pub mod device;
 pub mod kernels;
+pub mod kv;
 pub mod moe;
 pub mod moe_forward;
 pub mod residency;
@@ -37,6 +38,7 @@ pub mod weights;
 
 pub use barellm_expert_provider::BarellmExpertProvider;
 pub use decode::{BlockExperts, DecodeError, DecodeGpu, ExpertProvider, MoEReady, decode_token_gpu};
+pub use kv::{KvAppend, KvCacheManager};
 pub use device::{Cuda, CudaError, DeviceBuf, ExecCtx, Stream};
 pub use kernels::{Kernel, ARCH_BLACKWELL_5080};
 pub use moe_forward::{Expert, ExpertDev, MoeKernels, moe_forward_gpu, moe_forward_gpu_dev};

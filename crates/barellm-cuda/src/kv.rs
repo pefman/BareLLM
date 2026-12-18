@@ -1,0 +1,931 @@
+//! Device-resident KV cache for the GPU decode mirror (todo #35, plan task
+//! 2.7).
+//!
+//! PERFORMANCE problem: `gpu_attention_sel` staged the ENTIRE k/v cache over
+//! PCIe on every call — O(context) re-upload per QSA layer per token
+//! (~168 MB/token @4k, ~2.7 GB @64k for the verified shape). The cache rows
+//! are append-only and identical every token once written, so the upload is
+//! pure waste after the first token that touches each cell.
+//!
+//! This module keeps the k/v rows DEVICE-RESIDENT instead: one pair of
+//! `DeviceBuf`s per QSA layer, appended one row per token via the exec
+//! stream (the T2.5 staging shape), read in place by the new
+//! [`gpu_attention_sel_dev`](crate::kernels::gpu_attention_sel_dev) wrapper.
+//! The kernel text is untouched — same kernel, same operand BYTES (the
+//! device buffer is filled cell-for-cell with the exact rows the host cache
+//! used to hold, same `[cell * head_dim_kv * num_kv_heads]` cell-major
+//! layout as `QsaLayerState::k_cache`'s doc in
+//! `barellm-core/src/model/graph.rs`) — so the output bits are unchanged
+//! (T1 bit-exact; the data path is the only difference, exactly as todo
+//! #32's weight residency proved for matvecs).
+//!
+//! ## Host bounding (the second half of the fix)
+//!
+//! While device-resident, the graph's host caches are NOT appended on the
+//! GPU path — the device buffers are the source of truth, so host k/v RAM
+//! growth is zero. The indexer key cache (`index_cache`) stays host-accessible
+//! by design (the pool gather at `decode.rs` reads a random-access window of
+//! the last `kpool` cells), but it is bounded here: an indexer ring of
+//! exactly `kpool` cells per layer replaces the unbounded `state.index_cache`
+//! (512 B/token → 512 MB at 1M context). The gather window is always the
+//! LAST `kpool` cells (a pool completes when its `kpool`-th member — the
+//! current token — arrives), and at every gather `first_member % kpool == 0`,
+//! so the ring holds the window in cell order at positions `0..kpool`.
+//! `kpool`/`pool_idxs`/`n_pool` are full-history by construction (the CPU
+//! path consumes them whole) and live in graph.rs — off-limits here; their
+//! growth is the known residual (see the task report).
+//!
+//! graph.rs is NOT touched: the CPU decode path appends and consumes the
+//! same `QsaLayerState` fields unchanged. Stopping the GPU path's appends to
+//! them is a cuda-side behavioral choice only — no CPU-visible semantics
+//! change, no field type change.
+//!
+//! ## Sizing / fallback (T2.4 precedent: degrade, never break)
+//!
+//! - **Initial allocation**: at the first QSA append, every layer's buffers
+//!   are allocated at once (`INITIAL_CELLS` cells each — ~40 MiB total for
+//!   the verified shape). A failure here degrades BEFORE any cache data is
+//!   committed, so the degrade is clean (nothing to download).
+//! - **Growth**: grow-on-demand with doubling (a fixed 64k allocation would
+//!   waste VRAM on short runs), gated twice at every grow event (T2.4's
+//!   conservatism precedent — main.rs's expert LRU already carries an
+//!   over-commit risk today; this must not make it worse):
+//!   (a) total device KV bytes ≤ `budget` = a quarter of the free VRAM
+//!   measured at init (`cudaMemGetInfo`);
+//!   (b) total device KV bytes ≤ half of the free VRAM measured NOW.
+//!   Either gate failing (or any alloc/copy failure) degrades the WHOLE
+//!   cache to host mode (sticky — decided once, like `ResidencyState`), with
+//!   a one-line notice.
+//! - **Degrade recovery**: host mode is the pre-todo-#35 behavior (host
+//!   append + per-call staging via the kept `gpu_attention_sel` host
+//!   wrapper). If the degrade happens mid-run (history already on the
+//!   device), [`KvCacheManager::download_history`] copies the device history
+//!   back into the graph caches FIRST, so the host path never reads a cache
+//!   missing its past. Decode never fails on a KV problem.
+//!
+//! ## Over-capacity contexts
+//!
+//! The verified shape needs 40 KB/token (10 QSA layers × 2 kv heads × 256
+//! dim × 4 B × 2 for k+v): ~168 MB @4k, ~2.7 GB @64k (the plan's figures —
+//! both fit the budgets above on a 5080 16 GB and a 5090 32 GB). 1M context
+//! would need ~42 GB — more than every card exists; past the budget the
+//! manager degrades to host mode (the old, slower data path) rather than
+//! refusing to decode. 1M-class contexts are a host-RAM concern (the CPU
+//! path grows the same caches), not a GPU-support target.
+//!
+//! ## Ordering (T2.5 conformance)
+//!
+//! The row append stages into pinned slots and enqueues `cudaMemcpyAsync`
+//! H2D on the exec stream BEFORE the attention kernel launch is enqueued —
+//! same-stream in-order issue is the ordering; the host-serialized loop
+//! makes append-then-read provable. The staging slots return to the pool
+//! only after the consuming op's D2H sync has drained the stream (the
+//! [`Pinned`](crate::device::Pinned) lifecycle rule). Growth (realloc +
+//! copy-on-grow + pointer swap) happens at a host-serialized point where no
+//! in-flight work references the old buffer: every `gpu_*` op ends with one
+//! `d2h_sync` (a NULL-stream copy that drains the exec stream by
+//! blocking-stream semantics), so between ops the stream is empty and the
+//! grow copy runs as a synchronous D2D
+//! ([`d2d_copy`](crate::device::d2d_copy)) with the old buffer droppable
+//! immediately after.
+//!
+//! ## Determinism (T1)
+//!
+//! Nothing here touches arithmetic: f32 host bytes are copied verbatim
+//! (H2D/D2H/D2D copies are exact byte copies), the same kernel sources run
+//! with the same operand values at the same layout, and the ascending-k
+//! accumulation order inside the kernel is untouched. No kernel string is
+//! modified by this module.
+
+use barellm_core::model::graph::QsaLayerState;
+
+use crate::device::{CudaError, DeviceBuf, ExecCtx, Pinned, d2d_copy};
+use crate::sys::CUdeviceptr;
+
+/// Cells allocated per layer on the initial allocation (grow-on-demand
+/// doubles from here). Sized so a short run never allocates more than a few
+/// MiB per layer while a 64k-class run reaches steady state within ~6 grow
+/// events per layer (a ~2× total D2D copy traffic, one-time, negligible).
+pub const INITIAL_CELLS: usize = 1024;
+
+/// Bytes per f32 (the caches are f32 throughout).
+const F32_BYTES: usize = std::mem::size_of::<f32>();
+
+/// Manager mode (todo #35). Mirrors [`ResidencyState`](crate::weights::
+/// ResidencyState): decided once, sticky on degrade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KvMode {
+    /// Not yet initialized (the first QSA append syncs).
+    Idle,
+    /// Device-resident: k/v rows append to per-layer device buffers.
+    Device,
+    /// Host fallback (degraded): the graph's host caches append and the
+    /// host-slice wrapper re-stages per call — the pre-todo-#35 behavior.
+    Host,
+}
+
+/// One QSA layer's cache slot: the device-resident k/v buffers (None when
+/// unallocated or post-degrade) + the bounded indexer ring.
+struct LayerSlot {
+    /// k/v cells appended so far (advanced by [`KvCacheManager::
+    /// try_append_kv`]; every QSA layer sees exactly one append per token).
+    filled: usize,
+    /// Indexer cells appended so far (advanced by
+    /// [`KvCacheManager::index_append`] — the ring's own coverage counter;
+    /// it runs one step ahead of `filled` within a token because the
+    /// indexer append happens before the k/v append).
+    ring_cells: usize,
+    /// This layer's indexer geometry (set at every index_append; the ring's
+    /// row width is `idx_dim`, its depth is `kpool`). Needed by
+    /// [`KvCacheManager::download_history`] to place ring cells at their
+    /// flat-cache offsets when a mid-run degrade reconstructs
+    /// `index_cache`.
+    kpool: usize,
+    idx_dim: usize,
+    /// Allocated cell capacity (≥ `filled`; 0 when unallocated).
+    cap: usize,
+    /// k rows: `[cell * row_len]` cell-major, `row_len = n_head_kv * head_dim`.
+    k: Option<DeviceBuf<f32>>,
+    /// v rows: same layout as `k`.
+    v: Option<DeviceBuf<f32>>,
+    /// Indexer ring: `kpool * idx_dim` floats, cell `c` at element offset
+    /// `(c % kpool) * idx_dim`. Empty until the layer's first indexer append
+    /// (the kpool is per-layer and only known there); empty post-degrade.
+    ring: Vec<f32>,
+}
+
+/// Outcome of a device-side k/v append attempt (todo #35). No `Debug`:
+/// the staging slots are [`Pinned`] (raw host pointers, not `Debug`).
+pub enum KvAppend {
+    /// The rows are enqueued on the exec stream and live at these device
+    /// pointers (cell-major `[cell * row_len]` layout; the manager's
+    /// capacity contract guarantees `n_kv * row_len` readable floats at each
+    /// for the `n_kv` the caller passes). The staging slots MUST be returned
+    /// to the pool only after the consuming op's D2H sync has drained the
+    /// stream (T2.5 lifecycle).
+    Device {
+        k_ptr: CUdeviceptr,
+        v_ptr: CUdeviceptr,
+        staged_k: Pinned,
+        staged_v: Pinned,
+    },
+    /// Device mode was not active (degraded on an earlier token, or not yet
+    /// initialized): nothing device-side happened. The caller appends the
+    /// rows to the graph's host caches and uses the host-slice wrapper.
+    Host,
+    /// Device mode FAILED this token (sizing gate, allocation, copy, or
+    /// staging failure). The manager is now in host mode (sticky) and any
+    /// device-resident history MUST be downloaded into the graph caches
+    /// before the host-mode attention reads them — see
+    /// [`KvCacheManager::download_history`].
+    Degrade,
+}
+
+/// The decode mirror's KV cache manager (todo #35): one per
+/// [`DecodeGpu`](crate::decode::DecodeGpu) (behind a `RefCell`, like
+/// [`ResidencyState`](crate::weights::ResidencyState) — decode takes
+/// `&DecodeGpu` and initializes lazily). Single-threaded decode contract:
+/// borrows are short-lived, never held across a kernel launch.
+pub struct KvCacheManager {
+    mode: KvMode,
+    /// Shape identity of the current slots: `(layer_count, row_len,
+    /// idx_dim)`. A mismatch (a different model on the same `DecodeGpu`)
+    /// drops every slot and re-initializes (the weights-residency precedent).
+    synced_key: Option<(usize, usize, usize)>,
+    /// `n_head_kv * head_dim` — floats per cell per cache (set at sync).
+    row_len: usize,
+    /// Total device KV byte budget (a quarter of the free VRAM at init;
+    /// gates growth — see the module doc).
+    budget_bytes: usize,
+    /// Per-QSA-layer slots, indexed by `fa_idx` (dense: `sync` creates one
+    /// per layer when device mode engages).
+    slots: Vec<LayerSlot>,
+}
+
+impl KvCacheManager {
+    /// A fresh manager (idle; the first QSA append syncs).
+    pub fn new() -> KvCacheManager {
+        KvCacheManager {
+            mode: KvMode::Idle,
+            synced_key: None,
+            row_len: 0,
+            budget_bytes: 0,
+            slots: Vec::new(),
+        }
+    }
+
+    /// True when the k/v caches are device-resident. The decode mirror
+    /// branches on this: device mode uses the ring + device pointers; host
+    /// mode (or idle) uses the graph's host caches + per-call staging.
+    pub fn device_mode(&self) -> bool {
+        matches!(self.mode, KvMode::Device)
+    }
+
+    /// Per-token entry point (before the layer's first k/v append): sync the
+    /// slot set to this model's shape. Initializes on the first call, drops
+    /// and re-initializes on a shape change, and is a no-op while
+    /// [`KvMode::Host`] (sticky degrade) or when the key matches. Never
+    /// fails: any problem degrades to host mode with a one-line notice
+    /// (degrade-never-break).
+    pub fn sync(&mut self, layer_count: usize, row_len: usize, idx_dim: usize) {
+        let key = (layer_count, row_len, idx_dim);
+        let needs_init = match self.mode {
+            KvMode::Idle => true,
+            KvMode::Device => self.synced_key != Some(key),
+            // Sticky: a degraded manager never re-engages device mode (the
+            // VRAM pressure that degraded it is not re-evaluated per run —
+            // the same ruling as `ResidencyState::Streaming`).
+            KvMode::Host => false,
+        };
+        if !needs_init {
+            return;
+        }
+        // Idle (first call) or Device (model change): (re-)initialize. A
+        // key change drops the old slots first (RAII frees their buffers;
+        // sync runs between ops, so the exec stream is drained and the
+        // frees cannot race in-flight work).
+        self.slots.clear();
+        self.budget_bytes = 0;
+        self.row_len = row_len;
+        self.synced_key = Some(key);
+        match self.init(key) {
+            Ok(()) => self.mode = KvMode::Device,
+            Err(why) => self.degrade_init(&why),
+        }
+    }
+
+    /// Build the initial slot set for this model, or report why device mode
+    /// cannot engage. Every layer allocates at once so a failure degrades
+    /// BEFORE any cache data is committed (clean: nothing to download).
+    fn init(&mut self, key: (usize, usize, usize)) -> Result<(), String> {
+        let (layer_count, row_len, _idx_dim) = key;
+        let free = crate::weights::free_vram().ok_or("cannot query free VRAM")?;
+        // T2.4 conservatism: budget = a quarter of the free VRAM at init.
+        // The rest stays available to the expert cache (which main.rs sizes
+        // from startup-free VRAM and grows toward its capacity), the weight
+        // residency set, activations, and fragmentation.
+        self.budget_bytes = free / 4;
+        let row_bytes = row_len.saturating_mul(F32_BYTES);
+        let want = layer_count
+            .saturating_mul(2)
+            .saturating_mul(INITIAL_CELLS)
+            .saturating_mul(row_bytes);
+        if want > self.budget_bytes {
+            return Err(format!(
+                "initial KV allocation {want} B exceeds budget {budget} B (free VRAM {free} B)",
+                budget = self.budget_bytes
+            ));
+        }
+        for _ in 0..layer_count {
+            let k = DeviceBuf::new(INITIAL_CELLS.saturating_mul(row_len))
+                .map_err(|e| format!("k buffer alloc failed: {e}"))?;
+            let v = DeviceBuf::new(INITIAL_CELLS.saturating_mul(row_len))
+                .map_err(|e| format!("v buffer alloc failed: {e}"))?;
+            self.slots.push(LayerSlot {
+                filled: 0,
+                ring_cells: 0,
+                // Indexer geometry: set at the layer's first index_append.
+                kpool: 0,
+                idx_dim: 0,
+                cap: INITIAL_CELLS,
+                k: Some(k),
+                v: Some(v),
+                // The ring is sized at the layer's first indexer append
+                // (kpool is per-layer and only known there).
+                ring: Vec::new(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Indexer key append (device mode only — the caller checks
+    /// [`device_mode`](Self::device_mode); host mode appends to
+    /// `state.index_cache` itself). Stores the row in this layer's bounded
+    /// ring: cell `t` at element offset `(t % kpool) * idx_dim`. A cell-0
+    /// append re-sizes the ring to this model's kpool (a model change on a
+    /// reused manager can carry a different compress ratio); a kpool change
+    /// MID-run is a wiring bug the CPU path carries too (compress_ratios is
+    /// fixed per model) — asserted, not papered over.
+    pub fn index_append(
+        &mut self,
+        layer: usize,
+        cell: usize,
+        k_raw: &[f32],
+        idx_dim: usize,
+        kpool: usize,
+    ) {
+        let n_slots = self.slots.len();
+        let slot = self
+            .slots
+            .get_mut(layer)
+            .unwrap_or_else(|| panic!("kv: layer {layer} beyond {n_slots} slots"));
+        assert_eq!(k_raw.len(), idx_dim, "kv: indexer key row length");
+        if cell == 0 {
+            // Fresh run: (re-)size the ring to this model's kpool.
+            slot.ring = vec![0.0; kpool.saturating_mul(idx_dim)];
+            slot.ring_cells = 0;
+        }
+        assert_eq!(
+            slot.ring.len(),
+            kpool.saturating_mul(idx_dim),
+            "kv: indexer kpool changed mid-run (ring {} != {kpool}x{idx_dim})",
+            slot.ring.len()
+        );
+        let off = (cell % kpool).saturating_mul(idx_dim);
+        assert!(off + idx_dim <= slot.ring.len(), "kv: indexer append out of ring range");
+        slot.ring[off..off + idx_dim].copy_from_slice(k_raw);
+        slot.ring_cells = cell + 1;
+        slot.kpool = kpool;
+        slot.idx_dim = idx_dim;
+    }
+
+    /// Gather the `kpool` member rows of the pool completing at `cell + 1`
+    /// (device mode only). The window is `[first_member, first_member +
+    /// kpool)` with `first_member = cell + 1 - kpool`; since a pool
+    /// completes exactly when `(cell + 1) % kpool == 0`,
+    /// `first_member % kpool == 0` and the ring holds the window in cell
+    /// order at elements `0..kpool * idx_dim`.
+    pub fn index_gather(
+        &self,
+        layer: usize,
+        first_member: usize,
+        kpool: usize,
+        idx_dim: usize,
+    ) -> Vec<f32> {
+        let slot = self
+            .slots
+            .get(layer)
+            .unwrap_or_else(|| panic!("kv: layer {layer} beyond {} slots", self.slots.len()));
+        // The ring-order identity: the gather window is the LAST kpool
+        // cells and a pool completes only at `(cell + 1) % kpool == 0`, so
+        // `first_member % kpool == 0` and the window sits at ring positions
+        // `0..kpool` in cell order. Asserted, not assumed.
+        assert_eq!(
+            first_member % kpool,
+            0,
+            "kv: gather window start {first_member} not pool-aligned (kpool {kpool})"
+        );
+        assert_eq!(
+            slot.ring.len(),
+            kpool.saturating_mul(idx_dim),
+            "kv: indexer kpool changed mid-run (ring {} != {kpool}x{idx_dim})",
+            slot.ring.len()
+        );
+        assert!(
+            slot.ring_cells >= first_member + kpool,
+            "kv: gather window [{first_member}, {}) beyond {} appended indexer cells",
+            first_member + kpool,
+            slot.ring_cells
+        );
+        let mut gathered = vec![0.0; kpool.saturating_mul(idx_dim)];
+        gathered.copy_from_slice(&slot.ring[..kpool * idx_dim]);
+        gathered
+    }
+
+    /// Try to append this token's k/v rows device-side (the per-token entry
+    /// point, todo #35). On success the rows are enqueued on the exec stream
+    /// at cell `cell` and the device pointers + staging slots come back in
+    /// [`KvAppend::Device`]. On any problem the manager degrades to host
+    /// mode (sticky, one-line notice) and the outcome says whether a
+    /// history download is owed ([`KvAppend::Degrade`]) or not
+    /// ([`KvAppend::Host`]).
+    pub fn try_append_kv(
+        &mut self,
+        layer: usize,
+        cell: usize,
+        k_row: &[f32],
+        v_row: &[f32],
+        ctx: &ExecCtx,
+    ) -> KvAppend {
+        if !matches!(self.mode, KvMode::Device) {
+            return KvAppend::Host;
+        }
+        // --- Phase A: contract checks (short slot borrows). ---
+        if self.slots.get(layer).is_none() {
+            return self.degrade_append(&format!(
+                "layer {layer} beyond {} slots (sync missing?)",
+                self.slots.len()
+            ));
+        }
+        // Fresh decode state on a reused manager: cell 0 with stale history
+        // means a new run started — drop the stale data (sync runs between
+        // ops: the exec stream is drained, the frees cannot race work).
+        if cell == 0 {
+            if let Some(slot) = self.slots.get_mut(layer) {
+                if slot.filled > 0 {
+                    slot.k = None;
+                    slot.v = None;
+                    slot.filled = 0;
+                    slot.cap = 0;
+                }
+            }
+        }
+        {
+            let slot = &self.slots[layer];
+            assert_eq!(
+                slot.filled, cell,
+                "kv: cache/state divergence on layer {layer} (filled {} != cell {cell}): \
+                 one DecodeState per manager, no mid-run backend switches",
+                slot.filled
+            );
+        }
+        assert_eq!(k_row.len(), self.row_len, "kv: k row length");
+        assert_eq!(v_row.len(), self.row_len, "kv: v row length");
+
+        // --- Phase B: capacity (grow on demand, doubling; gated). ---
+        // Growth is gated by the budget AND the live free VRAM (T2.4
+        // conservatism — see the module doc); a denied gate or a failed
+        // alloc/copy degrades the whole cache (history download owed).
+        let need = cell + 1;
+        if self.slots[layer].cap < need {
+            let row_bytes = self.row_len * F32_BYTES;
+            // Doubling — with the INITIAL_CELLS floor: a cell-0 reset on a
+            // reused manager leaves cap == 0, and 0*2 is still 0.
+            let new_cap = if self.slots[layer].cap == 0 {
+                INITIAL_CELLS
+            } else {
+                self.slots[layer].cap.saturating_mul(2)
+            };
+            // Allocated bytes today (every slot) + this slot's growth delta.
+            let cur_total: usize = self
+                .slots
+                .iter()
+                .map(|s| s.cap.saturating_mul(row_bytes).saturating_mul(2))
+                .sum();
+            let delta = new_cap
+                .saturating_sub(self.slots[layer].cap)
+                .saturating_mul(row_bytes)
+                .saturating_mul(2);
+            // A failed free-VRAM query reads as 0 → the gate denies → degrade
+            // (conservative: the host path is always available).
+            let free_now = crate::weights::free_vram().unwrap_or(0);
+            if !grow_ok(
+                cur_total.saturating_add(delta),
+                self.budget_bytes,
+                free_now,
+            ) {
+                return self.degrade_append(&format!(
+                    "capacity gate: {need} cells need {} B total \
+                     (budget {} B, free now {free_now} B)",
+                    cur_total.saturating_add(delta),
+                    self.budget_bytes
+                ));
+            }
+            if let Err(e) = self.grow_layer(layer, new_cap) {
+                return self.degrade_append(&format!(
+                    "capacity grow to {new_cap} cells failed: {e}"
+                ));
+            }
+        }
+
+        // --- Phase C: stage + append (T2.5 shape). ---
+        // Pinned slots → `cudaMemcpyAsync` H2D on the exec stream at the
+        // cell's element offset. The launch that follows is enqueued on the
+        // SAME stream after these copies, so same-stream in-order issue
+        // orders append-then-read; the caller returns the staging slots only
+        // after the op's D2H sync.
+        let row_bytes = self.row_len * F32_BYTES;
+        let elem_off = cell.saturating_mul(self.row_len);
+        let mut staged_k = match ctx.stage(row_bytes) {
+            Ok(s) => s,
+            Err(e) => return self.degrade_append(&format!("k staging failed: {e}")),
+        };
+        let mut staged_v = match ctx.stage(row_bytes) {
+            Ok(s) => s,
+            Err(e) => return self.degrade_append(&format!("v staging failed: {e}")),
+        };
+        staged_k.fill(k_row);
+        staged_v.fill(v_row);
+        // Buffer availability is guaranteed after Phase B (a None buffer
+        // implies cap == 0, which Phase B re-arms); the check is defensive
+        // — degrade rather than hand back a dangling pointer. Scoped so the
+        // borrow ends before any `degrade_append` (which needs `&mut self`).
+        let have_bufs = matches!(
+            self.slots.get(layer),
+            Some(LayerSlot {
+                k: Some(_),
+                v: Some(_),
+                ..
+            })
+        );
+        if !have_bufs {
+            return self.degrade_append("layer slot lost its device buffers");
+        }
+        let copy_err = {
+            let slot = &self.slots[layer];
+            let k_buf = slot.k.as_ref().expect("have_bufs checked");
+            let v_buf = slot.v.as_ref().expect("have_bufs checked");
+            ctx.h2d_async_at(k_buf, elem_off, &staged_k)
+                .and_then(|()| ctx.h2d_async_at(v_buf, elem_off, &staged_v))
+                .err()
+        };
+        if let Some(e) = copy_err {
+            return self.degrade_append(&format!("append copy failed: {e}"));
+        }
+        let (k_ptr, v_ptr) = {
+            let slot = &self.slots[layer];
+            (
+                slot.k.as_ref().expect("have_bufs checked").as_ptr(),
+                slot.v.as_ref().expect("have_bufs checked").as_ptr(),
+            )
+        };
+        self.slots[layer].filled = cell + 1;
+        KvAppend::Device {
+            k_ptr,
+            v_ptr,
+            staged_k,
+            staged_v,
+        }
+    }
+
+    /// Grow one layer's buffers to `new_cap` cells: allocate both, copy the
+    /// appended history over (synchronous D2D on the NULL stream — between
+    /// ops the exec stream is drained, so no in-flight work references the
+    /// old buffers and they are droppable as soon as the copy returns),
+    /// then swap the pointers in. A failure at any step leaves the slot's
+    /// state untouched (old buffers still valid; the new ones RAII-free).
+    fn grow_layer(&mut self, layer: usize, new_cap: usize) -> Result<(), CudaError> {
+        let row_bytes = self.row_len * F32_BYTES;
+        let filled = self.slots[layer].filled;
+        let bytes = filled.saturating_mul(row_bytes);
+        let new_k = DeviceBuf::new(new_cap.saturating_mul(self.row_len))?;
+        let new_v = DeviceBuf::new(new_cap.saturating_mul(self.row_len))?;
+        // A fresh slot (cell-0 reset) has no history to copy: `filled == 0`
+        // is the invariant whenever the buffers are None.
+        if bytes > 0 {
+            let old_k = self.slots[layer].k.as_ref().expect("grow: k buffer missing").as_ptr();
+            let old_v = self.slots[layer].v.as_ref().expect("grow: v buffer missing").as_ptr();
+            d2d_copy(new_k.as_ptr(), old_k, bytes)?;
+            d2d_copy(new_v.as_ptr(), old_v, bytes)?;
+        }
+        let slot = &mut self.slots[layer];
+        slot.k = Some(new_k);
+        slot.v = Some(new_v);
+        slot.cap = new_cap;
+        Ok(())
+    }
+
+    /// Degrade recovery (todo #35): copy every device-resident layer's k/v
+    /// history back into the graph's host caches, reconstruct the indexer
+    /// ring's window in `index_cache`, then drop the device buffers. Called
+    /// by the decode mirror after a [`KvAppend::Degrade`] outcome — BEFORE
+    /// the host-mode attention reads the caches — so the host path never
+    /// computes from a cache missing its past. `states` is the same
+    /// `state.qsa` slice the manager has been appending to (slot `l` ↔
+    /// `states[l]`). Single-threaded decode: between ops the exec stream is
+    /// drained, so the synchronous D2H downloads are safe.
+    pub fn download_history(&mut self, states: &mut [QsaLayerState]) {
+        let row_len = self.row_len;
+        for (l, slot) in self.slots.iter_mut().enumerate() {
+            let Some(st) = states.get_mut(l) else {
+                continue;
+            };
+            // k/v history: FULL download — attention reads the caches from
+            // cell 0, so every cell must land.
+            let elems = slot.filled.saturating_mul(row_len);
+            if elems > 0 {
+                // Best-effort download: a failed D2H here cannot be acted
+                // on (the manager is already in host mode and the notice
+                // has fired); the host path continues from whatever landed.
+                let mut k_hist = vec![0.0f32; elems];
+                let mut v_hist = vec![0.0f32; elems];
+                if let Some(k) = slot.k.as_ref() {
+                    let _ = k.download_range(0, &mut k_hist);
+                }
+                if let Some(v) = slot.v.as_ref() {
+                    let _ = v.download_range(0, &mut v_hist);
+                }
+                st.k_cache.extend_from_slice(&k_hist);
+                st.v_cache.extend_from_slice(&v_hist);
+            }
+            // Indexer history: the host path's pool gather reads a window
+            // of the LAST kpool cells at ABSOLUTE cell offsets, so
+            // reconstruct `index_cache` long enough for the next gather:
+            // the cells the ring still holds go at their flat offsets;
+            // the older prefix is never read by any future gather (the
+            // next window starts at `first_member >= ring_cells - kpool +
+            // 1` — the pool completing after this token cannot reach back
+            // further than the ring's oldest cell) and is zero-filled.
+            // Degrade = the old behavior's RAM (the pre-todo-#35 cache
+            // grew unbounded anyway).
+            if !slot.ring.is_empty() {
+                let kpool = slot.kpool;
+                let idx_dim = slot.idx_dim;
+                let cells = slot.ring_cells;
+                let known_from = cells.saturating_sub(kpool);
+                st.index_cache.resize(cells * idx_dim, 0.0);
+                for c in known_from..cells {
+                    let src = (c % kpool) * idx_dim;
+                    st.index_cache[c * idx_dim..(c + 1) * idx_dim]
+                        .copy_from_slice(&slot.ring[src..src + idx_dim]);
+                }
+            }
+        }
+        // History is home: drop every device buffer + ring (host mode never
+        // reads them again; the mode is sticky).
+        self.slots.clear();
+    }
+
+    /// One-line notice + sticky host mode (init-time degrade: no history
+    /// exists yet, nothing to download).
+    fn degrade_init(&mut self, why: &str) {
+        self.mode = KvMode::Host;
+        self.slots.clear();
+        eprintln!(
+            "barellm-cuda: device KV cache disabled ({why}); \
+             falling back to host cache append + per-call re-upload"
+        );
+    }
+
+    /// One-line notice + sticky host mode (mid-run degrade: the caller owes
+    /// a [`download_history`](Self::download_history) before host-mode
+    /// attention reads the caches).
+    fn degrade_append(&mut self, why: &str) -> KvAppend {
+        self.mode = KvMode::Host;
+        eprintln!(
+            "barellm-cuda: device KV cache degraded ({why}); \
+             falling back to host cache append + per-call re-upload"
+        );
+        KvAppend::Degrade
+    }
+}
+
+impl Default for KvCacheManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The growth gate (pure — unit-tested without a GPU): may the cache grow to
+/// `new_total` bytes? Two checks (T2.4 conservatism precedent):
+/// (a) `new_total <= budget` = the init-time budget (a quarter of the free
+/// VRAM) caps total device KV;
+/// (b) `new_total <= free_now / 2` — re-checked at every grow event against
+/// live free VRAM, leaving the other half to the expert cache / weights /
+/// activations / fragmentation.
+fn grow_ok(new_total: usize, budget: usize, free_now: usize) -> bool {
+    new_total <= budget && new_total <= free_now / 2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A hand-built device-mode manager (no CUDA needed): the ring logic is
+    /// pure host code, so the tests below drive it directly.
+    fn ring_manager(layer_count: usize) -> KvCacheManager {
+        let mut mgr = KvCacheManager::new();
+        mgr.mode = KvMode::Device;
+        mgr.row_len = 512;
+        mgr.slots = (0..layer_count)
+            .map(|_| LayerSlot {
+                filled: 0,
+                ring_cells: 0,
+                kpool: 0,
+                idx_dim: 0,
+                cap: 0,
+                k: None,
+                v: None,
+                ring: Vec::new(),
+            })
+            .collect();
+        mgr
+    }
+
+    /// The ring gather reproduces the flat-cache window: simulate a run of
+    /// tokens appending indexer rows, gathering at every pool boundary, and
+    /// compare against the same gather over a flat `index_cache` (the graph
+    /// layout `[cell * idx_dim]`). This is the correctness pin for bounding
+    /// `index_cache` on the GPU path (risk (e)): the pool gather reads only
+    /// the last `kpool` cells, and the ring holds exactly those.
+    #[test]
+    fn index_ring_gather_matches_flat_cache() {
+        let idx_dim = 128usize;
+        let kpool = 4usize;
+        let mut mgr = ring_manager(1);
+
+        // A flat reference cache (the old host behavior) + a deterministic
+        // row generator shared by both paths.
+        let mut flat: Vec<f32> = Vec::new();
+        let mut rs: u64 = 0x1234_5678_9abc_def0;
+        let mut row = || {
+            (0..idx_dim)
+                .map(|_| {
+                    rs = rs
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    ((rs >> 33) as f32) / ((u32::MAX) as f32)
+                })
+                .collect::<Vec<f32>>()
+        };
+
+        // 40 tokens = 10 pools of 4 (kpool = 4): gather at every boundary.
+        for t in 0..40 {
+            let k_raw = row();
+            // The decode mirror appends BEFORE the pool bookkeeping (the
+            // current token is the pool's kpool-th member).
+            mgr.index_append(0, t, &k_raw, idx_dim, kpool);
+            flat.extend_from_slice(&k_raw);
+            if (t + 1) % kpool == 0 {
+                let first_member = t + 1 - kpool;
+                let gathered = mgr.index_gather(0, first_member, kpool, idx_dim);
+                let mut expected = vec![0.0; kpool * idx_dim];
+                for m in 0..kpool {
+                    let cell = first_member + m;
+                    expected[m * idx_dim..(m + 1) * idx_dim]
+                        .copy_from_slice(&flat[cell * idx_dim..(cell + 1) * idx_dim]);
+                }
+                assert_eq!(
+                    gathered, expected,
+                    "ring gather diverged from the flat cache at token {t}"
+                );
+            }
+        }
+        // The ring stays bounded: kpool cells, not t+1.
+        assert_eq!(mgr.slots[0].ring.len(), kpool * idx_dim);
+    }
+
+    /// A cell-0 append re-sizes the ring (model change on a reused manager:
+    /// a different compress ratio starts clean) and a mid-run kpool change
+    /// is caught, not papered over.
+    #[test]
+    fn index_ring_resets_at_cell_zero() {
+        let idx_dim = 128usize;
+        let mut mgr = ring_manager(1);
+        mgr.index_append(0, 0, &vec![1.0; idx_dim], idx_dim, 4);
+        mgr.index_append(0, 1, &vec![2.0; idx_dim], idx_dim, 4);
+        assert_eq!(mgr.slots[0].ring.len(), 4 * idx_dim);
+        // Cell 0 of a "new run" re-sizes to a different kpool.
+        mgr.index_append(0, 0, &vec![3.0; idx_dim], idx_dim, 8);
+        assert_eq!(mgr.slots[0].ring.len(), 8 * idx_dim);
+        assert_eq!(&mgr.slots[0].ring[..idx_dim], &vec![3.0; idx_dim][..]);
+        // Mid-run kpool change: the gather's assert fires (the CPU path
+        // carries the same constraint — compress_ratios is fixed per model).
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mgr.index_gather(0, 0, 4, idx_dim);
+        }));
+        assert!(res.is_err(), "mid-run kpool change must be caught");
+    }
+
+    /// Degrade reconstruction: when a mid-run degrade downloads history,
+    /// the ring's cells must land in `index_cache` at their ABSOLUTE cell
+    /// offsets (the host gather reads flat-cache windows), the older
+    /// prefix is zero (never read by any future gather window), and the
+    /// reconstructed cache feeds the host gather the same window the ring
+    /// would have (risk (e)/(f): degrade-never-break on the indexer side).
+    #[test]
+    fn degrade_reconstructs_index_cache_window() {
+        let idx_dim = 8usize;
+        let kpool = 4usize;
+        let mut mgr = ring_manager(1);
+
+        // Deterministic rows; run 10 tokens (not a pool boundary), then
+        // degrade: the ring holds cells 6..10, cells 0..6 are lost.
+        let mut rows: Vec<Vec<f32>> = Vec::new();
+        let mut rs: u64 = 0xabcd_ef01_2345_6789;
+        for _ in 0..10 {
+            rows.push(
+                (0..idx_dim)
+                    .map(|_| {
+                        rs = rs
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        (rs >> 33) as f32
+                    })
+                    .collect(),
+            );
+        }
+        for (t, row) in rows.iter().enumerate() {
+            mgr.index_append(0, t, row, idx_dim, kpool);
+        }
+        mgr.slots[0].filled = 0; // no k/v history (k/v needs a real device)
+
+        let mut states = vec![QsaLayerState {
+            k_cache: Vec::new(),
+            v_cache: Vec::new(),
+            index_cache: Vec::new(),
+            kpool: Vec::new(),
+            pool_idxs: Vec::new(),
+            n_pool: 0,
+        }];
+        mgr.download_history(&mut states);
+
+        // The cache is long enough for the next window and holds the ring's
+        // cells at their flat offsets.
+        assert_eq!(states[0].index_cache.len(), 10 * idx_dim);
+        for c in 6..10 {
+            assert_eq!(
+                &states[0].index_cache[c * idx_dim..(c + 1) * idx_dim],
+                &rows[c][..],
+                "cell {c} did not land at its flat offset"
+            );
+        }
+        // The lost prefix is zero-filled (never read by a future gather —
+        // the next window starts at first_member >= 10 - 4 + 1 = 7).
+        for c in 0..6 {
+            assert!(
+                states[0].index_cache[c * idx_dim..(c + 1) * idx_dim]
+                    .iter()
+                    .all(|&x| x == 0.0),
+                "cell {c} prefix should be zero"
+            );
+        }
+        // The host gather (flat-cache window read, the degraded path) over
+        // the reconstructed cache must see the ring's rows. The next
+        // boundary's window starts at first_member >= 10 - 4 + 1 = 7; its
+        // cells 7..10 overlap the reconstructed cells 7..9 (cell 10 is
+        // supplied by the host-mode appends that follow the degrade — the
+        // cache grows by idx_dim per token from its reconstructed length).
+        let first_member = 7;
+        for m in 0..3 {
+            let cell = first_member + m;
+            assert_eq!(
+                &states[0].index_cache[cell * idx_dim..(cell + 1) * idx_dim],
+                &rows[cell][..],
+                "host gather diverged at cell {cell}"
+            );
+        }
+        // Host-mode appends after the degrade extend the cache and the
+        // window then reads fully in range.
+        states[0].index_cache.extend_from_slice(&rows[0]); // token 10's row
+        let mut host_window = vec![0.0; kpool * idx_dim];
+        for m in 0..kpool {
+            let cell = first_member + m;
+            host_window[m * idx_dim..(m + 1) * idx_dim]
+                .copy_from_slice(&states[0].index_cache[cell * idx_dim..(cell + 1) * idx_dim]);
+        }
+        for m in 0..3 {
+            assert_eq!(
+                &host_window[m * idx_dim..(m + 1) * idx_dim],
+                &rows[7 + m][..]
+            );
+        }
+        assert_eq!(&host_window[3 * idx_dim..], &rows[0][..]);
+    }
+
+    /// The growth gate is a conjunction of the two conservatism checks.
+    #[test]
+    fn grow_gate_checks_budget_and_live_free() {
+        // Both checks pass.
+        assert!(grow_ok(100, 200, 400));
+        // Budget violated.
+        assert!(!grow_ok(300, 200, 1000));
+        // Live-free/2 violated even though the budget allows it.
+        assert!(!grow_ok(300, 1000, 400));
+        // Zero free VRAM denies any growth.
+        assert!(!grow_ok(1, 1000, 0));
+        // Exact boundaries are inclusive.
+        assert!(grow_ok(200, 200, 400));
+        assert!(grow_ok(200, 1000, 400));
+    }
+
+    /// Sizing math: the verified shape's initial allocation and per-token
+    /// bytes, pinned against hand computation (the plan's VRAM figures:
+    /// 40 KB/token → ~168 MB @4k → ~2.7 GB @64k).
+    #[test]
+    fn sizing_math_matches_hand_computation() {
+        // Verified shape: 10 QSA layers, n_head_kv=2, head_dim=256.
+        let row_len = 2 * 256; // 512 floats/cell
+        let row_bytes = row_len * F32_BYTES; // 2048 B
+        // Per token, all layers, k+v: 10 × 2 × 2048 = 40,960 B = 40 KB.
+        let per_token = 10 * 2 * row_bytes;
+        assert_eq!(per_token, 40_960);
+        assert_eq!(per_token * 4096, 167_772_160); // ~168 MB @4k (plan figure)
+        // ~2.7 GB @64k (plan figure).
+        assert!(per_token * 65_536 > 2_600_000_000 && per_token * 65_536 < 2_800_000_000);
+        // Initial allocation: 10 layers × 2 × 1024 cells × 2048 B.
+        let initial = 10 * 2 * INITIAL_CELLS * row_bytes;
+        assert_eq!(initial, 41_943_040); // ~40 MiB
+    }
+
+    /// Degrade-never-break, CPU-only: with no usable CUDA device the sync
+    /// degrades to host mode (never panics, never fails the decode), and
+    /// the device-mode accessor reports false. Runs under the gate's
+    /// `CUDA_VISIBLE_DEVICES=""`; skips (without initializing a context) if
+    /// a device IS visible.
+    #[test]
+    fn sync_without_cuda_degrades_to_host() {
+        if crate::Cuda::init().is_ok() {
+            eprintln!("skipped: CUDA device visible (would initialize a context)");
+            return;
+        }
+        let mut mgr = KvCacheManager::new();
+        mgr.sync(10, 512, 128);
+        assert!(!mgr.device_mode());
+        // Sticky: a second sync stays host.
+        mgr.sync(10, 512, 128);
+        assert!(!mgr.device_mode());
+        // download_history with nothing device-resident is a no-op.
+        let mut states = vec![QsaLayerState {
+            k_cache: Vec::new(),
+            v_cache: Vec::new(),
+            index_cache: Vec::new(),
+            kpool: Vec::new(),
+            pool_idxs: Vec::new(),
+            n_pool: 0,
+        }];
+        mgr.download_history(&mut states);
+        assert!(states[0].k_cache.is_empty());
+        assert!(states[0].v_cache.is_empty());
+    }
+}

@@ -269,6 +269,20 @@ pub fn device_sync() -> Result<(), CudaError> {
     check(unsafe { cudaDeviceSynchronize() }, "cudaDeviceSynchronize")
 }
 
+/// Synchronous device-to-device copy of `bytes` from `src` to `dst` (the
+/// KV cache's grow-and-copy, todo #35). Runs on the NULL stream (the
+/// synchronous [`cudaMemcpy`] above): it blocks the host until the copy is
+/// complete, so callers must ensure no in-flight work touches either
+/// buffer — the decode path grows only between ops (every `gpu_*` op ends
+/// with one `d2h_sync`, and blocking-stream semantics make that NULL-stream
+/// copy drain the exec stream first).
+pub fn d2d_copy(dst: CUdeviceptr, src: CUdeviceptr, bytes: usize) -> Result<(), CudaError> {
+    check(
+        unsafe { cudaMemcpy(dst as *mut _, src as *const _, bytes, MEMCPY_DEVICE_TO_DEVICE) },
+        "cudaMemcpy D2D",
+    )
+}
+
 /// A created CUDA stream (RAII).
 ///
 /// Todo #33: this is the decode exec stream — every kernel launch and every
@@ -595,6 +609,50 @@ impl ExecCtx {
                 )
             },
             "cudaMemcpyAsync H2D",
+        )
+    }
+
+    /// Enqueue an asynchronous H2D copy on the exec stream: `pinned.len()`
+    /// bytes from the pinned staging buffer into `buf` starting at element
+    /// `elem_off` (the KV-cache append pattern, todo #35: the destination is
+    /// a persistent [`DeviceBuf`] region, not an arena scratch slot).
+    /// Ordering: the copy is enqueued after everything earlier on the
+    /// stream and before everything later (the attention launch that reads
+    /// it — same-stream in-order issue). The caller must keep `pinned`
+    /// alive and untouched until the stream has drained past this copy (the
+    /// [`Pinned`] slot lifecycle: return it only after the op's D2H sync).
+    pub fn h2d_async_at(
+        &self,
+        buf: &DeviceBuf<f32>,
+        elem_off: usize,
+        pinned: &Pinned,
+    ) -> Result<(), CudaError> {
+        let bytes = pinned.len();
+        assert_eq!(
+            bytes % std::mem::size_of::<f32>(),
+            0,
+            "h2d_async_at: copy length not f32-aligned"
+        );
+        let end = elem_off
+            .checked_add(bytes / std::mem::size_of::<f32>())
+            .expect("h2d_async_at: element offset overflow");
+        assert!(
+            end <= buf.len(),
+            "h2d_async_at: append [{elem_off}, {end}) past buffer end {}",
+            buf.len()
+        );
+        let byte_off = elem_off * std::mem::size_of::<f32>();
+        check(
+            unsafe {
+                cudaMemcpyAsync(
+                    (buf.as_ptr() + byte_off) as *mut _,
+                    pinned.ptr() as *const _,
+                    bytes,
+                    MEMCPY_HOST_TO_DEVICE,
+                    self.stream.handle(),
+                )
+            },
+            "cudaMemcpyAsync H2D append",
         )
     }
 

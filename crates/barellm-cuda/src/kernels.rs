@@ -2611,6 +2611,110 @@ pub fn gpu_attention_sel(
     Ok(out)
 }
 
+/// GPU attention_sel with **device-resident** k/v caches (todo #35): the KV
+/// rows live in persistent per-layer device buffers (the
+/// [`KvCacheManager`](crate::kv::KvCacheManager) appends one row per token);
+/// only q/sel shuttle per call. This is the device-residency variant of
+/// [`gpu_attention_sel`]: the big O(context) k/v tensors stay in VRAM across
+/// tokens, so their per-call pinned staging + H2D upload (~168 MB/token @4k,
+/// ~2.7 GB @64k for the verified shape) is eliminated entirely.
+///
+/// Uses the SAME `ATTENTION_SEL_KERNEL_SRC` kernel — byte-identical text, no
+/// kernel-side change: the kernel reads `k`/`v` through raw pointers with no
+/// host-side dependency, and the device buffers hold the exact same bytes in
+/// the exact same cell-major layout (`[cell * n_kv_heads * head_dim]`) the
+/// host cache did, so the output bits are unchanged (T1 for the residency
+/// change — same argument as [`gpu_matvec_f32_dev`]'s weight residency).
+/// `k_ptr`/`v_ptr` must each point at `n_kv * n_kv_heads * head_dim`
+/// contiguous device f32 — the manager's capacity contract guarantees this
+/// for the `n_kv` passed.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_attention_sel_dev(
+    kernel: &Kernel,
+    q: &[f32],
+    k_ptr: CUdeviceptr,
+    v_ptr: CUdeviceptr,
+    sel: &[f32],
+    n_q: usize,
+    n_kv: usize,
+    n_q_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    kq_scale: f32,
+    block_dim: u32,
+    ctx: &ExecCtx,
+) -> Result<Vec<f32>, CudaError> {
+    let q_row_len = n_q_heads * head_dim;
+    assert_eq!(q.len(), n_q * q_row_len, "gpu_attn_dev: q length");
+    assert_eq!(sel.len(), n_q * n_kv, "gpu_attn_dev: sel length");
+    let total = n_q * n_q_heads;
+    if total == 0 {
+        return Ok(vec![]);
+    }
+
+    // Stage only q + sel; the k/v device pointers go straight to the
+    // kernel. Scratch arena + pinned staging (todo #33): mirror of
+    // gpu_attention_sel — same sync policy, only the k/v uploads differ
+    // (device residency, todo #35).
+    let f4 = std::mem::size_of::<f32>();
+    let nq = q.len() * f4;
+    let nsel = sel.len() * f4;
+    let dq = ctx.scratch(nq)?;
+    let dsel = ctx.scratch(nsel)?;
+    let dout = ctx.scratch(nq)?;
+    let mut sq = ctx.stage(nq)?;
+    let mut ssel = ctx.stage(nsel)?;
+    sq.fill(q);
+    ssel.fill(sel);
+    ctx.h2d_async(&dq, &sq)?;
+    ctx.h2d_async(&dsel, &ssel)?;
+
+    let mut aq: CUdeviceptr = dq.ptr();
+    let mut ak: CUdeviceptr = k_ptr;
+    let mut av: CUdeviceptr = v_ptr;
+    let mut asel: CUdeviceptr = dsel.ptr();
+    let mut ao: CUdeviceptr = dout.ptr();
+    let mut an_q: i32 = n_q as i32;
+    let mut an_kv: i32 = n_kv as i32;
+    let mut aq_h: i32 = n_q_heads as i32;
+    let mut akv_h: i32 = n_kv_heads as i32;
+    let mut ahd: i32 = head_dim as i32;
+    let mut ascale: f32 = kq_scale;
+    let arg_ptrs: [*mut std::ffi::c_void; 11] = [
+        &mut aq as *mut CUdeviceptr as *mut _,
+        &mut ak as *mut CUdeviceptr as *mut _,
+        &mut av as *mut CUdeviceptr as *mut _,
+        &mut asel as *mut CUdeviceptr as *mut _,
+        &mut ao as *mut CUdeviceptr as *mut _,
+        &mut an_q as *mut i32 as *mut _,
+        &mut an_kv as *mut i32 as *mut _,
+        &mut aq_h as *mut i32 as *mut _,
+        &mut akv_h as *mut i32 as *mut _,
+        &mut ahd as *mut i32 as *mut _,
+        &mut ascale as *mut f32 as *mut _,
+    ];
+    let grid_x = ((total as u32) + block_dim - 1) / block_dim;
+    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError {
+            code: last,
+            message: "cudaGetLastError after launch".into(),
+            context: "gpu_attention_sel_dev",
+        });
+    }
+
+    // Sync D2H = the op's one host wait; drains the stream (todo #33).
+    let mut out = vec![0.0f32; q.len()];
+    ctx.d2h_sync(&dout, &mut out)?;
+    ctx.give(dq);
+    ctx.give(dsel);
+    ctx.give(dout);
+    ctx.unstage(sq);
+    ctx.unstage(ssel);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3259,6 +3363,76 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         .expect("gpu attention_sel masked");
         assert_eq!(cpu_zero, vec![0.0; n_q * q_row_len]);
         assert_eq!(gpu_zero, vec![0.0; n_q * q_row_len]);
+    }
+
+    /// Parity: the device-resident KV variant (todo #35) must be
+    /// bit-identical to the host-slice wrapper — same kernel text, same
+    /// operand bytes, only the k/v data path differs (the T1 residency
+    /// argument). The k/v rows are uploaded to persistent `DeviceBuf`s in
+    /// the cell-major layout the KV manager uses, then read in place. Also
+    /// anchors the CPU golden at the documented tolerance. GPU-only: skips
+    /// under the gate's `CUDA_VISIBLE_DEVICES=""`.
+    #[test]
+    fn gpu_attention_sel_dev_matches_host_wrapper() {
+        let some_kernel = match attention_sel_kernel_or_skip() {
+            Some(k) => k,
+            None => return,
+        };
+
+        let n_q = 1usize;
+        let n_kv = 8usize;
+        let n_q_heads = 4usize;
+        let n_kv_heads = 2usize; // ratio 2
+        let head_dim = 64usize;
+        let kq_scale = 0.125f32;
+
+        let q_row_len = n_q_heads * head_dim;
+        let kv_row_len = n_kv_heads * head_dim;
+
+        let mut rs: u64 = 0x9a8b_7c6d_5e4f_3021;
+        let mut nd = || {
+            rs = rs.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((rs >> 33) as f32) / ((u32::MAX) as f32) * 0.6 - 0.3 // tame [-0.3, 0.3]
+        };
+        let q: Vec<f32> = (0..n_q * q_row_len).map(|_| nd()).collect();
+        let k: Vec<f32> = (0..n_kv * kv_row_len).map(|_| nd()).collect();
+        let v: Vec<f32> = (0..n_kv * kv_row_len).map(|_| nd()).collect();
+        // Partially masked: keep cells 0..5, mask 6,7 with -inf.
+        let sel: Vec<f32> = (0..n_q * n_kv).map(|i| if i < 6 { 0.0 } else { f32::NEG_INFINITY }).collect();
+
+        let ctx = test_ctx();
+
+        // Host-slice wrapper (the pre-todo-#35 path) + CPU golden.
+        let host_out = gpu_attention_sel(
+            &some_kernel, &q, &k, &v, &sel, n_q, n_kv, n_q_heads, n_kv_heads, head_dim, kq_scale, 256, &ctx,
+        )
+        .expect("gpu attention_sel host");
+        let mut cpu_out = vec![0.0f32; n_q * q_row_len];
+        attention_sel(
+            &mut cpu_out, &q, &k, &v, &sel, n_q, n_kv, n_q_heads, n_kv_heads, head_dim, kq_scale,
+        );
+
+        // Device-resident variant: upload the k/v rows to persistent
+        // DeviceBufs (the KV manager's cell-major layout) and read in place.
+        let dk = DeviceBuf::new(k.len()).unwrap();
+        let dv = DeviceBuf::new(v.len()).unwrap();
+        dk.upload(&k).unwrap();
+        dv.upload(&v).unwrap();
+        let dev_out = gpu_attention_sel_dev(
+            &some_kernel, &q, dk.as_ptr(), dv.as_ptr(), &sel,
+            n_q, n_kv, n_q_heads, n_kv_heads, head_dim, kq_scale, 256, &ctx,
+        )
+        .expect("gpu attention_sel dev");
+
+        // T1: same kernel + same operand bytes => bit-identical outputs.
+        assert_eq!(host_out, dev_out, "device-resident KV must be bit-identical to the host path");
+        // Tier-2 anchor against the CPU golden (expf softmax budget).
+        for (i, (&a, &b)) in cpu_out.iter().zip(dev_out.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-5 + 1e-5 * a.abs(),
+                "out[{i}]: cpu {a} vs dev {b}"
+            );
+        }
     }
 
     /// Build the gdn_l2_norm kernel, or skip if no GPU is available.
