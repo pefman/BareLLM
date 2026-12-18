@@ -23,7 +23,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use barellm_core::model::budget::{
-    plan, Consumer, MachineSample, MemoryPlan, PlanInput, Workload,
+    plan, Consumer, MachineSample, MemoryPlan, PlanInput, Placement, Workload,
 };
 use barellm_tok::vocab::Vocab;
 
@@ -327,9 +327,12 @@ pub(crate) struct GpuDecoder<'a> {
     pub(crate) config: &'a barellm_core::model::loader::ModelConfig,
     pub(crate) ple: &'a barellm_core::model::loader::PleConfig,
     pub(crate) top: &'a barellm_core::model::loader::TopWeights,
-    /// Block loader typed to the GPU mirror's error (`DecodeError`).
+    /// Block loader typed to the GPU mirror's error (`DecodeError`). Hands
+    /// back a SHARED `Arc<BlockWeights>` (todo #67): the closure reads from
+    /// the `GpuCtx`'s one `BlockSource` (preload or disk arm), so gen and
+    /// serve share a single source instance by construction.
     pub(crate) load_block: &'a mut dyn FnMut(usize) -> std::result::Result<
-        barellm_core::model::loader::BlockWeights,
+        Arc<barellm_core::model::loader::BlockWeights>,
         barellm_cuda::DecodeError,
     >,
     pub(crate) ple_rows: &'a dyn barellm_core::model::loader::PleRowSource,
@@ -546,6 +549,13 @@ pub struct GpuCtx {
     pub(crate) experts: std::cell::RefCell<barellm_cuda::BarellmExpertProvider>,
     /// Resident expert slots (planner-sized, [`size_run`]) — gen logs it.
     pub(crate) vram_experts: usize,
+    /// The ONE trunk-block source for this context (todo #67, SF3): both
+    /// decode closures (`gen` main + `serve` decode_request) read from this
+    /// instance. Arm chosen by [`trunk_source_arm`] (planner-driven by
+    /// default, `BARELLM_TRUNK_PLACEMENT` override). Boxed dyn because the
+    /// arm is decided at construction; the source owns its model handle
+    /// (Arc), never a borrow of the context.
+    pub(crate) blocks: Box<dyn crate::barellm_loader::BlockSource>,
 }
 
 /// VRAM held back for the non-expert decode state — per-token block
@@ -624,19 +634,75 @@ pub(crate) fn size_run(
     Ok((chosen, vram_slots, chosen.ram_expert_slots as usize))
 }
 
+/// The env knob that overrides the planner's trunk placement for the GPU
+/// decode path (todo #67): `auto` (default; unset/empty too) follows the
+/// plan, `vram`/`ram` force preload, `stream` forces disk (debug only —
+/// Task 8's A/B measurement compares the arms on the same machine).
+pub(crate) const TRUNK_PLACEMENT_KNOB: &str = "BARELLM_TRUNK_PLACEMENT";
+
+/// Which [`crate::barellm_loader::BlockSource`] arm backs the GPU decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrunkArm {
+    /// [`crate::barellm_loader::PreloadedBlocks`]: whole trunk read once at
+    /// startup, served by shared Arc (planner `Vram`/`Ram` outcome).
+    Preload,
+    /// [`crate::barellm_loader::DiskBlocks`]: stream per token — today's
+    /// behavior (planner `Stream` outcome; also the CPU path's default).
+    Stream,
+}
+
+/// Map the `BARELLM_TRUNK_PLACEMENT` knob + the planner's trunk placement
+/// to the block-source arm. PURE (no device, no env read here — the caller
+/// passes the knob value) so the default build tests it directly:
+/// - `None`/empty/whitespace/`auto` → plan-driven (`Vram`/`Ram` → Preload,
+///   `Stream` → Stream);
+/// - exact lowercase `vram`/`ram` → force Preload; `stream` → force Stream
+///   (surrounding whitespace is trimmed; the value itself must match
+///   exactly — case-sensitive);
+/// - anything else → `Err` (loud beats a silently-wrong A/B: gen
+///   hard-fails, serve falls back to CPU with the reason logged).
+#[allow(
+    dead_code,
+    reason = "only GpuCtx::new (cfg feature = gpu) calls this; the default build keeps the pure knob tests runnable"
+)]
+pub(crate) fn trunk_source_arm(
+    knob: Option<&str>,
+    placement: Placement,
+) -> Result<TrunkArm, String> {
+    let value = knob.unwrap_or("").trim();
+    if value.is_empty() || value == "auto" {
+        return Ok(match placement {
+            Placement::Vram | Placement::Ram => TrunkArm::Preload,
+            Placement::Stream => TrunkArm::Stream,
+        });
+    }
+    match value {
+        "vram" | "ram" => Ok(TrunkArm::Preload),
+        "stream" => Ok(TrunkArm::Stream),
+        other => Err(format!(
+            "invalid {TRUNK_PLACEMENT_KNOB} value '{other}' (expected auto|vram|ram|stream)"
+        )),
+    }
+}
+
 #[cfg(feature = "gpu")]
 impl GpuCtx {
     /// Build the GPU decode context: planner-sized expert slots
     /// ([`size_run`] — `budget::plan` with the M10 two-pass override, or an
     /// explicit `--expert-cache` VRAM override), the three-level expert
-    /// provider reading the .barellm file directly, and the kernel context.
-    /// Extracted from `gen_cmd` so `gen` and `serve` size and initialize
-    /// identically (one source of truth — the memory plan is logged HERE,
-    /// both paths report it). Errors are strings the caller logs and
-    /// decides on: gen hard-fails (the user asked for GPU), serve falls
-    /// back to CPU.
+    /// provider reading the .barellm file directly, the kernel context, and
+    /// the ONE trunk-block source for this context (todo #67:
+    /// [`trunk_source_arm`] — planner-driven preload/stream, or a
+    /// `BARELLM_TRUNK_PLACEMENT` override). Extracted from `gen_cmd` so
+    /// `gen` and `serve` size and initialize identically (one source of
+    /// truth — the memory plan is logged HERE, both paths report it). The
+    /// model arrives as an `Arc` because the disk arm owns a handle to it
+    /// (SF3: the context is stored by value inside `Engine`, which owns the
+    /// model — a borrowing source would be self-referential). Errors are
+    /// strings the caller logs and decides on: gen hard-fails (the user
+    /// asked for GPU), serve falls back to CPU.
     pub(crate) fn new(
-        model: &BarellmLoadedModel,
+        model: &Arc<BarellmLoadedModel>,
         model_path: &Path,
         expert_cache: Option<usize>,
     ) -> std::result::Result<Self, String> {
@@ -675,6 +741,59 @@ impl GpuCtx {
             "barellm gpu: expert sizing: {vram_experts} VRAM slots, {ram_tier} RAM tier slots"
         );
 
+        // todo #67: trunk block source arm — planner-driven by default,
+        // BARELLM_TRUNK_PLACEMENT override (Task 8's A/B). Read HERE: this
+        // constructor is the single place gen and serve build the context.
+        // An invalid knob value fails loudly (gen hard-fails, serve falls
+        // back to CPU with the reason logged).
+        let knob = std::env::var(TRUNK_PLACEMENT_KNOB).ok();
+        let arm = trunk_source_arm(knob.as_deref(), plan_out.trunk)?;
+        let explicit = knob
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && *v != "auto");
+        let (blocks, source) = match arm {
+            TrunkArm::Preload => {
+                eprintln!(
+                    "barellm gpu: preloading {} trunk blocks (streaming shape — no routed experts)…",
+                    model.config.trunk_layers
+                );
+                let t0 = std::time::Instant::now();
+                let pre = crate::barellm_loader::PreloadedBlocks::preload_all(model)?;
+                eprintln!(
+                    "barellm gpu: trunk preload done in {:.1}s",
+                    t0.elapsed().as_secs_f64()
+                );
+                let source = match explicit {
+                    Some(k) => format!("knob '{k}' forces preload"),
+                    None => format!("plan trunk={}", plan_out.trunk),
+                };
+                (
+                    Box::new(pre) as Box<dyn crate::barellm_loader::BlockSource>,
+                    source,
+                )
+            }
+            TrunkArm::Stream => {
+                let source = match explicit {
+                    Some(k) => format!("knob '{k}' forces stream"),
+                    None => format!("plan trunk={}", plan_out.trunk),
+                };
+                (
+                    Box::new(crate::barellm_loader::DiskBlocks {
+                        model: model.clone(),
+                    }) as Box<dyn crate::barellm_loader::BlockSource>,
+                    source,
+                )
+            }
+        };
+        eprintln!(
+            "barellm gpu: trunk source: {} ({source})",
+            match arm {
+                TrunkArm::Preload => "preload",
+                TrunkArm::Stream => "stream",
+            }
+        );
+
         // Open file for expert provider (needs direct file access).
         let expert_file = std::fs::File::open(model_path)
             .map_err(|e| format!("failed to open model for GPU experts: {e}"))?;
@@ -698,6 +817,7 @@ impl GpuCtx {
             gpu,
             experts: std::cell::RefCell::new(experts),
             vram_experts,
+            blocks,
         })
     }
 }
@@ -752,11 +872,11 @@ impl Engine {
         model_path: &Path,
         expert_cache: Option<usize>,
     ) -> Self {
-        // GPU context first (auto-detect; CPU fallback on any failure),
-        // then hand ownership to the shared constructor.
-        let gpu = Self::gpu_context(&model, model_path, expert_cache);
+        // Engine FIRST (it owns the model behind an Arc), then the GPU
+        // context reads the trunk source from THAT Arc (todo #67 SF3: the
+        // disk arm owns a model handle — no borrow of a value being moved).
         let mut engine = Self::new_barellm(model_id, model, vocab);
-        engine.gpu = gpu;
+        engine.gpu = Self::gpu_context(&engine.model, model_path, expert_cache);
         engine
     }
 
@@ -764,7 +884,7 @@ impl Engine {
     /// Every failure path logs to stderr and yields `None` (CPU decode).
     #[cfg(feature = "gpu")]
     fn gpu_context(
-        model: &BarellmLoadedModel,
+        model: &Arc<BarellmLoadedModel>,
         model_path: &Path,
         expert_cache: Option<usize>,
     ) -> Option<GpuCtx> {
@@ -880,14 +1000,14 @@ impl Engine {
             // GPU mirror: same loop, parity kernels; experts come from the
             // three-level provider in the shared context (RefCell borrow —
             // the server is single-threaded, so no concurrent decode can
-            // exist).
+            // exist). Blocks come from the context's ONE BlockSource
+            // (todo #67): preload arm = shared Arcs (no per-token trunk
+            // IO), stream arm = per-call file reads — identical numbers.
             let mut gpu_load_block = |bid: usize| -> std::result::Result<
-                barellm_core::model::loader::BlockWeights,
+                Arc<barellm_core::model::loader::BlockWeights>,
                 barellm_cuda::DecodeError,
             > {
-                model.load_block_streaming(bid).map_err(|e| {
-                    barellm_cuda::DecodeError::Other(format!("block {bid} load failed: {e}"))
-                })
+                ctx.blocks.block(bid).map_err(barellm_cuda::DecodeError::Other)
             };
             let mut decoder = GpuDecoder {
                 gpu: &ctx.gpu,
@@ -1293,5 +1413,416 @@ mod tests {
             progress_line(1, 256, 12.345, 0.081),
             "[progress] 1/256 tokens (12.345 tok/s, 0.081s elapsed)"
         );
+    }
+
+    // -- todo #67: trunk source arm selection + stub BlockSource ------------
+    //
+    // PURE (default build, no device, no files): the `BARELLM_TRUNK_PLACEMENT`
+    // mapping and the trait contract every source honors. The GPU decode
+    // parity through a stub source is gpu-gated below (written-but-deferred
+    // under the task-4 two-phase protocol).
+
+    use crate::barellm_loader::BlockSource;
+
+    /// Device-free stub: hands out prebuilt Arcs (shallow clones) — the
+    /// shape every real source ([`crate::barellm_loader::DiskBlocks`],
+    /// [`crate::barellm_loader::PreloadedBlocks`]) must honor.
+    struct StubBlocks {
+        blocks: Vec<Arc<barellm_core::model::loader::BlockWeights>>,
+    }
+
+    impl BlockSource for StubBlocks {
+        fn block(&self, bid: usize) -> std::result::Result<Arc<barellm_core::model::loader::BlockWeights>, String> {
+            self.blocks
+                .get(bid)
+                .cloned()
+                .ok_or_else(|| format!("stub block {bid} out of range"))
+        }
+    }
+
+    #[test]
+    fn stub_block_source_serves_prebuilt_arcs() {
+        // Default BlockWeights suffice — the stub only moves Arcs.
+        let prebuilt: Vec<Arc<barellm_core::model::loader::BlockWeights>> =
+            (0..2).map(|_| Arc::new(barellm_core::model::loader::BlockWeights::default())).collect();
+        let src = StubBlocks { blocks: prebuilt.clone() };
+        for bid in 0..2 {
+            let got = src.block(bid).expect("in-range bid");
+            // The stub serves the PREBUILT Arc (same allocation), never a
+            // copy — the Arc plumbing is the whole point of the trait.
+            assert!(Arc::ptr_eq(&got, &prebuilt[bid]));
+        }
+        assert!(src.block(2).is_err(), "out-of-range bid must error");
+    }
+
+    #[test]
+    fn trunk_source_arm_auto_follows_the_plan() {
+        // auto (default; empty/unset knob too) is plan-driven: the
+        // planner's trunk placement decides the arm.
+        assert_eq!(trunk_source_arm(None, Placement::Stream), Ok(TrunkArm::Stream));
+        assert_eq!(trunk_source_arm(None, Placement::Vram), Ok(TrunkArm::Preload));
+        assert_eq!(trunk_source_arm(None, Placement::Ram), Ok(TrunkArm::Preload));
+        assert_eq!(trunk_source_arm(Some("auto"), Placement::Stream), Ok(TrunkArm::Stream));
+        assert_eq!(trunk_source_arm(Some("auto"), Placement::Vram), Ok(TrunkArm::Preload));
+        assert_eq!(trunk_source_arm(Some("auto"), Placement::Ram), Ok(TrunkArm::Preload));
+        // Empty/whitespace knob == unset == auto.
+        assert_eq!(trunk_source_arm(Some(""), Placement::Stream), Ok(TrunkArm::Stream));
+        assert_eq!(trunk_source_arm(Some("   "), Placement::Vram), Ok(TrunkArm::Preload));
+    }
+
+    #[test]
+    fn trunk_source_arm_explicit_values_force_the_arm() {
+        // Task 8's A/B measurement: explicit vram/ram force preload EVEN
+        // when the plan would stream; stream forces disk EVEN when the plan
+        // would preload (stream is debug-only).
+        let name = |p: Placement| match p {
+            Placement::Vram => "vram",
+            Placement::Ram => "ram",
+            Placement::Stream => "stream",
+        };
+        for plan in [Placement::Vram, Placement::Ram, Placement::Stream] {
+            assert_eq!(trunk_source_arm(Some("vram"), plan), Ok(TrunkArm::Preload), "plan {}", name(plan));
+            assert_eq!(trunk_source_arm(Some("ram"), plan), Ok(TrunkArm::Preload), "plan {}", name(plan));
+            assert_eq!(trunk_source_arm(Some("stream"), plan), Ok(TrunkArm::Stream), "plan {}", name(plan));
+        }
+    }
+
+    #[test]
+    fn trunk_source_arm_rejects_unknown_values() {
+        // Loud beats a silently-wrong A/B: an unknown value is an error,
+        // not a silent auto fallback. Case-sensitive (whitespace around a
+        // VALID value is trimmed — the value itself must match exactly).
+        for bad in ["banana", "VRAM", "Auto", "preload", "disk", "vramm"] {
+            assert!(
+                trunk_source_arm(Some(bad), Placement::Stream).is_err(),
+                "'{bad}' must be rejected"
+            );
+        }
+        // Surrounding whitespace is trimmed before matching.
+        assert_eq!(
+            trunk_source_arm(Some("  vram  "), Placement::Stream),
+            Ok(TrunkArm::Preload)
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // todo #67 — GPU-gated: Arc block-source parity (TWO-PHASE PROTOCOL:
+    // written, NOT run until the controller's GO — nothing here may
+    // initialize CUDA before then).
+    //
+    // Proves the Arc plumbing is numerically inert: a decode through a stub
+    // `BlockSource` handing out prebuilt Arcs (exactly the shape
+    // `PreloadedBlocks` honors) must produce BIT-IDENTICAL logits to today's
+    // owned-clone closure. Synthetic 2-trunk-block model (GDN bid 0 + QSA
+    // bid 1, real-shape dims per the barellm-cuda parity fixture); routed
+    // experts are real NVFP4 blobs in a real file served by the production
+    // `BarellmExpertProvider` (GpuDecoder's experts field is that concrete
+    // type, not generic).
+    // -----------------------------------------------------------------------
+    #[cfg(feature = "gpu")]
+    mod gpu_source_parity {
+        use super::*;
+        use barellm_core::model::loader::{
+            BlockWeights, ModelConfig, PleConfig, PleRowSource, TopWeights,
+        };
+        use barellm_core::quant::nvfp4::{
+            quantize_row_nvfp4, NVFP4_BLOCK_BYTES, NVFP4_BLOCK_ELEMS,
+        };
+        use barellm_core::test_helpers::det_f32s;
+        use std::collections::HashMap;
+
+        /// Real-shape geometry (the barellm-cuda parity fixture's dims —
+        /// the GPU kernels carry hardcoded shape assumptions, so the tiny
+        /// lp dims are NOT reused), truncated to 2 trunk blocks: bid 0 GDN
+        /// + bid 1 QSA (interval 2).
+        fn t4_cfg() -> ModelConfig {
+            let trunk = 2;
+            let n = trunk + 1; // + nextn block 2
+            let mut recurrent = vec![false; n];
+            for b in 0..trunk {
+                recurrent[b] = (b + 1) % 2 != 0;
+            }
+            let mut ratios = vec![0u64; n];
+            ratios[1] = 4; // the QSA layer
+            ModelConfig {
+                block_count: n,
+                trunk_layers: trunk,
+                nextn_predict_layers: 1,
+                context_length: 1_048_576,
+                n_embd: 2048,
+                n_head: 16,
+                n_head_kv: 2,
+                key_length: 256,
+                value_length: 256,
+                rope_dim: 64,
+                rope_sections: [11, 11, 10],
+                theta: 1e7,
+                rms_eps: 1e-6,
+                n_experts: 8, // small for the test
+                top_k: 2,
+                n_ff_expert: 16,
+                n_ff_shared: 16,
+                ssm_conv_kernel: 4,
+                ssm_state: 128,
+                ssm_groups: 16,
+                ssm_dt_rank: 32,
+                ssm_inner: 4096,
+                full_attention_interval: 2,
+                hc_count: 4,
+                hc_lowrank: 256,
+                indexer_heads: 4,
+                indexer_key_dim: 128,
+                indexer_top_k: 2048,
+                recurrent_layers: recurrent,
+                compress_ratios: ratios,
+            }
+        }
+
+        /// Synthetic trunk block weights, STREAMING shape (no routed
+        /// experts — the provider serves them). Mirrors the barellm-cuda
+        /// parity fixture's fill scheme (tame deterministic non-zeros).
+        fn t4_synth_block(cfg: &ModelConfig, bid: usize, seed: u64) -> BlockWeights {
+            let dim = cfg.hc_dim();
+            let lr = cfg.hc_lowrank;
+            let ne = cfg.n_embd;
+            let mut s = seed;
+            let mut next = || {
+                s += 1;
+                // tame [-0.5, 0.5]
+                det_f32s(1, s)[0] - 0.5
+            };
+            let mut fill = |n: usize| -> Vec<f32> { (0..n).map(|_| next()).collect() };
+
+            let mut bw = BlockWeights {
+                hc_attn_norm: fill(dim),
+                hc_ffn_norm: fill(dim),
+                hc_attn_up: fill(dim * lr),
+                hc_ffn_up: fill(dim * lr),
+                hc_attn_down_inject: fill((lr + cfg.hc_count) * dim),
+                hc_ffn_down_inject: fill((lr + cfg.hc_count) * dim),
+                ffn_gate_inp: fill(cfg.n_experts * ne),
+                ffn_gate_inp_shexp: fill(ne),
+                sh_gate: fill(cfg.n_ff_shared * ne),
+                sh_up: fill(cfg.n_ff_shared * ne),
+                sh_down: fill(ne * cfg.n_ff_shared),
+                ..Default::default()
+            };
+            if cfg.layer_is_linear(bid) {
+                use barellm_core::model::qwen4::{GDN_CONV_DIM, GDN_VALUE_DIM};
+                let qkv_w = GDN_CONV_DIM + GDN_VALUE_DIM;
+                bw.attn_qkv_gate = Some(fill(qkv_w * ne));
+                bw.ssm_conv1d = Some(fill(GDN_CONV_DIM * cfg.ssm_conv_kernel));
+                bw.ssm_a = Some(fill(cfg.ssm_dt_rank));
+                bw.ssm_dt_bias = Some(fill(cfg.ssm_dt_rank));
+                bw.ssm_norm = Some(fill(cfg.ssm_state));
+                bw.ssm_out = Some(fill(ne * cfg.ssm_inner));
+                bw.ssm_beta_alpha = Some(fill(2 * cfg.ssm_dt_rank * ne));
+            } else if cfg.layer_is_full_attention(bid) {
+                let q_rows = cfg.n_head * 2 * cfg.key_length;
+                let kv_rows = cfg.n_head_kv * cfg.key_length;
+                bw.attn_q = Some(fill(q_rows * ne));
+                bw.attn_k = Some(fill(kv_rows * ne));
+                bw.attn_v = Some(fill(kv_rows * ne));
+                bw.attn_output = Some(fill(ne * cfg.n_head * cfg.value_length));
+                bw.attn_q_norm = Some(fill(cfg.key_length));
+                bw.attn_k_norm = Some(fill(cfg.key_length));
+                bw.index_q = Some(fill(cfg.indexer_heads * cfg.indexer_key_dim * ne));
+                bw.index_k = Some(fill(cfg.indexer_key_dim * ne));
+                bw.index_q_norm = Some(fill(cfg.indexer_key_dim));
+                bw.index_k_norm = Some(fill(cfg.indexer_key_dim));
+            }
+            bw
+        }
+
+        /// Empty PLE (isolates trunk composition — same as the barellm-cuda
+        /// parity fixture).
+        fn t4_ple() -> PleConfig {
+            PleConfig {
+                ple_layers: vec![],
+                ngram_size: 3,
+                heads_per_ngram: 8,
+                n_heads: 16,
+                conv_kernel: 4,
+                eos_token: 248_044,
+                image_token: 248_056,
+                embed_dim: 128,
+                multipliers: vec![1, 2, 3],
+                head_offsets: vec![0; 16],
+                head_vocab_sizes: vec![1; 16],
+            }
+        }
+
+        /// A `PleRowSource` that is never consulted when ple_layers is empty.
+        struct T4NoPleRows;
+        impl PleRowSource for T4NoPleRows {
+            fn row_width(&self) -> usize {
+                128
+            }
+            fn row_count(&self) -> usize {
+                16
+            }
+            fn gather(&self, _rows: &[usize], out: &mut [f32]) {
+                out.fill(0.0);
+            }
+        }
+
+        /// Write the routed-expert file: per trunk block the three fused
+        /// NVFP4 tensors (`blk.{bid}.ffn_{proj}_exps.weight`), quantized
+        /// from deterministic f32 (the provider's cold-path layout:
+        /// n_experts contiguous per-expert blobs of
+        /// `(n_ff*n_embd/64)*36` bytes). Returns the parsed tensor-table
+        /// offsets (name → ABSOLUTE file position) — the same shape
+        /// `BarellmLoadedModel::tensor_offsets` yields.
+        fn t4_write_expert_file(path: &Path, cfg: &ModelConfig) -> HashMap<String, u64> {
+            let mut w =
+                barellm_container::BarellmWriter::new("t4", "Qwen4Exp", "t4-parity", "MIT");
+            let per_expert_elems = cfg.n_ff_expert * cfg.n_embd;
+            let per_expert_bytes =
+                (per_expert_elems / NVFP4_BLOCK_ELEMS) * NVFP4_BLOCK_BYTES;
+            let mut seed = 0x7432_f3c1_9a11_b222u64;
+            for bid in 0..cfg.trunk_layers {
+                for proj in ["gate", "up", "down"] {
+                    let mut stacked = Vec::new();
+                    for _eid in 0..cfg.n_experts {
+                        seed = seed
+                            .wrapping_mul(2862933555777941757)
+                            .wrapping_add(3037000493);
+                        let x: Vec<f32> = det_f32s(per_expert_elems, seed)
+                            .iter()
+                            .map(|v| 0.05 + (v - 0.5) * 0.4)
+                            .collect();
+                        let mut bytes = vec![0u8; per_expert_bytes];
+                        quantize_row_nvfp4(&mut bytes, &x);
+                        stacked.extend_from_slice(&bytes);
+                    }
+                    w.add_tensor_auto(
+                        &format!("blk.{bid}.ffn_{proj}_exps.weight"),
+                        vec![cfg.n_experts * per_expert_elems],
+                        "NVFP4",
+                        stacked,
+                    );
+                }
+            }
+            w.write(path).expect("write t4 expert file");
+
+            // Parse the offsets back out of the written file.
+            let reader =
+                barellm_container::BarellmReader::open(path).expect("open t4 expert file");
+            let mut offsets = HashMap::new();
+            for bid in 0..cfg.trunk_layers {
+                for proj in ["gate", "up", "down"] {
+                    let name = format!("blk.{bid}.ffn_{proj}_exps.weight");
+                    let meta = reader
+                        .get_tensor_meta(&name)
+                        .unwrap_or_else(|| panic!("tensor {name} missing from table"));
+                    offsets.insert(name, meta.offset);
+                }
+            }
+            offsets
+        }
+
+        /// The parity pin: stub-Arc source vs owned-clone closure, one
+        /// token, bit-identical logits.
+        #[test]
+        fn gpu_decode_arc_block_source_is_bit_identical() {
+            if barellm_cuda::Cuda::init().is_err() {
+                eprintln!("todo #67 gpu parity skipped (no usable CUDA device)");
+                return;
+            }
+            let cfg = t4_cfg();
+            let ple = t4_ple();
+            let vocab = 64;
+            let dim = cfg.n_embd;
+
+            // The two trunk blocks, built once; BOTH runs read the same
+            // weights (the Arc run hands out shared Arcs, the owned run
+            // clones).
+            let blocks: Vec<BlockWeights> = (0..cfg.trunk_layers)
+                .map(|bid| t4_synth_block(&cfg, bid, 0x600D_B10C_0000_0000 + bid as u64))
+                .collect();
+
+            let top = TopWeights {
+                vocab_size: vocab,
+                token_embd: det_f32s(vocab * dim, 0xA11CE),
+                output: det_f32s(vocab * dim, 0xB0B),
+                out_hc_norm: det_f32s(cfg.hc_dim(), 0xC0C0),
+                out_hc_up: det_f32s(cfg.hc_dim() * cfg.hc_lowrank, 0xD00D),
+                out_hc_down: det_f32s(cfg.hc_lowrank * cfg.hc_dim(), 0xE0E0),
+            };
+
+            // Real NVFP4 expert file + the production provider over it.
+            let path = std::env::temp_dir().join(format!(
+                "barellm_t4_gpu_parity_{}.barellm",
+                std::process::id()
+            ));
+            let tensor_info = t4_write_expert_file(&path, &cfg);
+            let expert_file = std::fs::File::open(&path).expect("open t4 expert file");
+            let experts = std::cell::RefCell::new(barellm_cuda::BarellmExpertProvider::new(
+                expert_file,
+                tensor_info,
+                cfg.clone(),
+                cfg.n_experts, // every expert resident — isolates the block source
+                cfg.n_ff_expert,
+            ));
+
+            let gpu = barellm_cuda::DecodeGpu::new("sm_120", 256).expect("kernels");
+            let ple_rows = T4NoPleRows;
+            let token = 7u32;
+
+            // -- Run A: the Arc arm — a stub BlockSource serving prebuilt
+            //    Arcs (exactly the shape PreloadedBlocks honors).
+            let preloaded: Vec<Arc<BlockWeights>> =
+                blocks.iter().cloned().map(Arc::new).collect();
+            let src = StubBlocks {
+                blocks: preloaded.clone(),
+            };
+            let mut load_arc =
+                |bid: usize| -> std::result::Result<Arc<BlockWeights>, barellm_cuda::DecodeError> {
+                    src.block(bid).map_err(barellm_cuda::DecodeError::Other)
+                };
+            let mut state_a = barellm_core::model::graph::DecodeState::new(&cfg, &ple);
+            let mut dec_a = GpuDecoder {
+                gpu: &gpu,
+                config: &cfg,
+                ple: &ple,
+                top: &top,
+                load_block: &mut load_arc,
+                ple_rows: &ple_rows,
+                experts: &experts,
+            };
+            let logits_a = dec_a
+                .decode(&mut state_a, token)
+                .expect("gpu decode (arc source)");
+
+            // -- Run B: today's owned-clone closure (the pre-task-4 shape).
+            let owned = blocks.clone();
+            let mut load_owned =
+                |bid: usize| -> std::result::Result<Arc<BlockWeights>, barellm_cuda::DecodeError> {
+                    Ok(Arc::new(owned[bid].clone()))
+                };
+            let mut state_b = barellm_core::model::graph::DecodeState::new(&cfg, &ple);
+            let mut dec_b = GpuDecoder {
+                gpu: &gpu,
+                config: &cfg,
+                ple: &ple,
+                top: &top,
+                load_block: &mut load_owned,
+                ple_rows: &ple_rows,
+                experts: &experts,
+            };
+            let logits_b = dec_b
+                .decode(&mut state_b, token)
+                .expect("gpu decode (owned clone)");
+
+            // Bit-identical: the Arc plumbing must be numerically inert.
+            let bits_a: Vec<u32> = logits_a.iter().map(|f| f.to_bits()).collect();
+            let bits_b: Vec<u32> = logits_b.iter().map(|f| f.to_bits()).collect();
+            assert_eq!(
+                bits_a, bits_b,
+                "arc block source diverged from the owned-clone decode"
+            );
+
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }

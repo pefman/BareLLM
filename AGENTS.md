@@ -67,8 +67,11 @@ wins (it was read from the real shards; the plan was the hypothesis).
 
 ## Repo quirks
 
-- **Zero external dependencies**: `Cargo.lock` contains exactly the 6
-  workspace crates; builds and tests work offline. Don't add deps casually.
+- **Dependency discipline**: the workspace has 9 crates (`crates/`), and
+  `Cargo.lock` holds 39 packages — external deps (`memmap2`, `serde_json`,
+  `safetensors`, …) crept in after the zero-dep Phase A claim. Builds and
+  tests still work offline once those packages are in the local cargo
+  cache. Don't add deps casually.
 - `[workspace.lints.cargo] unused_dependencies = "allow"` is intentional —
   Phase A/B stubs declare deps ahead of wiring. Don't "clean up"
   declared-but-unused dependencies.
@@ -82,11 +85,20 @@ wins (it was read from the real shards; the plan was the hypothesis).
   [--seed N] [--temp T]` (CPU decode with block-streaming from disk; `.barellm` is now the only
   supported inference format — GGUF is legacy/historical). Also `barellm serve <model.barellm> --port N`
   (OpenAI-compatible HTTP API server).
-- **Decode streams trunk blocks per token**: the full model is ~120 GB BF16
-  (~240 GB as f32) and does not fit in host RAM, so `decode_token` takes a
-  `load_block` closure and keeps only ~one block (~3 GB) + the eager top
-  weights (~4 GB) resident (`barellm-cli/src/barellm_loader.rs: BarellmLoadedModel`).
-  Never "simplify" this back to preloading blocks.
+- **Trunk residency is planner-driven, never a blanket preload**: the full
+  model is ~120 GB BF16 (~240 GB as f32) and does not fit in host RAM, so
+  the decode paths take a `load_block` closure and keep only what residency
+  rules allow (`barellm-cli/src/barellm_loader.rs: BarellmLoadedModel`).
+  Streaming one block per token stays the CPU default AND the planner's
+  `Placement::Stream` fallback on the GPU path. The GPU path (todo #67) is
+  planner-driven via `BlockSource` (`barellm-cli/src/barellm_loader.rs`):
+  `Placement::Vram`/`::Ram` → `PreloadedBlocks` (trunk read once at startup,
+  served by shared `Arc`), within the plan's floor + headroom;
+  `Placement::Stream` → `DiskBlocks` (today's per-token reads). NEVER
+  preload outside what the plan allows, and never "simplify" the streaming
+  path back into a preload. `BARELLM_TRUNK_PLACEMENT`
+  (`auto|vram|ram|stream`, default `auto`) overrides the arm for A/B
+  measurement (Task 8).
 - Commit style: `<crate>: <summary> (todo #N)` with the body recording gate
   evidence (`cargo test --workspace: N passed / 0 failed`, per-crate split,
   warning count).

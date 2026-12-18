@@ -18,6 +18,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use barellm_core::model::expert_cache::ExpertSlice;
 use barellm_core::model::loader::{
@@ -1217,6 +1218,81 @@ pub fn load_vocab_from_barellm<P: AsRef<Path>>(
     }
 
     barellm_tok::vocab::from_parts(tok_info.tokens, tok_info.token_types, tok_info.merges)
+}
+
+// ---------------------------------------------------------------------------
+// BlockSource — trunk-block sources for the GPU decode path (todo #67)
+// ---------------------------------------------------------------------------
+
+/// One trunk-block source for the GPU decode path. `block(bid)` returns the
+/// block's weights as a SHARED handle: the preload arm hands out the same
+/// `Arc` allocation every call (zero per-token trunk IO, zero per-token
+/// copies), the disk arm re-reads the file per call (today's streaming
+/// behavior). Error strings keep today's GPU-closure shape
+/// (`block {bid} load failed: {e}`); the preload arm's out-of-range id gets
+/// its own message.
+///
+/// Shared-home rule (SF3): ONE source instance lives in `GpuCtx` and backs
+/// BOTH decode closures (`gen` and `serve`) — the `Arc` signature of
+/// `decode_token_gpu`'s loader makes the sharing compiler-enforced.
+pub trait BlockSource {
+    fn block(&self, bid: usize) -> std::result::Result<Arc<BlockWeights>, String>;
+}
+
+/// Disk arm (today's behavior; the planner's `Placement::Stream` fallback
+/// and the `stream` debug override): every `block()` streams the block from
+/// the .barellm file WITHOUT routed experts (the GPU expert bank serves
+/// them on demand). Owns its model handle so it can live inside `GpuCtx`
+/// — `Engine` stores the context by value while owning the model, so a
+/// borrowing source would be self-referential.
+pub struct DiskBlocks {
+    pub model: Arc<BarellmLoadedModel>,
+}
+
+impl BlockSource for DiskBlocks {
+    fn block(&self, bid: usize) -> std::result::Result<Arc<BlockWeights>, String> {
+        self.model
+            .load_block_streaming(bid)
+            .map(Arc::new)
+            .map_err(|e| format!("block {bid} load failed: {e}"))
+    }
+}
+
+/// Preload arm (the planner's `Placement::Vram`/`::Ram` outcome): the whole
+/// trunk is read ONCE at startup — through the same `io_trunk_bytes`
+/// counter as streaming loads — and served by shared `Arc` from then on.
+pub struct PreloadedBlocks {
+    blocks: Vec<Arc<BlockWeights>>,
+}
+
+impl PreloadedBlocks {
+    /// Read every trunk block once (streaming shape — no routed experts,
+    /// matching what the disk arm and today's closures serve).
+    pub fn preload_all(model: &Arc<BarellmLoadedModel>) -> std::result::Result<Self, String> {
+        let mut blocks = Vec::with_capacity(model.config.trunk_layers);
+        for bid in 0..model.config.trunk_layers {
+            blocks.push(Arc::new(
+                model
+                    .load_block_streaming(bid)
+                    .map_err(|e| format!("block {bid} load failed: {e}"))?,
+            ));
+        }
+        Ok(Self { blocks })
+    }
+}
+
+impl BlockSource for PreloadedBlocks {
+    fn block(&self, bid: usize) -> std::result::Result<Arc<BlockWeights>, String> {
+        self.blocks
+            .get(bid)
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "trunk block {bid} out of range (0..{})",
+                    self.blocks.len()
+                )
+            })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3015,6 +3091,91 @@ mod tests {
                 lp::TOKENS[i]
             );
         }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // -----------------------------------------------------------------------
+    // todo #67 — `BlockSource` implementations on the lp synthetic file.
+    //
+    // GPU-path parity (stub source vs owned-clone closure through
+    // `decode_token_gpu`) is gpu-gated in `api/core.rs`; these CPU tests pin
+    // the two real sources' IO contract. NOTE: the lp geometry has
+    // `trunk_layers == 1`, so the preload count here is 1 — the
+    // 2-trunk-block writer lives with the gpu-gated test (ledger note in
+    // the task-4 report).
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn preloaded_blocks_serves_every_trunk_block() {
+        let path = std::env::temp_dir().join(format!(
+            "barellm_preloaded_blocks_{}.barellm",
+            std::process::id()
+        ));
+        lp_write_file(&path);
+        let model = Arc::new(lp_load_model(&path));
+
+        let src = PreloadedBlocks::preload_all(&model).expect("preload lp trunk");
+
+        assert_eq!(model.config.trunk_layers, 1, "lp geometry guard");
+        // Serving hands out the SAME Arc every time (no per-call copies).
+        let a = src.block(0).expect("preload serves trunk block 0");
+        let b = src.block(0).expect("preload serves trunk block 0 again");
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "PreloadedBlocks must hand out the same Arc allocation"
+        );
+        // Content parity with `load_block_streaming` — the GPU decode
+        // contract: no routed experts (the bank serves them on demand).
+        let streamed = model
+            .load_block_streaming(0)
+            .expect("load_block_streaming(0)");
+        assert!(a.gate_exps.is_empty() && a.up_exps.is_empty() && a.down_exps.is_empty());
+        assert_eq!(
+            lp_digest_block(&a),
+            lp_digest_block(&streamed),
+            "preloaded block must be byte-identical to the streaming load"
+        );
+        // Out-of-range bids get their own message (not the loader's shape).
+        let e = src.block(1).expect_err("lp has 1 trunk block; bid 1 must fail");
+        assert!(
+            e.contains("out of range"),
+            "unexpected error shape: {e}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn disk_blocks_streams_from_the_file_per_call() {
+        let path = std::env::temp_dir().join(format!(
+            "barellm_disk_blocks_{}.barellm",
+            std::process::id()
+        ));
+        lp_write_file(&path);
+        let model = Arc::new(lp_load_model(&path));
+        let src = DiskBlocks { model: model.clone() };
+
+        // Byte-identical to the streaming load, every call (disk semantics:
+        // each `block()` re-reads the file).
+        let streamed = model
+            .load_block_streaming(0)
+            .expect("load_block_streaming(0)");
+        let a = src.block(0).expect("disk serves trunk block 0");
+        let a2 = src.block(0).expect("disk serves trunk block 0 again");
+        assert_eq!(lp_digest_block(&a), lp_digest_block(&streamed));
+        assert_eq!(lp_digest_block(&a2), lp_digest_block(&streamed));
+        assert!(a.gate_exps.is_empty(), "disk path must not carry routed experts");
+        // Out-of-range: the loader's own error, wrapped in the trait's shape.
+        let e_disk = src.block(9).expect_err("bid 9 must fail");
+        let e_load = model
+            .load_block_streaming(9)
+            .expect_err("load_block_streaming(9) must fail");
+        assert_eq!(
+            e_disk,
+            format!("block 9 load failed: {e_load}"),
+            "error shape must mirror today's GPU closure"
+        );
 
         let _ = std::fs::remove_file(&path);
     }

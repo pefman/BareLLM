@@ -39,6 +39,7 @@ use barellm_core::ops::{
     rope::mrope_angles,
 };
 use std::cell::RefCell;
+use std::sync::Arc;
 
 /// Errors specific to the GPU decode mirror.
 #[derive(Debug)]
@@ -249,15 +250,18 @@ fn matvec_w(
 /// GPU mirror of `decode_token`. Returns the output logits `[vocab_size]`.
 ///
 /// Mirrors `barellm_core::model::graph::decode_token` op-for-op. The trunk
-/// loop loads one block at a time via `load_block`, so peak host/GPU residency
-/// stays at one block plus the eager top weights — matching the streaming rule.
+/// loop loads one block at a time via `load_block`. The loader hands back a
+/// SHARED `Arc<BlockWeights>` (todo #67): the caller's block source decides
+/// the residency policy — a preloaded source serves the same allocation per
+/// call (zero per-token trunk IO), a disk source re-reads per call — while
+/// the decode body itself is unchanged (it only reads through the Arc).
 #[allow(clippy::too_many_arguments)]
 pub fn decode_token_gpu<EP>(
     gpu: &DecodeGpu,
     cfg: &ModelConfig,
     ple_cfg: &PleConfig,
     top: &TopWeights,
-    mut load_block: impl FnMut(usize) -> Result<BlockWeights>,
+    mut load_block: impl FnMut(usize) -> Result<Arc<BlockWeights>>,
     ple_rows: &dyn PleRowSource,
     state: &mut DecodeState,
     token: u32,
@@ -1319,7 +1323,9 @@ mod tests {
             &cfg,
             &ple,
             &top,
-            |bid| Ok(gpu_blocks[bid].clone()),
+            // todo #67: the Arc loader — this test's "source" is a plain
+            // owned clone wrapped in an Arc (the pre-task-4 shape).
+            |bid| Ok(Arc::new(gpu_blocks[bid].clone())),
             &ple_rows,
             &mut gpu_state,
             token,

@@ -593,6 +593,11 @@ fn gen_cmd(args: &[String]) -> i32 {
             return 1;
         }
     };
+    // todo #67 (SF3): the GPU block source owns a model handle (the context
+    // lives in a struct that must not borrow the model it serves) — hand
+    // the GPU path an Arc. The CPU path reads through the same Arc by
+    // deref; nothing else changes.
+    let model = Arc::new(model);
     eprintln!("  loaded model config ({} layers, {} experts/layer)", model.config.trunk_layers, model.config.n_experts);
 
     // Tokenize the prompt — from embedded .barellm metadata.
@@ -693,19 +698,18 @@ fn gen_cmd(args: &[String]) -> i32 {
             // decode IO (delta contract; preload phases may read first).
             let io_expert_before = ctx.experts.borrow().io_expert_bytes();
 
-            // Wrap the block loader to return DecodeError instead of GraphError.
-            // Blocks stream WITHOUT routed experts (mirrors the CPU closure):
-            // routed MoE comes from the ExpertProvider above, so the eager
-            // expert reads were pure wasted IO (~17 GiB/token, task 2.3).
+            // Wrap the block loader to return DecodeError instead of
+            // GraphError. Blocks come from the context's ONE BlockSource
+            // (todo #67): preload arm = shared Arcs (no per-token trunk IO),
+            // stream arm = per-call file reads. Either way the block shape
+            // is streaming (no routed experts) — routed MoE comes from the
+            // ExpertProvider above, so the eager expert reads were pure
+            // wasted IO (~17 GiB/token, task 2.3).
             let mut gpu_load_block = |bid: usize| -> std::result::Result<
-                barellm_core::model::loader::BlockWeights,
+                Arc<barellm_core::model::loader::BlockWeights>,
                 barellm_cuda::DecodeError,
             > {
-                model.load_block_streaming(bid).map_err(|e| {
-                    barellm_cuda::DecodeError::Other(format!(
-                        "block {bid} load failed: {e}"
-                    ))
-                })
+                ctx.blocks.block(bid).map_err(barellm_cuda::DecodeError::Other)
             };
 
             let mut decoder = crate::api::core::GpuDecoder {
