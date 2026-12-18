@@ -45,8 +45,9 @@ pub use loader::{
 };
 
 // Lazy multi-shard reader (tensor table + per-shard data-region starts;
-// tensor bytes are read on demand, never copied eagerly)
-pub use shards::{LazyError, LazyGguf, LazyTensor};
+// tensor bytes are read on demand, never copied eagerly) + the single-file
+// standalone variant (no split-completeness check) used by `barellm inspect`.
+pub use shards::{open_standalone, LazyError, LazyGguf, LazyTensor};
 
 // Tensor byte decoding (BF16/F32 unquantized) → barellm_core::Tensor
 pub use decode::{decode_tensor, decode_tensor_explicit};

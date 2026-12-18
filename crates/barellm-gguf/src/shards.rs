@@ -175,6 +175,96 @@ pub struct LazyGguf {
     file_lens: Vec<u64>,
 }
 
+/// Stream one shard's header + KV region + tensor table from an open file
+/// and append its validated rows to `tensors`.
+///
+/// Only metadata is resident: the scan stops after the table (tensor bytes
+/// stay on disk). Validation: alignment (the shard's own `general.alignment`
+/// KV, else default [`TENSOR_ALIGNMENT`]); table-entry sanity (name,
+/// `n_dims`, duplicate names via `seen` — which spans all shards of the
+/// open); bounds (`data_offset + shard_offset + n_bytes <= file_len`, with
+/// `n_bytes` treated as 0 when not derivable). Returns the shard's parsed
+/// KV file and its data-region start. Shared by [`open_shards`] and
+/// [`open_standalone`].
+fn scan_shard(
+    file: &File,
+    file_len: u64,
+    shard: u32,
+    seen: &mut HashSet<Vec<u8>>,
+    tensors: &mut Vec<LazyTensor>,
+) -> Result<(KvFile, u64), LazyError> {
+    // Scan a clone so the original `File` stays usable for tensor reads.
+    let scan_clone = file.try_clone().map_err(|e| LazyError::Io(e.kind()))?;
+    let mut scan = Counted::new(BufReader::with_capacity(1 << 20, scan_clone));
+
+    // Header + KV region; leaves `scan` at the start of the tensor table.
+    let kv = parse_kv(&mut scan).map_err(LazyError::Reader)?;
+    let align = kv
+        .get("general.alignment")
+        .and_then(GgufValue::as_u32)
+        .unwrap_or(TENSOR_ALIGNMENT as u32) as u64;
+    if align == 0 || !align.is_power_of_two() {
+        return Err(LazyError::Reader(ReaderError::AlignmentZeroOrNonPowerOfTwo));
+    }
+    if align > file_len {
+        return Err(LazyError::Reader(ReaderError::AlignmentExceedsFile));
+    }
+    let tensor_count = kv.tensor_count;
+
+    // Tensor table.
+    let mut entries: Vec<(Vec<u8>, Vec<u64>, u32, u64)> =
+        Vec::with_capacity(tensor_count.min(4096) as usize);
+    for _ in 0..tensor_count {
+        // Any io error on a table entry (short read or over-cap string)
+        // is a truncated/garbled table: TooShort.
+        let name = str_field(&mut scan).map_err(|_| ReaderError::TooShort)?;
+        if name.contains(&0) {
+            return Err(LazyError::Reader(ReaderError::InvalidField));
+        }
+        if !seen.insert(name.clone()) {
+            return Err(LazyError::Reader(ReaderError::DuplicateTensor));
+        }
+        let n_dims = u32_le(&mut scan).map_err(|_| ReaderError::TooShort)?;
+        if n_dims == 0 || n_dims as usize > GGML_MAX_DIMS {
+            return Err(LazyError::Reader(ReaderError::InvalidField));
+        }
+        let mut dims = Vec::with_capacity(n_dims as usize);
+        for _ in 0..n_dims {
+            dims.push(u64_le(&mut scan).map_err(|_| ReaderError::TooShort)?);
+        }
+        let ggml_type = u32_le(&mut scan).map_err(|_| ReaderError::TooShort)?;
+        let offset = u64_le(&mut scan).map_err(|_| ReaderError::TooShort)?;
+        entries.push((name, dims, ggml_type, offset));
+    }
+
+    // Data-region start: align the position after the table.
+    let ds = scan.pos + (align - scan.pos % align) % align;
+
+    // Bounds + append.
+    for (name, dims, ggml_type, offset) in entries {
+        let n_bytes = tensor_n_bytes(&dims, ggml_type);
+        let end = ds
+            .checked_add(offset)
+            .and_then(|v| v.checked_add(n_bytes.unwrap_or(0)));
+        match end {
+            Some(end) if end <= file_len => {}
+            _ => return Err(LazyError::TensorOutOfBounds { name }),
+        }
+        let file_offset = ds + offset;
+        tensors.push(LazyTensor {
+            name,
+            dims,
+            ggml_type,
+            shard,
+            shard_offset: offset,
+            file_offset,
+            n_bytes,
+        });
+    }
+
+    Ok((kv, ds))
+}
+
 /// Open a list of GGUF shards (in order) and build the merged lazy tensor
 /// table.
 ///
@@ -186,6 +276,9 @@ pub struct LazyGguf {
 /// completeness is checked against shard 1's KVs when the keys are present:
 /// `split.tensors.count` vs the merged tensor count, `split.count` vs the
 /// number of paths. Absent keys skip the corresponding check.
+///
+/// The per-shard walk lives in [`scan_shard`]; [`open_standalone`] is the
+/// single-file variant without the split-completeness check.
 pub fn open_shards<P: AsRef<Path>>(paths: &[P]) -> Result<LazyGguf, LazyError> {
     if paths.is_empty() {
         return Err(LazyError::Io(io::ErrorKind::InvalidInput));
@@ -202,78 +295,10 @@ pub fn open_shards<P: AsRef<Path>>(paths: &[P]) -> Result<LazyGguf, LazyError> {
     for (i, path) in paths.iter().enumerate() {
         let file = File::open(path.as_ref()).map_err(|e| LazyError::Io(e.kind()))?;
         let file_len = file.metadata().map_err(|e| LazyError::Io(e.kind()))?.len();
-        // Scan a clone so the original `File` stays usable for tensor reads.
-        let scan_clone = file.try_clone().map_err(|e| LazyError::Io(e.kind()))?;
-        let mut scan = Counted::new(BufReader::with_capacity(1 << 20, scan_clone));
-
-        // Header + KV region; leaves `scan` at the start of the tensor table.
-        let kv = parse_kv(&mut scan).map_err(LazyError::Reader)?;
-        let align = kv
-            .get("general.alignment")
-            .and_then(GgufValue::as_u32)
-            .unwrap_or(TENSOR_ALIGNMENT as u32) as u64;
-        if align == 0 || !align.is_power_of_two() {
-            return Err(LazyError::Reader(ReaderError::AlignmentZeroOrNonPowerOfTwo));
-        }
-        if align > file_len {
-            return Err(LazyError::Reader(ReaderError::AlignmentExceedsFile));
-        }
-        let tensor_count = kv.tensor_count;
+        let (kv, ds) = scan_shard(&file, file_len, i as u32, &mut seen, &mut tensors)?;
         if i == 0 {
             first_kv = Some(kv);
         }
-
-        // Tensor table.
-        let mut entries: Vec<(Vec<u8>, Vec<u64>, u32, u64)> =
-            Vec::with_capacity(tensor_count.min(4096) as usize);
-        for _ in 0..tensor_count {
-            // Any io error on a table entry (short read or over-cap string)
-            // is a truncated/garbled table: TooShort.
-            let name = str_field(&mut scan).map_err(|_| ReaderError::TooShort)?;
-            if name.contains(&0) {
-                return Err(LazyError::Reader(ReaderError::InvalidField));
-            }
-            if !seen.insert(name.clone()) {
-                return Err(LazyError::Reader(ReaderError::DuplicateTensor));
-            }
-            let n_dims = u32_le(&mut scan).map_err(|_| ReaderError::TooShort)?;
-            if n_dims == 0 || n_dims as usize > GGML_MAX_DIMS {
-                return Err(LazyError::Reader(ReaderError::InvalidField));
-            }
-            let mut dims = Vec::with_capacity(n_dims as usize);
-            for _ in 0..n_dims {
-                dims.push(u64_le(&mut scan).map_err(|_| ReaderError::TooShort)?);
-            }
-            let ggml_type = u32_le(&mut scan).map_err(|_| ReaderError::TooShort)?;
-            let offset = u64_le(&mut scan).map_err(|_| ReaderError::TooShort)?;
-            entries.push((name, dims, ggml_type, offset));
-        }
-
-        // Data-region start: align the position after the table.
-        let ds = scan.pos + (align - scan.pos % align) % align;
-
-        // Bounds + append.
-        for (name, dims, ggml_type, offset) in entries {
-            let n_bytes = tensor_n_bytes(&dims, ggml_type);
-            let end = ds
-                .checked_add(offset)
-                .and_then(|v| v.checked_add(n_bytes.unwrap_or(0)));
-            match end {
-                Some(end) if end <= file_len => {}
-                _ => return Err(LazyError::TensorOutOfBounds { name }),
-            }
-            let file_offset = ds + offset;
-            tensors.push(LazyTensor {
-                name,
-                dims,
-                ggml_type,
-                shard: i as u32,
-                shard_offset: offset,
-                file_offset,
-                n_bytes,
-            });
-        }
-
         files.push(file);
         data_offsets.push(ds);
         file_lens.push(file_len);
@@ -311,6 +336,40 @@ pub fn open_shards<P: AsRef<Path>>(paths: &[P]) -> Result<LazyGguf, LazyError> {
         files,
         data_offsets,
         file_lens,
+    })
+}
+
+/// Open a single GGUF file lazily: streams header + KV region + tensor table
+/// (metadata only — tensor bytes stay on disk and are read on demand via
+/// [`LazyGguf::read_tensor`]).
+///
+/// Unlike [`open_shards`] this applies NO split-completeness check: the file
+/// may legitimately be one shard of a split set whose siblings are not
+/// present (or not wanted) — e.g. `barellm inspect <one-shard>`, which must
+/// print that file's own table regardless of `split.*` KVs. Those keys stay
+/// in the table as ordinary metadata. Everything else (alignment, table
+/// sanity, bounds, duplicate names) is shared with [`open_shards`] via
+/// [`scan_shard`].
+pub fn open_standalone<P: AsRef<Path>>(path: P) -> Result<LazyGguf, LazyError> {
+    let file = File::open(path.as_ref()).map_err(|e| LazyError::Io(e.kind()))?;
+    let file_len = file.metadata().map_err(|e| LazyError::Io(e.kind()))?.len();
+    let mut tensors: Vec<LazyTensor> = Vec::new();
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    let (kv, ds) = scan_shard(&file, file_len, 0, &mut seen, &mut tensors)?;
+
+    let index: HashMap<Vec<u8>, usize> = tensors
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.name.clone(), i))
+        .collect();
+
+    Ok(LazyGguf {
+        kv,
+        tensors,
+        index,
+        files: vec![file],
+        data_offsets: vec![ds],
+        file_lens: vec![file_len],
     })
 }
 
@@ -651,6 +710,84 @@ mod tests {
                 name: b"oob".to_vec()
             }
         );
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn standalone_opens_single_shard_of_split_set() {
+        // One shard of a 3-shard set: the split KVs are present but the
+        // siblings are not. open_shards rejects it (completeness); standalone
+        // must not — inspect's single-file path depends on it.
+        let p = write_shard(
+            "standalone-split",
+            &build_shard(
+                &[
+                    kv_u32("general.alignment", 32),
+                    kv_u64("split.tensors.count", 9),
+                    kv_u64("split.count", 3),
+                ],
+                &[
+                    (b"a".to_vec(), vec![4], 0, 0),
+                    (b"b".to_vec(), vec![4], 0, 16),
+                ],
+                &[(0, &[1u8; 16]), (16, &[2u8; 16])],
+                32,
+            ),
+        );
+        assert!(matches!(
+            open_shards(std::slice::from_ref(&p)),
+            Err(LazyError::CountMismatch { expected: 9, .. })
+        ));
+        let g = open_standalone(&p).expect("standalone opens");
+        assert_eq!(g.tensor_count(), 2);
+        assert_eq!(g.shard_count(), 1);
+        // Table rows and reads behave exactly as in the multi-shard path.
+        assert_eq!(g.get("a").unwrap().file_offset, g.data_offset(0).unwrap());
+        assert_eq!(
+            g.get("b").unwrap().file_offset,
+            g.data_offset(0).unwrap() + 16
+        );
+        assert_eq!(g.read_tensor("b").unwrap(), &[2u8; 16]);
+        // The split KVs remain as ordinary metadata.
+        assert_eq!(g.kv().get("split.count").and_then(kv_num_u64), Some(3));
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn standalone_enforces_bounds_and_duplicates() {
+        // Out-of-bounds table entry: same rejection as open_shards.
+        let p = write_shard(
+            "standalone-oob",
+            &build_shard(
+                &[],
+                &[(b"oob".to_vec(), vec![4], 0, 1 << 20)],
+                &[(0, &[0u8; 16])],
+                32,
+            ),
+        );
+        assert!(matches!(
+            open_standalone(&p),
+            Err(LazyError::TensorOutOfBounds { .. })
+        ));
+        std::fs::remove_file(&p).ok();
+
+        // Duplicate names within the one file: same rejection.
+        let p = write_shard(
+            "standalone-dup",
+            &build_shard(
+                &[],
+                &[
+                    (b"dup".to_vec(), vec![4], 0, 0),
+                    (b"dup".to_vec(), vec![4], 0, 16),
+                ],
+                &[(0, &[0u8; 32])],
+                32,
+            ),
+        );
+        match open_standalone(&p) {
+            Err(LazyError::Reader(ReaderError::DuplicateTensor)) => {}
+            other => panic!("expected DuplicateTensor, got {other:?}"),
+        }
         std::fs::remove_file(&p).ok();
     }
 

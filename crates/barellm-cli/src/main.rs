@@ -1,8 +1,10 @@
 //! `barellm` CLI — GGUF model inspection, tokenizer subcommands, and the
 //! generation entrypoint.
 //!
-//! Loads a GGUF container via `barellm-gguf::reader` and prints a summary:
-//! container info, metadata KV pairs, and the tensor table. The `tok`
+//! The bare `<model.gguf>` form prints a summary — container info, metadata
+//! KV pairs, and the tensor table — by streaming the file's metadata through
+//! the lazy path (`barellm_gguf::open_standalone`: header + KV + table only,
+//! tensor bytes never copied; perf audit T0-3/F7). The `tok`
 //! subcommand family (encode/decode/vocab/checktok) streams the container's
 //! GGUF KV section with the OOM-safe streaming parser
 //! (`barellm_gguf::read_kv_file`, no full-file read) and builds the Qwen4
@@ -22,7 +24,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use barellm_gguf::read_kv_file;
-use barellm_gguf::reader::{GgufValue, Reader};
+use barellm_gguf::reader::{GgufValue, ReaderError};
+use barellm_gguf::{open_standalone, LazyError, LazyGguf};
 use barellm_tok::gguf_kv::vocab_from_kv;
 use barellm_tok::vocab::Vocab;
 
@@ -161,36 +164,71 @@ fn format_value(v: &GgufValue) -> String {
     }
 }
 
-/// Build the container summary. Pure so unit tests can call it.
-fn format_summary(path: &str, reader: &Reader<'_>) -> String {
+/// Byte count for one tensor-table row, mirroring `Reader::init`'s phase-2
+/// sizing: `n_elems * type_size / block_size` (floor), and `0` for unknown
+/// or gap quant entries (the eager path kept metadata and an empty data vec
+/// there). The lazy table's `LazyTensor.n_bytes` is `None` exactly where
+/// this differs (unknown types; a last dim that is not a multiple of the
+/// quant block — e.g. unsloth UD-Q4_K_S ships `8192x260` Q8_0), and the old
+/// eager inspect printed a number there, so the eager formula is mirrored
+/// rather than `n_bytes` and the printed table stays byte-identical.
+/// Saturating on overflow: display-only; the eager path rejected such
+/// corrupt dims outright (unreachable for real files).
+fn tensor_table_bytes(dims: &[u64], ggml_type: u32) -> u64 {
+    let (block, type_size) = barellm_gguf::reader::GGML_QUANT_SIZES
+        .get(ggml_type as usize)
+        .copied()
+        .unwrap_or((0, 0));
+    if block == 0 || type_size == 0 {
+        return 0;
+    }
+    let mut n: u128 = 1;
+    for &d in dims {
+        n = n.saturating_mul(d as u128);
+    }
+    let bytes = n.saturating_mul(type_size as u128) / block as u128;
+    u64::try_from(bytes).unwrap_or(u64::MAX)
+}
+
+/// Build the container summary from a lazily-opened GGUF. Mirrors the old
+/// eager `Reader`-based layout byte for byte: info block, metadata KV pairs
+/// in file order, tensor table. Pure so unit tests can call it.
+fn format_summary(path: &str, lazy: &LazyGguf) -> String {
+    let kv = lazy.kv();
+    // `general.alignment` override (U32) else the default — the same rule
+    // the eager `Reader::init` applied; `scan_shard` has already validated
+    // it (power of two, ≤ file size), so the value is sound here.
+    let alignment = kv
+        .get("general.alignment")
+        .and_then(GgufValue::as_u32)
+        .map_or(barellm_gguf::TENSOR_ALIGNMENT as u64, u64::from);
+    let data_offset = lazy.data_offset(0).unwrap_or(0);
+    let file_size = lazy.file_len(0).unwrap_or(0);
+
     let mut out = String::new();
     out.push_str("[info]\n");
     out.push_str(&format!("  file        : {path}\n"));
-    out.push_str(&format!("  version     : v{}\n", reader.info.version));
-    out.push_str(&format!("  alignment   : {}\n", reader.info.alignment));
-    out.push_str(&format!(
-        "  data offset : {} bytes\n",
-        reader.info.data_offset
-    ));
-    out.push_str(&format!("  file size   : {} bytes\n", reader.info.nbytes));
-    out.push_str(&format!("  tensors     : {}\n", reader.tensors.len()));
-    out.push_str(&format!("  kv pairs    : {}\n", reader.fields.len()));
+    out.push_str(&format!("  version     : v{}\n", kv.version));
+    out.push_str(&format!("  alignment   : {alignment}\n"));
+    out.push_str(&format!("  data offset : {data_offset} bytes\n"));
+    out.push_str(&format!("  file size   : {file_size} bytes\n"));
+    out.push_str(&format!("  tensors     : {}\n", lazy.tensor_count()));
+    out.push_str(&format!("  kv pairs    : {}\n", kv.fields.len()));
 
     out.push_str("\n[metadata]\n");
-    for f in &reader.fields {
-        let key = String::from_utf8_lossy(&f.key);
-        out.push_str(&format!("  {key} = {}\n", format_value(&f.value)));
+    for (key, value) in &kv.fields {
+        out.push_str(&format!("  {key} = {}\n", format_value(value)));
     }
 
     out.push_str("\n[tensors]\n");
-    for t in &reader.tensors {
+    for t in lazy.tensors() {
         let name = String::from_utf8_lossy(&t.name);
         out.push_str(&format!(
             "  {name}  {}  {}  data offset {}  {} bytes\n",
             ggml_type_name(t.ggml_type),
             format_dims(&t.dims),
-            t.start_offs,
-            t.data.len(),
+            t.file_offset,
+            tensor_table_bytes(&t.dims, t.ggml_type),
         ));
     }
     out
@@ -202,22 +240,36 @@ fn inspect(path: &str, rest: &[String]) -> i32 {
         eprint!("{HELP}");
         return 1;
     }
-    let bytes = match fs::read(path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("barellm: cannot read '{path}': {e}");
-            return 1;
+    match inspect_summary(path) {
+        Ok(summary) => {
+            print!("{summary}");
+            0
         }
-    };
-    let reader = match Reader::new(&bytes) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("barellm: not a valid GGUF file: {e}");
-            return 1;
+        Err(msg) => {
+            eprintln!("barellm: {msg}");
+            1
         }
-    };
-    print!("{}", format_summary(path, &reader));
-    0
+    }
+}
+
+/// Build the inspect summary for `path` by streaming its metadata: header +
+/// KV region + tensor table only ([`barellm_gguf::open_standalone`] — no
+/// whole-file read, no per-tensor copies; tensor bytes never leave the
+/// disk). The printed output is byte-identical to the old eager
+/// `fs::read` + `Reader::new` path this replaces (perf audit T0-3/F7).
+/// Pure so unit tests can call it.
+fn inspect_summary(path: &str) -> Result<String, String> {
+    let lazy = open_standalone(path).map_err(|e| match &e {
+        // Low-level I/O (open / metadata / scan): the file could not be read
+        // — the eager path's "cannot read" category. Parse-level failures
+        // keep the eager path's "not a valid GGUF file" category (the
+        // ReaderError variants Display identically).
+        LazyError::Io(_) | LazyError::Reader(ReaderError::Io(_)) => {
+            format!("cannot read '{path}': {e}")
+        }
+        other => format!("not a valid GGUF file: {other}"),
+    })?;
+    Ok(format_summary(path, &lazy))
 }
 
 // ---------------------------------------------------------------------------
@@ -1356,7 +1408,6 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use barellm_gguf::{Field, Info, TensorInfo};
     use std::io::Write;
 
     fn arg(s: &str) -> Vec<String> {
@@ -1515,31 +1566,12 @@ mod tests {
 
     #[test]
     fn summary_lists_kv_pairs_and_tensors() {
-        let field = Field {
-            key: b"general.architecture".to_vec(),
-            value: GgufValue::Str(b"qwen4exp".to_vec()),
-        };
-        let tensor = TensorInfo {
-            name: b"tok_embd".to_vec(),
-            n_dims: 2,
-            dims: vec![32, 32],
-            ggml_type: 8,
-            offset: 448,
-            start_offs: 448,
-            data: vec![0xAB; 1088],
-        };
-        let reader = Reader {
-            bytes: &[],
-            info: Info {
-                version: 3,
-                alignment: 32,
-                data_offset: 448,
-                nbytes: 1536,
-            },
-            fields: vec![field],
-            tensors: vec![tensor],
-        };
-        let s = format_summary("toy.gguf", &reader);
+        // The same synthetic file the streaming guard builds: 2 KV pairs +
+        // 3 tensors with reader.rs-pinned byte sizes, opened through the
+        // lazy path inspect now uses.
+        let (path, _ds) = write_inspect_gguf("summary", 8192);
+        let lazy = open_standalone(&path).expect("open synthetic gguf");
+        let s = format_summary("toy.gguf", &lazy);
         assert!(s.contains("general.architecture"), "got {s}");
         assert!(s.contains("qwen4exp"), "got {s}");
         assert!(s.contains("tok_embd"), "got {s}");
@@ -1547,6 +1579,158 @@ mod tests {
         assert!(s.contains("32x32"), "got {s}");
         assert!(s.contains("v3"), "got {s}");
         assert!(s.contains("1088 bytes"), "got {s}");
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn tensor_table_bytes_mirrors_eager_floor_formula() {
+        // reader.rs-pinned shapes.
+        assert_eq!(tensor_table_bytes(&[32, 32], 8), 1088); // Q8_0
+        assert_eq!(tensor_table_bytes(&[2, 256], 12), 288); // Q4_K
+        assert_eq!(tensor_table_bytes(&[4], 0), 16); // F32
+        assert_eq!(tensor_table_bytes(&[2, 2048], 30), 8192); // BF16
+        // Unknown / gap quant entries: the eager path kept an empty data vec.
+        assert_eq!(tensor_table_bytes(&[4], 99), 0);
+        assert_eq!(tensor_table_bytes(&[4], 200), 0);
+        // Last dim not a block multiple: floor, not None (the eager inspect
+        // printed the floor — reader.rs `row_not_multiple_is_sized_by_
+        // floor_division` pins 1105 for `[4, 260]` Q8_0).
+        assert_eq!(tensor_table_bytes(&[4, 260], 8), 1105);
+        // Fewer elements than one quant block: floor → 0, not an error.
+        assert_eq!(tensor_table_bytes(&[1], 12), 0); // Q4_K: 144/256 → 0
+    }
+
+    // -- inspect guard (perf task 1.1, audit T0-3/F7) ----------------------
+
+    /// KV entry with a string value (u64 len + key, u32 vtype, u64 len + val).
+    fn kv_str_entry(key: &str, val: &str) -> Vec<u8> {
+        let mut b = Vec::new();
+        put_str(&mut b, key);
+        put_u32(&mut b, 8); // GgufValueType::Str
+        put_str(&mut b, val);
+        b
+    }
+
+    /// One tensor-table row: name, n_dims + dims, ggml type, data offset.
+    fn tensor_row(name: &str, dims: &[u64], ggml_type: u32, offset: u64) -> Vec<u8> {
+        let mut b = Vec::new();
+        put_str(&mut b, name);
+        put_u32(&mut b, dims.len() as u32);
+        for d in dims {
+            put_u64(&mut b, *d);
+        }
+        put_u32(&mut b, ggml_type);
+        put_u64(&mut b, offset);
+        b
+    }
+
+    /// Synthetic GGUF: 2 KV pairs + 3 tensors whose byte sizes reader.rs
+    /// pins (Q8_0 32x32 = 1088 B, Q4_K 2x256 = 288 B, F32 [4] = 16 B),
+    /// alignment 32 via an explicit `general.alignment` KV, then a SPARSE
+    /// tail so the file is `total_len` bytes while only ~1.6 KiB are ever
+    /// written. Returns (path, data-region start).
+    fn write_inspect_gguf(name: &str, total_len: u64) -> (String, u64) {
+        let path = tmp_blob_path(name);
+        let mut b: Vec<u8> = Vec::new();
+        // 24-byte header: magic, version 3, 3 tensors, 2 kv pairs.
+        put_u32(&mut b, 0x4655_4747);
+        put_u32(&mut b, 3);
+        put_u64(&mut b, 3);
+        put_u64(&mut b, 2);
+        b.extend(kv_str_entry("general.architecture", "qwen4exp"));
+        put_str(&mut b, "general.alignment");
+        put_u32(&mut b, 4); // GgufValueType::U32
+        put_u32(&mut b, 32);
+        // Tensor table (offsets are data-region-relative, llama.cpp order).
+        b.extend(tensor_row("tok_embd", &[32, 32], 8, 0)); // Q8_0 → 1088 B
+        b.extend(tensor_row("weights", &[2, 256], 12, 1088)); // Q4_K → 288 B
+        b.extend(tensor_row("norm_weight", &[4], 0, 1376)); // F32 → 16 B
+        // Pad to alignment; the data region starts here.
+        while b.len() % 32 != 0 {
+            b.push(0);
+        }
+        let ds = b.len() as u64;
+        b.extend(std::iter::repeat(0xAB).take(1088));
+        b.extend(std::iter::repeat(0xCD).take(288));
+        b.extend(std::iter::repeat(0x11).take(16));
+        assert_eq!(b.len() as u64, ds + 1392);
+        assert!(total_len >= b.len() as u64, "sparse tail needs room");
+        {
+            let mut f = fs::File::create(&path).expect("create guard gguf");
+            f.write_all(&b).expect("write guard gguf");
+            // Grow to total_len without writing bytes (sparse hole).
+            f.set_len(total_len).expect("extend guard gguf");
+        }
+        (path.to_string_lossy().into_owned(), ds)
+    }
+
+    /// Peak resident set size (bytes) of this process, from the VmHWM line
+    /// of /proc/self/status (Linux); 0 elsewhere. HWM (not current RSS) so
+    /// a transient whole-file allocation cannot escape the guard by being
+    /// freed before the check.
+    #[cfg(target_os = "linux")]
+    fn vm_hwm_bytes() -> usize {
+        let status = fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                let kb: usize = rest.trim().trim_end_matches("kB").trim().parse().expect("VmHWM value");
+                return kb * 1024;
+            }
+        }
+        panic!("VmHWM line missing from /proc/self/status");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn vm_hwm_bytes() -> usize {
+        0
+    }
+
+    /// Guard: the inspect metadata walk must NOT materialize the file. A
+    /// 256 MiB synthetic GGUF (tiny metadata + sparse tail): the eager
+    /// `fs::read` + `Reader::new` path grows the peak resident set by ~the
+    /// file size; the streaming path keeps only header + KV + table. Also
+    /// pins the printed table against the byte sizes reader.rs verifies for
+    /// these tensor shapes.
+    #[test]
+    fn inspect_summary_streams_without_materializing() {
+        const TOTAL: u64 = 256 << 20; // 256 MiB
+        let (path, ds) = write_inspect_gguf("guard", TOTAL);
+        let hwm0 = vm_hwm_bytes();
+        let summary = inspect_summary(&path).expect("summary");
+        let hwm1 = vm_hwm_bytes();
+        let file_len = fs::metadata(&path).expect("stat guard gguf").len();
+        assert_eq!(file_len, TOTAL);
+
+        // Correctness: same values the eager path prints for these shapes.
+        assert!(summary.contains("tensors     : 3"), "{summary}");
+        assert!(summary.contains("kv pairs    : 2"), "{summary}");
+        assert!(summary.contains("tok_embd  Q8_0  32x32"), "{summary}");
+        assert!(summary.contains("weights  Q4_K  2x256"), "{summary}");
+        assert!(summary.contains("norm_weight  F32  4"), "{summary}");
+        assert!(summary.contains("1088 bytes"), "{summary}");
+        assert!(summary.contains("288 bytes"), "{summary}");
+        assert!(summary.contains("16 bytes"), "{summary}");
+        assert!(summary.contains("general.architecture"), "{summary}");
+        // tok_embd (stored offset 0) sits exactly at the data-region start.
+        let line = summary.lines().find(|l| l.contains("tok_embd")).expect("tok_embd line");
+        let off: u64 = line
+            .split("data offset ")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.parse().ok())
+            .expect("tok_embd data offset");
+        assert_eq!(off, ds);
+
+        // Streaming guard: peak growth ≪ file size. The eager path grows it
+        // by ≥ file size (fs::read alone materializes every byte); 8× head-
+        // room below that keeps parallel-test noise from masking a violation.
+        let growth = hwm1.saturating_sub(hwm0);
+        assert!(
+            growth < (file_len / 8) as usize,
+            "peak resident set grew by {growth} B for a {file_len} B file — \
+             whole-file materialization detected"
+        );
+        fs::remove_file(&path).ok();
     }
 
     // -- tok subcommand tests -----------------------------------------------
