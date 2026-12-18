@@ -21,9 +21,9 @@
 use crate::composites::{HcMixKernels, HcMlpGpu, WeightSrc, gpu_hc_combine, gpu_hc_mix};
 use crate::device::ExecCtx;
 use crate::kernels::{
-    Kernel, gpu_attention_sel, gpu_attention_sel_dev, gpu_gdn_decode_step, gpu_gdn_l2_norm,
-    gpu_gdn_ssm_gate_batched, gpu_idx_norm_rope_batched, gpu_matvec_f32, gpu_matvec_f32_dev,
-    gpu_qk_norm_rope_batched, gpu_sigmoid, gpu_silu, gpu_softplus, gpu_ssm_conv_decode_step,
+    AttnKv, Kernel, MatvecOp, gpu_attention_gate_group, gpu_gdn_l2_pair, gpu_gdn_pre_group,
+    gpu_gdn_tail_group, gpu_matvec_f32, gpu_matvec_f32_dev, gpu_matvec_group, gpu_qsa_norm_group,
+    gpu_silu,
 };
 use crate::kv::{KvAppend, KvCacheManager};
 use crate::moe_forward::{
@@ -639,36 +639,42 @@ fn gdn_block_gpu(
 ) -> Result<()> {
     let dim = cfg.n_embd;
 
-    // qkvz = matvec(attn_qkv_gate, x). Resident weight read in place (todo
-    // #32), else host slice uploaded per call.
-    let qkvz = matvec_w(
-        gpu,
-        bw.and_then(|b| b.attn_qkv_gate),
-        blk.attn_qkv_gate.as_ref().unwrap(),
-        12288,
-        dim,
-        x,
-        bd,
-    )?;
+    // ---- Input matvec group (todo #78) ----
+    // qkvz = matvec(attn_qkv_gate, x) + beta_alpha = matvec(ssm_beta_alpha,
+    // x): the two input projections share the activation `x` and their
+    // outputs are consumed only after both complete — batched into ONE
+    // staging + 2 launches + ONE boundary sync (was 2 ops × (1L+1S)). Same
+    // kernels + operand bytes as the per-op matvec_w path (resident weight
+    // read in place, todo #32; host slice uploaded per call otherwise) —
+    // residence does not perturb the arithmetic.
+    let ops = [
+        MatvecOp {
+            w: weight_src(
+                blk.attn_qkv_gate.as_ref().unwrap(),
+                bw.and_then(|b| b.attn_qkv_gate),
+            ),
+            m: 12288,
+        },
+        MatvecOp {
+            w: weight_src(
+                blk.ssm_beta_alpha.as_ref().unwrap(),
+                bw.and_then(|b| b.ssm_beta_alpha),
+            ),
+            m: 64,
+        },
+    ];
+    let mv = gpu_matvec_group(&gpu.matvec, x, &ops, bd, &gpu.exec)?;
+    let (qkvz, beta_alpha) = (&mv[0], &mv[1]);
     let qkv = &qkvz[..8192];
     let z = &qkvz[8192..12288];
-
-    // beta_alpha = matvec(ssm_beta_alpha, x).
-    let beta_alpha = matvec_w(
-        gpu,
-        bw.and_then(|b| b.ssm_beta_alpha),
-        blk.ssm_beta_alpha.as_ref().unwrap(),
-        64,
-        dim,
-        x,
-        bd,
-    )?;
     let beta_raw = &beta_alpha[..32];
     let alpha = &beta_alpha[32..64];
 
-    // beta = sigmoid(beta_raw).
-    let beta = gpu_sigmoid(&gpu.sigmoid, beta_raw, bd, &gpu.exec)?;
-
+    // ---- GDN pre-group (todo #78) ----
+    // beta = sigmoid(beta_raw), sp = softplus(alpha_bias), and the conv
+    // decode step: three independent launches (the conv reads the group's
+    // `qkv` slice + the host history; the gates read the matvec group's
+    // outputs) batched into ONE staging + 3 launches + ONE boundary sync.
     // g = softplus(alpha + dt_bias) * ssm_a. ssm_a arrives pre-folded:
     // GGUF shards ship −exp(A_log) from the converter; the .barellm
     // loader folds raw A_log at load (fold_a_log, todo #49). The graph
@@ -676,16 +682,13 @@ fn gdn_block_gpu(
     let alpha_bias: Vec<f32> = (0..32)
         .map(|i| alpha[i] + blk.ssm_dt_bias.as_ref().unwrap()[i])
         .collect();
-    let sp = gpu_softplus(&gpu.softplus, &alpha_bias, bd, &gpu.exec)?;
-    let g: Vec<f32> = (0..32)
-        .map(|i| sp[i] * blk.ssm_a.as_ref().unwrap()[i])
-        .collect();
-
-    // Conv decode step (kernel computes; host rolls the history after, matching
-    // the CPU ssm_conv_decode_step's in-place roll).
     let hist = &state.conv_hist;
-    let qkv_conv = gpu_ssm_conv_decode_step(
+    let (beta, sp, qkv_conv) = gpu_gdn_pre_group(
+        &gpu.sigmoid,
+        &gpu.softplus,
         &gpu.ssm_conv,
+        beta_raw,
+        &alpha_bias,
         hist,
         qkv,
         blk.ssm_conv1d.as_ref().unwrap(),
@@ -694,8 +697,15 @@ fn gdn_block_gpu(
         bd,
         &gpu.exec,
     )?;
+    let g: Vec<f32> = (0..32)
+        .map(|i| sp[i] * blk.ssm_a.as_ref().unwrap()[i])
+        .collect();
+
     // Roll: per channel, drop the oldest tap, append the new token. The conv
     // input (`new_tok`) is the raw qkv row, channel-fastest: new_tok[c]=qkv[c].
+    // (Host-side, after the pre-group's boundary sync — the conv kernel has
+    // already read `hist`; matching the CPU ssm_conv_decode_step's in-place
+    // roll.)
     let ck = cfg.ssm_conv_kernel as usize;
     for c in 0..8192 {
         let base = c * (ck - 1);
@@ -715,13 +725,36 @@ fn gdn_block_gpu(
     let k = qkv_conv[2048..4096].to_vec();
     let v = &qkv_conv[4096..8192];
 
-    // L2 norm q and k.
-    let q = gpu_gdn_l2_norm(&gpu.gdn_l2_norm, &q, 128, cfg.rms_eps, bd, &gpu.exec)?;
-    let k = gpu_gdn_l2_norm(&gpu.gdn_l2_norm, &k, 128, cfg.rms_eps, bd, &gpu.exec)?;
+    // L2 norm q and k — batched pair (todo #78): q and k are the contiguous
+    // halves of one host vector; ONE staging + 2 launches + ONE boundary sync
+    // (was 2 ops × (1L+1S)). Same kernel + arithmetic per side.
+    let mut qk = Vec::with_capacity(4096);
+    qk.extend_from_slice(&q);
+    qk.extend_from_slice(&k);
+    let (q, k) = gpu_gdn_l2_pair(&gpu.gdn_l2_norm, &qk, 128, 16, cfg.rms_eps, bd, &gpu.exec)?;
 
-    // GDN decode step (mutates state.ssm_state via download-back).
-    let attn_out = gpu_gdn_decode_step(
+    // ---- GDN tail group (todo #78) ----
+    // gdn_decode → ssm gate → output projection: the block's final chain,
+    // batched into 3 launches + ONE boundary sync. The gdn kernel's output
+    // stays in the group's region and the gate reads it there (same-stream
+    // in-order issue — the gate launch is enqueued after the gdn launch);
+    // the gate's output feeds the projection matvec in place. Was 3 ops
+    // paying 4 syncs (gdn_decode alone paid two: state + out). The state's
+    // in-place update downloads from the region prefix; `proj` is the
+    // region's suffix.
+    //
+    // The gate is RMS norm per v-head + sigmoid(z) gate, batched over
+    // v-heads (todo #34): one launch (grid over heads) replaces the
+    // per-head loop's 2·32 launches + host multiply. Heads are independent
+    // ⇒ the fused arithmetic mirrors the CPU graph's sequence (see the
+    // kernel source's doc block). ssm_norm is a single per-head gamma
+    // [ssm_state=128] shared across all v-heads, applied AS-IS
+    // (standard-form family, qwen.py:431; todo #49 — the CPU passes the
+    // full tensor to each head's rmsnorm_plain); the group stages it once.
+    let proj = gpu_gdn_tail_group(
         &gpu.gdn_decode,
+        &gpu.gdn_ssm_gate,
+        &gpu.matvec,
         &mut state.ssm_state,
         &q,
         &k,
@@ -732,38 +765,13 @@ fn gdn_block_gpu(
         16,
         32,
         128,
-        &gpu.exec,
-    )?;
-
-    // RMS norm per v-head + sigmoid(z) gate, batched over v-heads (todo
-    // #34): one launch (grid over heads) replaces the per-head loop's 2·32
-    // launches + host multiply. Heads are independent ⇒ the fused
-    // arithmetic mirrors the CPU graph's sequence (see the kernel source's
-    // doc block). ssm_norm is a single per-head gamma [ssm_state=128]
-    // shared across all v-heads, applied AS-IS (standard-form family,
-    // qwen.py:431; todo #49 — the CPU passes the full tensor to each
-    // head's rmsnorm_plain); the batch stages it once.
-    let normed = gpu_gdn_ssm_gate_batched(
-        &gpu.gdn_ssm_gate,
-        &attn_out,
         blk.ssm_norm.as_ref().unwrap(),
         z,
         cfg.rms_eps,
-        32,
-        128,
+        weight_src(blk.ssm_out.as_ref().unwrap(), bw.and_then(|b| b.ssm_out)),
+        dim,
         bd,
         &gpu.exec,
-    )?;
-
-    // Output projection.
-    let proj = matvec_w(
-        gpu,
-        bw.and_then(|b| b.ssm_out),
-        blk.ssm_out.as_ref().unwrap(),
-        dim,
-        4096,
-        &normed,
-        bd,
     )?;
     out.copy_from_slice(&proj);
 
@@ -818,25 +826,53 @@ fn qsa_block_gpu(
     gpu.kv.borrow_mut().sync(state.qsa.len(), row_len, idx_dim);
     let device_kv = gpu.kv.borrow().device_mode();
 
-    // ---- Indexer key path ----
-    let k_raw = matvec_w(
-        gpu,
-        bw.and_then(|b| b.index_k),
-        blk.index_k.as_ref().unwrap(),
-        idx_dim,
-        dim,
-        cur,
-        bd,
-    )?;
+    // ---- Input matvec group (todo #78) ----
+    // All five projections of this block share the activation `cur` —
+    // index_k, index_q, attn_q, attn_k, attn_v — and their outputs are
+    // consumed only after the group's single boundary sync: ONE staging +
+    // 5 launches + ONE sync (was 5 ops × (1L+1S)). Same kernels + operand
+    // bytes as the per-op matvec_w path (resident weight read in place,
+    // todo #32; host slice uploaded per call otherwise). The host-side
+    // bookkeeping that consumed each projection individually (index append,
+    // pool update, head split, angle sets) now runs after the single sync,
+    // in the same relative order — the group's d2h_sync drains the stream,
+    // so the KV manager's NULL-stream work below stays exactly as safe as
+    // it was behind the per-op syncs.
+    let ops = [
+        MatvecOp {
+            w: weight_src(blk.index_k.as_ref().unwrap(), bw.and_then(|b| b.index_k)),
+            m: idx_dim,
+        },
+        MatvecOp {
+            w: weight_src(blk.index_q.as_ref().unwrap(), bw.and_then(|b| b.index_q)),
+            m: n_idx_h * idx_dim,
+        },
+        MatvecOp {
+            w: weight_src(blk.attn_q.as_ref().unwrap(), bw.and_then(|b| b.attn_q)),
+            m: n_head * 2 * head_dim,
+        },
+        MatvecOp {
+            w: weight_src(blk.attn_k.as_ref().unwrap(), bw.and_then(|b| b.attn_k)),
+            m: n_head_kv * head_dim,
+        },
+        MatvecOp {
+            w: weight_src(blk.attn_v.as_ref().unwrap(), bw.and_then(|b| b.attn_v)),
+            m: n_head_kv * head_dim,
+        },
+    ];
+    let mv = gpu_matvec_group(&gpu.matvec, cur, &ops, bd, &gpu.exec)?;
+    let (k_raw, q_idx_full, q_full, k_full, v_cur) =
+        (&mv[0], &mv[1], &mv[2], &mv[3], &mv[4]);
+
     // Todo #35: device mode stores the indexer cell in the layer's bounded
     // ring (the pool gather reads only the last kpool cells); host mode
     // appends to the graph's index_cache (the old behavior).
     if device_kv {
         gpu.kv
             .borrow_mut()
-            .index_append(fa_idx, t, &k_raw, idx_dim, kpool);
+            .index_append(fa_idx, t, k_raw, idx_dim, kpool);
     } else {
-        state.qsa[fa_idx].index_cache.extend_from_slice(&k_raw);
+        state.qsa[fa_idx].index_cache.extend_from_slice(k_raw);
     }
 
     // ---- Pool bookkeeping (host, identical to CPU) ----
@@ -875,31 +911,49 @@ fn qsa_block_gpu(
     }
     let n_pool = state.qsa[fa_idx].n_pool;
 
-    // ---- Query path + score ----
-    let q_idx_full = matvec_w(
-        gpu,
-        bw.and_then(|b| b.index_q),
-        blk.index_q.as_ref().unwrap(),
-        n_idx_h * idx_dim,
-        dim,
-        cur,
-        bd,
-    )?;
-    // Indexer q: per-head plain-gamma norm + rope, batched over indexer heads
-    // (todo #34): one launch replaces the per-head loop's 2·n_idx_h launches.
-    // The plain angles ((t as f32) * inv_freq) are head-invariant — the CPU
-    // graph builds them once per token/layer (graph.rs qsa_block); the batch
-    // computes them once here instead of per-head inside the loop (same f32
-    // values, so no bit change). Gamma + angles are staged once for the batch.
+    // ---- Query path host prep (todo #78: feeds the norm group below) ----
+    // Indexer q angles: the plain angles ((t as f32) * inv_freq) are
+    // head-invariant — the CPU graph builds them once per token/layer
+    // (graph.rs qsa_block); computed once here and staged once for the
+    // group (same f32 values as the per-op path, so no bit change).
     let idx_angles: Vec<f32> = inv_freq.iter().map(|&f| (t as f32) * f).collect();
-    let q_idx = gpu_idx_norm_rope_batched(
+
+    // Q head split + M-RoPE angle set (host, unchanged by batching):
+    // split_wq_heads splits the attn_q projection into q + gate; the angle
+    // set is computed once per token (mrope_angles) and shared across all
+    // heads (todo #34's note: the CPU graph reuses the Q loop's sin/cos
+    // table for the K loop too).
+    let mut q = vec![0.0; n_head * head_dim];
+    let mut gate = vec![0.0; n_head * head_dim];
+    split_wq_heads(&mut q, &mut gate, q_full, n_head, head_dim);
+    let q_ang = mrope_angles(inv_freq, &mrope_pos, &cfg.rope_sections);
+
+    // ---- Norm group (todo #78) ----
+    // Indexer q norm+rope (per-head plain gamma, batched over indexer heads,
+    // todo #34) + Q norm+rope (M-RoPE sections, batched over q-heads) + K
+    // norm+rope (batched over kv-heads, sharing the Q loop's angle set):
+    // three independent launches batched into ONE staging + 3 launches +
+    // ONE boundary sync (was 3 ops × (1L+1S)). Same kernels + arithmetic
+    // per side; the group's single sync delivers q_idx (for the indexer
+    // scores below) and the two normed tensors (for the KV append /
+    // attention after).
+    let (q_idx, q_normed, k_normed) = gpu_qsa_norm_group(
         &gpu.idx_norm_rope,
-        &q_idx_full,
+        &gpu.qk_norm_rope,
+        q_idx_full,
         blk.index_q_norm.as_ref().unwrap(),
         &idx_angles,
+        &q,
+        &blk.attn_q_norm.as_ref().unwrap()[..head_dim],
+        &q_ang,
+        k_full,
+        &blk.attn_k_norm.as_ref().unwrap()[..head_dim],
         cfg.rms_eps,
         n_idx_h,
         idx_dim,
+        n_head,
+        n_head_kv,
+        head_dim,
         bd,
         &gpu.exec,
     )?;
@@ -935,101 +989,43 @@ fn qsa_block_gpu(
         t + 1,
     );
 
-    // ---- Q / K / V attention path ----
-    let q_full = matvec_w(
-        gpu,
-        bw.and_then(|b| b.attn_q),
-        blk.attn_q.as_ref().unwrap(),
-        n_head * 2 * head_dim,
-        dim,
-        cur,
-        bd,
-    )?;
-    let mut q = vec![0.0; n_head * head_dim];
-    let mut gate = vec![0.0; n_head * head_dim];
-    split_wq_heads(&mut q, &mut gate, &q_full, n_head, head_dim);
-
-    // Per-head Q norm + rope (M-RoPE sections), batched over q-heads (todo
-    // #34): one launch replaces the per-head loop's 2·n_head launches. The
-    // angle set is computed once per token (host, mrope_angles) and shared
-    // across all heads — unchanged by batching; the batch stages it once.
-    let q_ang = mrope_angles(inv_freq, &mrope_pos, &cfg.rope_sections);
-    let q_normed = gpu_qk_norm_rope_batched(
-        &gpu.qk_norm_rope,
-        &q,
-        &blk.attn_q_norm.as_ref().unwrap()[..head_dim],
-        &q_ang,
-        cfg.rms_eps,
-        n_head,
-        head_dim,
-        bd,
-        &gpu.exec,
-    )?;
-
-    // K: project, per-head norm + rope, cache.
-    let k_full = matvec_w(
-        gpu,
-        bw.and_then(|b| b.attn_k),
-        blk.attn_k.as_ref().unwrap(),
-        n_head_kv * head_dim,
-        dim,
-        cur,
-        bd,
-    )?;
-    // Per-head norm + rope, batched over kv-heads (todo #34): one launch
-    // replaces the per-head loop's 2·n_head_kv launches. Same shared q_ang
-    // as the Q loop (the CPU graph reuses the Q loop's sin/cos table here);
-    // staged once for the batch.
-    let k_normed = gpu_qk_norm_rope_batched(
-        &gpu.qk_norm_rope,
-        &k_full,
-        &blk.attn_k_norm.as_ref().unwrap()[..head_dim],
-        &q_ang,
-        cfg.rms_eps,
-        n_head_kv,
-        head_dim,
-        bd,
-        &gpu.exec,
-    )?;
-    // V: project raw (todo #35: the k/v rows are appended device-side
-    // below when the KV cache is device-resident — in that mode the
-    // graph's host caches are NOT appended: the device buffers are the
-    // source of truth, so host RAM stays flat across the run).
-    let v_cur = matvec_w(
-        gpu,
-        bw.and_then(|b| b.attn_v),
-        blk.attn_v.as_ref().unwrap(),
-        n_head_kv * head_dim,
-        dim,
-        cur,
-        bd,
-    )?;
-
     // Todo #35: device-resident append, or the host fallback. The
     // RefMut is scoped so the borrow ends before any arm can borrow the
-    // manager again (degrade recovery).
+    // manager again (degrade recovery). k_normed / v_cur come from the
+    // matvec + norm groups — both boundary-synced, so the manager's
+    // NULL-stream grow copy runs with the exec stream drained, exactly as
+    // it did behind the per-op syncs.
     let append = {
         let mut mgr = gpu.kv.borrow_mut();
-        mgr.try_append_kv(fa_idx, t, &k_normed, &v_cur, &gpu.exec)
+        mgr.try_append_kv(fa_idx, t, &k_normed, v_cur, &gpu.exec)
     };
     let degrade_now = matches!(append, KvAppend::Degrade);
-    let mut attn_out = match append {
+
+    // ---- Attention group (todo #78) ----
+    // attention_sel + the output gate's sigmoid(gate): the two INDEPENDENT
+    // ops after the KV append (the gate comes from the matvec group, the
+    // attention from the norm group + the appended rows) — ONE staging +
+    // 2 launches + ONE boundary sync (was 2 ops × (1L+1S)). Same kernel
+    // text + same operand bytes => the output bits are unchanged (T1; see
+    // crate::kv). Device mode reads the appended rows in place
+    // (AttnKv::Dev — the O(context) k/v re-upload is gone); host/degraded
+    // mode stages the graph caches (AttnKv::Host), after the degrade
+    // recovery download when one just happened (same order as the per-op
+    // path).
+    let (mut attn_out, gate_sig) = match append {
         KvAppend::Device {
             k_ptr,
             v_ptr,
             staged_k,
             staged_v,
         } => {
-            // Device-resident path: the kernel reads the appended rows in
-            // place; only q/sel shuttle per call (the O(context) k/v
-            // re-upload is gone). Same kernel text + same operand bytes =>
-            // the output bits are unchanged (T1; see crate::kv).
-            match gpu_attention_sel_dev(
+            match gpu_attention_gate_group(
                 &gpu.attn_sel,
+                &gpu.sigmoid,
                 &q_normed,
-                k_ptr,
-                v_ptr,
+                AttnKv::Dev { k_ptr, v_ptr },
                 &sel,
+                &gate,
                 1,
                 t + 1,
                 n_head,
@@ -1040,7 +1036,7 @@ fn qsa_block_gpu(
                 &gpu.exec,
             ) {
                 Ok(o) => {
-                    // The wrapper's d2h_sync drained the stream before it
+                    // The group's d2h_sync drained the stream before it
                     // returned: the staged rows have been read (T2.5
                     // lifecycle) — return the slots to the pool.
                     gpu.exec.unstage(staged_k);
@@ -1055,7 +1051,9 @@ fn qsa_block_gpu(
         }
         // Host mode (degraded earlier, or device mode never engaged):
         // append to the graph's host caches and re-stage per call — the
-        // pre-todo-#35 behavior.
+        // pre-todo-#35 behavior. (todo #35: in device mode the graph's
+        // host caches are NOT appended — the device buffers are the source
+        // of truth, so host RAM stays flat across the run.)
         KvAppend::Host | KvAppend::Degrade => {
             if degrade_now {
                 // Mid-run degrade: download the device-resident k/v
@@ -1065,13 +1063,17 @@ fn qsa_block_gpu(
                 gpu.kv.borrow_mut().download_history(&mut state.qsa);
             }
             state.qsa[fa_idx].k_cache.extend_from_slice(&k_normed);
-            state.qsa[fa_idx].v_cache.extend_from_slice(&v_cur);
-            gpu_attention_sel(
+            state.qsa[fa_idx].v_cache.extend_from_slice(v_cur);
+            gpu_attention_gate_group(
                 &gpu.attn_sel,
+                &gpu.sigmoid,
                 &q_normed,
-                &state.qsa[fa_idx].k_cache,
-                &state.qsa[fa_idx].v_cache,
+                AttnKv::Host {
+                    k: &state.qsa[fa_idx].k_cache,
+                    v: &state.qsa[fa_idx].v_cache,
+                },
                 &sel,
+                &gate,
                 1,
                 t + 1,
                 n_head,
@@ -1084,8 +1086,7 @@ fn qsa_block_gpu(
         }
     };
 
-    // apply_attn_gate: cur *= sigmoid(gate).
-    let gate_sig = gpu_sigmoid(&gpu.sigmoid, &gate, bd, &gpu.exec)?;
+    // apply_attn_gate: cur *= sigmoid(gate) (gate_sig from the group above).
     for i in 0..attn_out.len() {
         attn_out[i] *= gate_sig[i];
     }
@@ -1373,5 +1374,125 @@ mod tests {
             );
         }
         eprintln!("decode parity ok: vocab {vocab}, max |Δ| = {max_diff:.3e}");
+    }
+
+    // -------------------------------------------------------------------------
+    // Launch/sync budget (todo #78)
+    // -------------------------------------------------------------------------
+    //
+    // Design-derived event budget for ONE synthetic decode step
+    // (`small_cfg`: 4 trunk layers = 3 GDN + 1 QSA, top_k = 2), pinned by
+    // the `crate::device` launch counter. NOT measured values — every number
+    // below is derived from the op structure; the counter turns the
+    // derivation into a check. Derivation:
+    //
+    // Per trunk block, common parts (4 blocks):
+    // - hc_mix (attn + ffn): 2 × (rms_norm_col3d, matmul, silu, matmul,
+    //   sigmoid)                    = 10L + 10S   (composites.rs, off-limits)
+    // - hc_combine (attn + ffn): 2 × sigmoid      =  2L +  2S
+    // - router matvec                              =  1L +  1S
+    // - MoE routed, fused top-k: 4·top_k + 1      =  9L +  1S   (top_k = 2)
+    // - shared expert FFN                          =  6L +  1S
+    //   subtotal                                   = 28L + 15S  → ×4 blocks
+    //
+    // GDN body (todo #78 batching — launch count unchanged, syncs grouped):
+    // - matvec group  [qkvz, beta_alpha]           =  2L +  1S
+    // - gates/conv group [sigmoid, softplus, conv] =  3L +  1S
+    // - silu                                         =  1L +  1S
+    // - l2 pair [q, k]                              =  2L +  1S
+    // - tail group [gdn_decode, ssm_gate, ssm_out] =  3L +  1S
+    //   subtotal                                   = 11L +  5S  → ×3 blocks
+    //   (pre-#78: 11L + 12S — one sync per op, gdn_decode paying two)
+    //
+    // QSA body (todo #78 batching):
+    // - matvec group [index_k, index_q, attn_q, attn_k, attn_v] = 5L + 1S
+    // - norm group [idx_norm_rope, qk_rope_q, qk_rope_k]       = 3L + 1S
+    // - attention group [attention_sel, sigmoid(gate)]         = 2L + 1S
+    // - attn_output matvec                                     = 1L + 1S
+    //   subtotal                                   = 11L +  4S
+    //   (pre-#78: 11L + 11S)
+    //
+    // Head (after the trunk loop):
+    // - head_mix (gpu_hc_mix) 5L + 5S; logits matvec 1L + 1S = 6L + 6S
+    //
+    // Totals: launches 4·28 + 3·11 + 11 + 6 = 162 (batching changes launch
+    // STRUCTURE only — the count is identical pre/post, so it is pinned
+    // exactly); syncs 4·15 + 3·5 + 4 + 6 = 85 (pre-#78: 4·15 + 3·12 + 11 +
+    // 6 = 113 — the budget is the reduction, pinned with `<=` so a future
+    // task may only improve on it).
+    const LAUNCHES_PER_STEP: u64 = 162;
+    const SYNCS_PER_STEP_BUDGET: u64 = 85;
+
+    /// gpu-gated: one synthetic decode step with the launch counter on — the
+    /// launch count must stay at the design value and the sync count must
+    /// come in at or under the todo #78 boundary-sync budget (the RED→GREEN
+    /// pin; derivation above). Skips without a usable CUDA device.
+    #[test]
+    fn gpu_decode_step_launch_sync_budget() {
+        if crate::Cuda::init().is_err() {
+            eprintln!("launch/sync budget skipped (no usable CUDA device)");
+            return;
+        }
+        let mut gpu = DecodeGpu::new(crate::kernels::ARCH_BLACKWELL_5080, 256).expect("kernels");
+        gpu.want_vram = true;
+
+        let cfg = small_cfg();
+        let ple = no_ple();
+        let vocab = 64;
+        let dim = cfg.n_embd;
+        let blocks: Vec<BlockWeights> = (0..cfg.trunk_layers)
+            .map(|bid| synth_block(&cfg, bid, 0xC0FFEE00 + bid as u64))
+            .collect();
+        let top = TopWeights {
+            vocab_size: vocab,
+            token_embd: det_f32s(vocab * dim, 0xA11CE),
+            output: det_f32s(vocab * dim, 0xB0B),
+            out_hc_norm: det_f32s(cfg.hc_dim(), 0xC0C0),
+            out_hc_up: det_f32s(cfg.hc_dim() * cfg.hc_lowrank, 0xD00D),
+            out_hc_down: det_f32s(cfg.hc_lowrank * cfg.hc_dim(), 0xE0E0),
+        };
+        let mut gpu_state = DecodeState::new(&cfg, &ple);
+        let ple_rows = NoPleRows;
+        let gpu_blocks = blocks.clone();
+        let mut provider = SliceExperts {
+            blocks: gpu_blocks.clone(),
+        };
+
+        // Count the decode step only — setup (kernel compile, weight uploads,
+        // KV allocation) issues no counted events anyway (see the device.rs
+        // counter section), but the reset below makes the region explicit.
+        crate::device::launch_stats_enable();
+        let _ = decode_token_gpu(
+            &gpu,
+            &cfg,
+            &ple,
+            &top,
+            |bid| Ok(Arc::new(gpu_blocks[bid].clone())),
+            &ple_rows,
+            &mut gpu_state,
+            7u32,
+            &mut provider,
+        )
+        .expect("gpu decode");
+        let stats = crate::device::launch_stats_snapshot();
+
+        assert_eq!(
+            stats.launches,
+            LAUNCHES_PER_STEP,
+            "launch count drifted from the design derivation — batching must \
+             change launch STRUCTURE only, never the count (see the budget \
+             comment above)"
+        );
+        assert!(
+            stats.syncs <= SYNCS_PER_STEP_BUDGET,
+            "syncs {} over the todo #78 boundary-sync budget {} — an op \
+             regressed to a per-op sync (derivation above)",
+            stats.syncs,
+            SYNCS_PER_STEP_BUDGET
+        );
+        eprintln!(
+            "launch/sync budget ok: launches {} syncs {} (budget {}) h2d {}",
+            stats.launches, stats.syncs, SYNCS_PER_STEP_BUDGET, stats.h2d_copies
+        );
     }
 }

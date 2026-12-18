@@ -324,6 +324,96 @@ impl Drop for Stream {
 }
 
 // ---------------------------------------------------------------------------
+// Launch/sync counter (todo #78)
+// ---------------------------------------------------------------------------
+//
+// P5 measurement: a per-token inventory of the event classes the decode path
+// pays for — kernel launches (`cuLaunchKernel` via
+// [`crate::kernels::Kernel::launch`]) and blocking host waits
+// ([`ExecCtx::d2h_sync`] — the synchronous D2H that doubles as the op's
+// drain point), plus the asynchronous H2D staging copies (`h2d_async*`) for
+// completeness. Thread-local and opt-in ([`launch_stats_enable`]): disabled
+// (the default) the cost is one thread-local read + branch per event, so the
+// production path keeps it; window-A profiling and the gpu-gated budget test
+// (decode.rs) turn it on around the measured region.
+//
+// Scope (what is NOT counted, deliberately):
+// - `DeviceBuf::upload` / `download_range` (synchronous NULL-stream copies):
+//   one-time weight/expert uploads and the KV degrade-recovery download —
+//   setup/rare-path work, not the per-token steady state;
+// - [`d2d_copy`] (KV-cache grow): rare, between-op, NULL-stream;
+// - `Cuda::init` / NVRTC compile / module load: setup.
+// The decode single-thread contract (one exec stream, one host thread) makes
+// the thread-local exact: every counted event is issued by the decoding
+// thread.
+
+/// Snapshot of the per-thread launch/sync/staging-copy counts (todo #78).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LaunchStats {
+    /// Kernel launches issued (`cuLaunchKernel`).
+    pub launches: u64,
+    /// Blocking D2H syncs (`ExecCtx::d2h_sync` — the per-op host waits).
+    pub syncs: u64,
+    /// Asynchronous H2D staging copies enqueued (`h2d_async`/`h2d_async_at`).
+    pub h2d_copies: u64,
+}
+
+impl LaunchStats {
+    /// The launch + sync pair — the event budget the task tracks (h2d
+    /// copies are cheap async enqueues, reported separately).
+    pub fn events(&self) -> u64 {
+        self.launches + self.syncs
+    }
+}
+
+thread_local! {
+    /// `None` = counting disabled (the default); `Some` = enabled.
+    static LAUNCH_STATS: RefCell<Option<LaunchStats>> = const { RefCell::new(None) };
+}
+
+/// Start counting on this thread, zeroed. Idempotent (re-enabling resets).
+pub fn launch_stats_enable() {
+    LAUNCH_STATS.with(|s| *s.borrow_mut() = Some(LaunchStats::default()));
+}
+
+/// Zero the counters on this thread (no-op when disabled).
+pub fn launch_stats_reset() {
+    LAUNCH_STATS.with(|s| {
+        if let Some(st) = s.borrow_mut().as_mut() {
+            *st = LaunchStats::default();
+        }
+    });
+}
+
+/// Current counts on this thread (zeros when disabled).
+pub fn launch_stats_snapshot() -> LaunchStats {
+    LAUNCH_STATS.with(|s| s.borrow().unwrap_or_default())
+}
+
+fn with_stats(f: impl FnOnce(&mut LaunchStats)) {
+    LAUNCH_STATS.with(|s| {
+        if let Some(st) = s.borrow_mut().as_mut() {
+            f(st);
+        }
+    });
+}
+
+/// Record one kernel launch (called from [`crate::kernels::Kernel::launch`]).
+pub(crate) fn record_launch() {
+    with_stats(|st| st.launches += 1);
+}
+
+/// Record one blocking D2H sync (called from [`ExecCtx::d2h_sync`]).
+pub(crate) fn record_sync() {
+    with_stats(|st| st.syncs += 1);
+}
+
+/// Record one enqueued H2D staging copy (called from the `h2d_async*` pair).
+pub(crate) fn record_h2d_copy() {
+    with_stats(|st| st.h2d_copies += 1);
+}
+
+// ---------------------------------------------------------------------------
 // Scratch arena + pinned staging + exec context (todo #33)
 // ---------------------------------------------------------------------------
 //
@@ -606,6 +696,7 @@ impl ExecCtx {
     pub fn h2d_async(&self, dst: &Scratch, pinned: &Pinned) -> Result<(), CudaError> {
         let bytes = pinned.len();
         assert!(bytes <= dst.cap(), "h2d_async: staging len exceeds scratch cap");
+        record_h2d_copy();
         check(
             unsafe {
                 cudaMemcpyAsync(
@@ -650,6 +741,7 @@ impl ExecCtx {
             buf.len()
         );
         let byte_off = elem_off * std::mem::size_of::<f32>();
+        record_h2d_copy();
         check(
             unsafe {
                 cudaMemcpyAsync(
@@ -675,6 +767,7 @@ impl ExecCtx {
     pub fn d2h_sync<T>(&self, src: &Scratch, host: &mut [T]) -> Result<(), CudaError> {
         let bytes = host.len() * std::mem::size_of::<T>();
         assert!(bytes <= src.cap(), "d2h_sync: host slice exceeds scratch cap");
+        record_sync();
         check(
             unsafe {
                 cudaMemcpy(

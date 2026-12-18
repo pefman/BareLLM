@@ -19,7 +19,8 @@
 use std::ffi::CString;
 use std::os::raw::c_char;
 
-use crate::device::{CudaError, ExecCtx};
+use crate::composites::WeightSrc;
+use crate::device::{CudaError, ExecCtx, Pinned, Scratch};
 use crate::sys::*;
 
 /// Compile a CUDA source string to PTX via NVRTC, returning the PTX bytes.
@@ -136,6 +137,10 @@ impl Kernel {
         args: &[*mut std::ffi::c_void],
         stream: CUDAStream,
     ) -> Result<(), CudaError> {
+        // todo #78: the launch/sync counter (opt-in, thread-local — see
+        // `crate::device`'s counter section). Counted at issue time: a
+        // failed launch still attempted the event.
+        crate::device::record_launch();
         let rc = unsafe {
             cuLaunchKernel(
                 self.function,
@@ -1098,6 +1103,66 @@ extern "C" __global__ void gdn_decode_step(
 }
 "#;
 
+/// Launch `gdn_decode_step` with all operands already device-resident — the
+/// shared launch wiring of [`gpu_gdn_decode_step`] and
+/// [`gpu_gdn_tail_group`] (todo #78): same kernel, same launch shape, same
+/// argument marshalling; only the operand plumbing differs. `op` labels the
+/// error context for the caller's diagnostic.
+#[allow(clippy::too_many_arguments)]
+fn launch_gdn_decode(
+    kernel: &Kernel,
+    state_ptr: CUdeviceptr,
+    q_ptr: CUdeviceptr,
+    k_ptr: CUdeviceptr,
+    v_ptr: CUdeviceptr,
+    g_ptr: CUdeviceptr,
+    beta_ptr: CUdeviceptr,
+    out_ptr: CUdeviceptr,
+    num_q_heads: usize,
+    num_k_heads: usize,
+    num_v_heads: usize,
+    head_dim: usize,
+    ctx: &ExecCtx,
+    op: &'static str,
+) -> Result<(), CudaError> {
+    let mut ast: CUdeviceptr = state_ptr;
+    let mut aq: CUdeviceptr = q_ptr;
+    let mut ak: CUdeviceptr = k_ptr;
+    let mut av: CUdeviceptr = v_ptr;
+    let mut ag: CUdeviceptr = g_ptr;
+    let mut ab: CUdeviceptr = beta_ptr;
+    let mut ao: CUdeviceptr = out_ptr;
+    let mut aq_h: i32 = num_q_heads as i32;
+    let mut ak_h: i32 = num_k_heads as i32;
+    let mut av_h: i32 = num_v_heads as i32;
+    let mut ahd: i32 = head_dim as i32;
+    let arg_ptrs: [*mut std::ffi::c_void; 11] = [
+        &mut ast as *mut CUdeviceptr as *mut _,
+        &mut aq as *mut CUdeviceptr as *mut _,
+        &mut ak as *mut CUdeviceptr as *mut _,
+        &mut av as *mut CUdeviceptr as *mut _,
+        &mut ag as *mut CUdeviceptr as *mut _,
+        &mut ab as *mut CUdeviceptr as *mut _,
+        &mut ao as *mut CUdeviceptr as *mut _,
+        &mut aq_h as *mut i32 as *mut _,
+        &mut ak_h as *mut i32 as *mut _,
+        &mut av_h as *mut i32 as *mut _,
+        &mut ahd as *mut i32 as *mut _,
+    ];
+    // One block per v-head; head_dim threads parallelise over rows j.
+    let block = (head_dim as u32).min(256);
+    kernel.launch((num_v_heads as u32, 1, 1), (block, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError {
+            code: last,
+            message: "cudaGetLastError after launch".into(),
+            context: op,
+        });
+    }
+    Ok(())
+}
+
 /// GPU gdn_decode_step. `state` is uploaded, mutated on device, and the final
 /// `state` is downloaded back so the caller's `state` reflects the in-place
 /// update (the CPU fn mutates `state` in place). Parity-tested against
@@ -1163,41 +1228,22 @@ pub fn gpu_gdn_decode_step(
     ctx.h2d_async(&dg, &sg)?;
     ctx.h2d_async(&dbeta, &sbeta)?;
 
-    let mut ast: CUdeviceptr = dstate.ptr();
-    let mut aq: CUdeviceptr = dq.ptr();
-    let mut ak: CUdeviceptr = dk.ptr();
-    let mut av: CUdeviceptr = dv.ptr();
-    let mut ag: CUdeviceptr = dg.ptr();
-    let mut ab: CUdeviceptr = dbeta.ptr();
-    let mut ao: CUdeviceptr = dout.ptr();
-    let mut aq_h: i32 = num_q_heads as i32;
-    let mut ak_h: i32 = num_k_heads as i32;
-    let mut av_h: i32 = num_v_heads as i32;
-    let mut ahd: i32 = head_dim as i32;
-    let arg_ptrs: [*mut std::ffi::c_void; 11] = [
-        &mut ast as *mut CUdeviceptr as *mut _,
-        &mut aq as *mut CUdeviceptr as *mut _,
-        &mut ak as *mut CUdeviceptr as *mut _,
-        &mut av as *mut CUdeviceptr as *mut _,
-        &mut ag as *mut CUdeviceptr as *mut _,
-        &mut ab as *mut CUdeviceptr as *mut _,
-        &mut ao as *mut CUdeviceptr as *mut _,
-        &mut aq_h as *mut i32 as *mut _,
-        &mut ak_h as *mut i32 as *mut _,
-        &mut av_h as *mut i32 as *mut _,
-        &mut ahd as *mut i32 as *mut _,
-    ];
-    // One block per v-head; head_dim threads parallelise over rows j.
-    let block = (head_dim as u32).min(256);
-    kernel.launch((num_v_heads as u32, 1, 1), (block, 1, 1), &arg_ptrs, ctx.stream_handle())?;
-    let last = unsafe { cudaGetLastError() };
-    if last != CUDA_SUCCESS {
-        return Err(CudaError {
-            code: last,
-            message: "cudaGetLastError after launch".into(),
-            context: "gpu_gdn_decode_step",
-        });
-    }
+    launch_gdn_decode(
+        kernel,
+        dstate.ptr(),
+        dq.ptr(),
+        dk.ptr(),
+        dv.ptr(),
+        dg.ptr(),
+        dbeta.ptr(),
+        dout.ptr(),
+        num_q_heads,
+        num_k_heads,
+        num_v_heads,
+        head_dim,
+        ctx,
+        "gpu_gdn_decode_step",
+    )?;
 
     // Download the mutated state back (the CPU fn mutates in place) + out.
     // The sync D2H copies are the op's host waits (todo #33: no device_sync);
@@ -3164,6 +3210,1069 @@ extern "C" __global__ void matvec_packed_nvfp4(
 }
 "#;
 
+// ---------------------------------------------------------------------------
+// Launch batching (todo #78)
+// ---------------------------------------------------------------------------
+//
+// The decode path ran every op as its own stage → launch → blocking-D2H
+// cycle: N independent ops paid N host waits. The group wrappers below batch
+// the ops that share a dependency boundary — same input, outputs consumed
+// only after ALL of them complete — into ONE staging + N launches + ONE
+// boundary sync. The batching changes launch STRUCTURE only:
+//
+// - same kernels, same operand bytes, same per-op arithmetic: each launch
+//   writes its own disjoint slice of ONE shared output scratch region, and
+//   the kernel sees the same pointer contents it saw in the per-op path's
+//   private slot (the region's base is just a different — but equally
+//   valid — device address);
+// - same issue order within the group (the grouped ops are independent;
+//   same-stream in-order issue preserves the per-op path's execution order
+//   anyway);
+// - the group's single D2H sync drains the stream exactly like the per-op
+//   syncs did: every staged copy + launch in the group has completed before
+//   the host slices the results, so every scratch/pinned guard is
+//   returnable after it (the T2.5 lifecycle, per group instead of per op).
+//   Error paths keep the existing discipline: the guards drop best-effort
+//   (`Scratch::drop`'s cudaFree / `Pinned::drop`'s synchronizing
+//   cudaFreeHost) — no leak, no race with in-flight copies.
+//
+// Determinism: a group's outputs are bit-identical to the per-op wrappers'
+// results — same kernels on the same bytes; the eliminated host round-trips
+// are f32 store/load copies, which are bit-preserving. The one group that
+// CHAINS on the device ([`gpu_gdn_tail_group`]) keeps the chain in-order on
+// the one exec stream (producer launch enqueued before consumer launch), and
+// its intermediate hand-offs are the same f32 store/load round-trips the
+// per-op path made — see that wrapper's doc. The end-to-end parity test
+// (decode.rs `gpu_decode_matches_cpu_golden`) pins the composed path; the
+// focused group tests below pin the offset/slicing wiring.
+
+/// One matvec operand of a [`gpu_matvec_group`]: the weight's residence
+/// ([`WeightSrc`] — host slice uploaded per call, or VRAM-resident device
+/// matrix read in place) + the output row count. All ops of a group share
+/// the activation `x`; each op's weight must be `[m × k]` with `k` =
+/// `x.len()`.
+#[derive(Debug, Clone, Copy)]
+pub struct MatvecOp<'a> {
+    /// Weight residence + row-major shape.
+    pub w: WeightSrc<'a>,
+    /// Output rows `m` — the launch writes `y[0..m]` at this op's offset in
+    /// the group's shared output region.
+    pub m: usize,
+}
+
+/// N matvecs sharing one activation, batched per dependency boundary
+/// (todo #78): stage `x` once, stage each HOST weight once (Dev weights are
+/// read in place), N launches into ONE shared output scratch (per-op
+/// offsets), ONE boundary D2H sync, host slices. The GDN block's
+/// `[qkvz, beta_alpha]` pair and the QSA block's five `cur` projections are
+/// the call sites. See the section comment for the determinism argument.
+pub fn gpu_matvec_group(
+    kernel: &Kernel,
+    x: &[f32],
+    ops: &[MatvecOp<'_>],
+    block_dim: u32,
+    ctx: &ExecCtx,
+) -> Result<Vec<Vec<f32>>, CudaError> {
+    let k = x.len();
+    if ops.is_empty() {
+        return Ok(vec![]);
+    }
+    // Shape checks — mirror gpu_matvec_f32's / gpu_matvec_f32_dev's asserts
+    // per op.
+    let mut total_m = 0usize;
+    for op in ops {
+        match op.w {
+            WeightSrc::Host(h) => assert_eq!(h.len(), op.m * k, "gpu_matvec_group: A length"),
+            WeightSrc::Dev { rows, cols, .. } => {
+                assert_eq!(rows, op.m, "gpu_matvec_group: resident rows");
+                assert_eq!(cols, k, "gpu_matvec_group: resident cols");
+            }
+        }
+        total_m = total_m
+            .checked_add(op.m)
+            .expect("gpu_matvec_group: total rows overflow");
+    }
+    if total_m == 0 {
+        return Ok(vec![Vec::new(); ops.len()]);
+    }
+
+    // Scratch + pinned staging: x once; each HOST weight once; the shared
+    // output region once.
+    let f4 = std::mem::size_of::<f32>();
+    let nk = k * f4;
+    let dx = ctx.scratch(nk)?;
+    let mut sx = ctx.stage(nk)?;
+    sx.fill(x);
+    ctx.h2d_async(&dx, &sx)?;
+    let dout = ctx.scratch(total_m * f4)?;
+
+    // Per-op weight device pointers (+ the guards of the host-staged ones).
+    let mut w_ptrs: Vec<CUdeviceptr> = Vec::with_capacity(ops.len());
+    let mut keep_s: Vec<Scratch> = Vec::new();
+    let mut keep_p: Vec<Pinned> = Vec::new();
+    for op in ops {
+        match op.w {
+            WeightSrc::Host(h) => {
+                let nb = h.len() * f4;
+                let d = ctx.scratch(nb)?;
+                let mut s = ctx.stage(nb)?;
+                s.fill(h);
+                ctx.h2d_async(&d, &s)?;
+                w_ptrs.push(d.ptr());
+                keep_s.push(d);
+                keep_p.push(s);
+            }
+            WeightSrc::Dev { ptr, .. } => w_ptrs.push(ptr),
+        }
+    }
+
+    // N launches into the shared region (ascending op order; the ops are
+    // independent — the order is the per-op path's, kept for the record).
+    let mut off = 0usize;
+    for (i, op) in ops.iter().enumerate() {
+        if op.m == 0 {
+            continue; // grid 0 is an invalid launch; the slice stays empty
+        }
+        let mut aa: CUdeviceptr = w_ptrs[i];
+        let mut ax: CUdeviceptr = dx.ptr();
+        let mut ay: CUdeviceptr = dout.ptr() + off * f4;
+        let mut am: i32 = op.m as i32;
+        let mut ak: i32 = k as i32;
+        let arg_ptrs: [*mut std::ffi::c_void; 5] = [
+            &mut aa as *mut CUdeviceptr as *mut _,
+            &mut ax as *mut CUdeviceptr as *mut _,
+            &mut ay as *mut CUdeviceptr as *mut _,
+            &mut am as *mut i32 as *mut _,
+            &mut ak as *mut i32 as *mut _,
+        ];
+        // One thread per row: grid covers all m rows (gpu_matvec_f32's shape).
+        let grid_x = ((op.m as u32) + block_dim - 1) / block_dim;
+        kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+        let last = unsafe { cudaGetLastError() };
+        if last != CUDA_SUCCESS {
+            return Err(CudaError {
+                code: last,
+                message: "cudaGetLastError after launch".into(),
+                context: "gpu_matvec_group",
+            });
+        }
+        off += op.m;
+    }
+
+    // ONE boundary sync: drains the group (all uploads + launches), then
+    // every guard is returnable (T2.5 lifecycle, per group).
+    let mut flat = vec![0.0f32; total_m];
+    ctx.d2h_sync(&dout, &mut flat)?;
+
+    // Host slices (the per-op results, in op order).
+    let mut out = Vec::with_capacity(ops.len());
+    let mut off = 0usize;
+    for op in ops {
+        out.push(flat[off..off + op.m].to_vec());
+        off += op.m;
+    }
+
+    ctx.give(dx);
+    ctx.give(dout);
+    ctx.unstage(sx);
+    for s in keep_s {
+        ctx.give(s);
+    }
+    for p in keep_p {
+        ctx.unstage(p);
+    }
+    Ok(out)
+}
+
+/// GDN pre-group (todo #78): the three ops that consume the input-matvec
+/// group's host outputs — `sigmoid(beta_raw)`, `softplus(alpha_bias)`, and
+/// the conv decode step — batched into ONE staging + 3 launches + ONE
+/// boundary sync. The outputs land in ONE shared region
+/// `[beta | softplus | conv_out]`; the single sync downloads all three (the
+/// host consumes the beta/softplus-derived values and the conv output after
+/// — the conv history roll reads the matvec group's `qkv` slice, not this
+/// group's outputs). Same kernels + arithmetic as the single-op wrappers
+/// ([`gpu_sigmoid`], [`gpu_softplus`], [`gpu_ssm_conv_decode_step`]) — see
+/// the section comment.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_gdn_pre_group(
+    sigmoid_k: &Kernel,
+    softplus_k: &Kernel,
+    conv_k: &Kernel,
+    beta_raw: &[f32],
+    alpha_bias: &[f32],
+    hist: &[f32],
+    qkv: &[f32],
+    conv_w: &[f32],
+    conv_kernel: usize,
+    channels: usize,
+    block_dim: u32,
+    ctx: &ExecCtx,
+) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), CudaError> {
+    // Asserts mirror the three single-op wrappers.
+    assert_eq!(
+        beta_raw.len(),
+        alpha_bias.len(),
+        "gpu_gdn_pre_group: gate lengths"
+    );
+    let n_gate = beta_raw.len();
+    assert_eq!(
+        hist.len(),
+        channels * (conv_kernel - 1),
+        "gpu_gdn_pre_group: hist length"
+    );
+    assert_eq!(qkv.len(), channels, "gpu_gdn_pre_group: qkv length");
+    assert_eq!(
+        conv_w.len(),
+        channels * conv_kernel,
+        "gpu_gdn_pre_group: weight length"
+    );
+    assert!(conv_kernel >= 1, "gpu_gdn_pre_group: kernel >= 1");
+    if n_gate == 0 && channels == 0 {
+        return Ok((vec![], vec![], vec![]));
+    }
+
+    let f4 = std::mem::size_of::<f32>();
+    // Region: [beta (n_gate) | softplus (n_gate) | conv_out (channels)].
+    let region_f = 2 * n_gate + channels;
+    let (nh, nq, nw) = (hist.len() * f4, qkv.len() * f4, conv_w.len() * f4);
+    let dbeta = ctx.scratch(n_gate * f4)?;
+    let dsp = ctx.scratch(n_gate * f4)?;
+    let dhist = ctx.scratch(nh)?;
+    let dqkv = ctx.scratch(nq)?;
+    let dweight = ctx.scratch(nw)?;
+    let dout = ctx.scratch(region_f * f4)?;
+    let mut sbeta = ctx.stage(n_gate * f4)?;
+    let mut ssp = ctx.stage(n_gate * f4)?;
+    let mut shist = ctx.stage(nh)?;
+    let mut sqkv = ctx.stage(nq)?;
+    let mut sweight = ctx.stage(nw)?;
+    sbeta.fill(beta_raw);
+    ssp.fill(alpha_bias);
+    shist.fill(hist);
+    sqkv.fill(qkv);
+    sweight.fill(conv_w);
+    ctx.h2d_async(&dbeta, &sbeta)?;
+    ctx.h2d_async(&dsp, &ssp)?;
+    ctx.h2d_async(&dhist, &shist)?;
+    ctx.h2d_async(&dqkv, &sqkv)?;
+    ctx.h2d_async(&dweight, &sweight)?;
+
+    // Launch 1: sigmoid(beta_raw) -> region[0..n_gate].
+    if n_gate > 0 {
+        let mut ax: CUdeviceptr = dbeta.ptr();
+        let mut ao: CUdeviceptr = dout.ptr();
+        let mut an: i32 = n_gate as i32;
+        let arg_ptrs: [*mut std::ffi::c_void; 3] = [
+            &mut ax as *mut CUdeviceptr as *mut _,
+            &mut ao as *mut CUdeviceptr as *mut _,
+            &mut an as *mut i32 as *mut _,
+        ];
+        let grid_x = ((n_gate as u32) + block_dim - 1) / block_dim;
+        sigmoid_k.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+        let last = unsafe { cudaGetLastError() };
+        if last != CUDA_SUCCESS {
+            return Err(CudaError {
+                code: last,
+                message: "cudaGetLastError after launch".into(),
+                context: "gpu_gdn_pre_group:sigmoid",
+            });
+        }
+    }
+    // Launch 2: softplus(alpha_bias) -> region[n_gate..2*n_gate].
+    if n_gate > 0 {
+        let mut ax: CUdeviceptr = dsp.ptr();
+        let mut ao: CUdeviceptr = dout.ptr() + n_gate * f4;
+        let mut an: i32 = n_gate as i32;
+        let arg_ptrs: [*mut std::ffi::c_void; 3] = [
+            &mut ax as *mut CUdeviceptr as *mut _,
+            &mut ao as *mut CUdeviceptr as *mut _,
+            &mut an as *mut i32 as *mut _,
+        ];
+        let grid_x = ((n_gate as u32) + block_dim - 1) / block_dim;
+        softplus_k.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+        let last = unsafe { cudaGetLastError() };
+        if last != CUDA_SUCCESS {
+            return Err(CudaError {
+                code: last,
+                message: "cudaGetLastError after launch".into(),
+                context: "gpu_gdn_pre_group:softplus",
+            });
+        }
+    }
+    // Launch 3: conv decode step -> region[2*n_gate..].
+    if channels > 0 {
+        let mut ah: CUdeviceptr = dhist.ptr();
+        let mut an: CUdeviceptr = dqkv.ptr();
+        let mut aw: CUdeviceptr = dweight.ptr();
+        let mut ao: CUdeviceptr = dout.ptr() + 2 * n_gate * f4;
+        let mut ach: i32 = channels as i32;
+        let mut ak: i32 = conv_kernel as i32;
+        let arg_ptrs: [*mut std::ffi::c_void; 6] = [
+            &mut ah as *mut CUdeviceptr as *mut _,
+            &mut an as *mut CUdeviceptr as *mut _,
+            &mut aw as *mut CUdeviceptr as *mut _,
+            &mut ao as *mut CUdeviceptr as *mut _,
+            &mut ach as *mut i32 as *mut _,
+            &mut ak as *mut i32 as *mut _,
+        ];
+        let grid_x = ((channels as u32) + block_dim - 1) / block_dim;
+        conv_k.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+        let last = unsafe { cudaGetLastError() };
+        if last != CUDA_SUCCESS {
+            return Err(CudaError {
+                code: last,
+                message: "cudaGetLastError after launch".into(),
+                context: "gpu_gdn_pre_group:conv",
+            });
+        }
+    }
+
+    // ONE boundary sync + host slices.
+    let mut flat = vec![0.0f32; region_f];
+    ctx.d2h_sync(&dout, &mut flat)?;
+    let beta = flat[..n_gate].to_vec();
+    let softplus_out = flat[n_gate..2 * n_gate].to_vec();
+    let conv_out = flat[2 * n_gate..].to_vec();
+
+    ctx.give(dbeta);
+    ctx.give(dsp);
+    ctx.give(dhist);
+    ctx.give(dqkv);
+    ctx.give(dweight);
+    ctx.give(dout);
+    ctx.unstage(sbeta);
+    ctx.unstage(ssp);
+    ctx.unstage(shist);
+    ctx.unstage(sqkv);
+    ctx.unstage(sweight);
+    Ok((beta, softplus_out, conv_out))
+}
+
+/// GDN l2 pair (todo #78): `gdn_l2_norm(q)` + `gdn_l2_norm(k)` where q and
+/// k are the CONTIGUOUS halves of one host vector (`qk = [q | k]`, each
+/// `[rows × n]`) — the decode path's silu-output split. One staging of the
+/// shared `qk` vector, 2 launches into ONE shared output region mirroring
+/// `qk`'s layout, ONE boundary sync, host slices. Same kernel + arithmetic
+/// as [`gpu_gdn_l2_norm`] per side.
+pub fn gpu_gdn_l2_pair(
+    kernel: &Kernel,
+    qk: &[f32],
+    n: usize,
+    rows: usize,
+    eps: f32,
+    block_dim: u32,
+    ctx: &ExecCtx,
+) -> Result<(Vec<f32>, Vec<f32>), CudaError> {
+    assert!(n > 0, "gpu_gdn_l2_pair: n > 0");
+    assert_eq!(qk.len(), 2 * rows * n, "gpu_gdn_l2_pair: qk length");
+    let side = rows * n;
+    if qk.is_empty() {
+        return Ok((vec![], vec![]));
+    }
+
+    let f4 = std::mem::size_of::<f32>();
+    let nbytes = qk.len() * f4;
+    let dx = ctx.scratch(nbytes)?;
+    let dout = ctx.scratch(nbytes)?;
+    let mut sx = ctx.stage(nbytes)?;
+    sx.fill(qk);
+    ctx.h2d_async(&dx, &sx)?;
+
+    // Two launches (q side at offset 0, k side at offset `side`): each is
+    // gpu_gdn_l2_norm's launch shape (grid over the side's rows) with the
+    // region's pointers in place of the private slot's.
+    for side_off in [0usize, side] {
+        let mut ax: CUdeviceptr = dx.ptr() + side_off * f4;
+        let mut ao: CUdeviceptr = dout.ptr() + side_off * f4;
+        let mut an: i32 = n as i32;
+        let mut arows: i32 = rows as i32;
+        let mut aeps: f32 = eps;
+        let arg_ptrs: [*mut std::ffi::c_void; 5] = [
+            &mut ax as *mut CUdeviceptr as *mut _,
+            &mut ao as *mut CUdeviceptr as *mut _,
+            &mut an as *mut i32 as *mut _,
+            &mut arows as *mut i32 as *mut _,
+            &mut aeps as *mut f32 as *mut _,
+        ];
+        kernel.launch((rows as u32, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+        let last = unsafe { cudaGetLastError() };
+        if last != CUDA_SUCCESS {
+            return Err(CudaError {
+                code: last,
+                message: "cudaGetLastError after launch".into(),
+                context: "gpu_gdn_l2_pair",
+            });
+        }
+    }
+
+    // ONE boundary sync + host slices.
+    let mut flat = vec![0.0f32; qk.len()];
+    ctx.d2h_sync(&dout, &mut flat)?;
+    let q = flat[..side].to_vec();
+    let k = flat[side..].to_vec();
+
+    ctx.give(dx);
+    ctx.give(dout);
+    ctx.unstage(sx);
+    Ok((q, k))
+}
+
+/// GDN tail group (todo #78): the block's final chain — `gdn_decode_step` →
+/// `gdn_ssm_gate_batched` → the output-projection matvec — batched into
+/// 3 launches + ONE boundary sync. Unlike the other groups this one CHAINS
+/// on the device: the gdn kernel's `out_attn` stays in the shared region
+/// and the gate kernel reads it there (same stream, in-order issue — the
+/// gate launch is enqueued after the gdn launch, so it sees the completed
+/// rows); likewise the gate's output feeds the matvec's `x`. The region is
+/// `[state_out | attn_out | gate_out | proj]`; the ONE sync downloads it
+/// all — the host consumes `state_out` (the in-place state update) and
+/// `proj`; the two intermediate slices are consumed on the device (their
+/// f32 store/load round-trips are bit-preserving — the same argument the
+/// per-op path made when it downloaded every intermediate).
+///
+/// `state` is staged into the region's PREFIX (the kernel mutates it
+/// in-place there) and downloaded back from it — the standalone wrapper's
+/// state contract, unchanged. The matvec weight is a [`WeightSrc`] (host
+/// slice uploaded per call, or VRAM-resident read in place — the resident
+/// `ssm_out` matrix).
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_gdn_tail_group(
+    gdn_k: &Kernel,
+    gate_k: &Kernel,
+    matvec_k: &Kernel,
+    state: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    g: &[f32],
+    beta: &[f32],
+    num_q_heads: usize,
+    num_k_heads: usize,
+    num_v_heads: usize,
+    head_dim: usize,
+    ssm_norm: &[f32],
+    z: &[f32],
+    eps: f32,
+    w_out: WeightSrc<'_>,
+    m_out: usize,
+    block_dim: u32,
+    ctx: &ExecCtx,
+) -> Result<Vec<f32>, CudaError> {
+    // Asserts — mirror gpu_gdn_decode_step's + gpu_gdn_ssm_gate_batched's +
+    // gpu_matvec_f32's contracts.
+    let hd2 = head_dim * head_dim;
+    assert_eq!(state.len(), num_v_heads * hd2, "gpu_gdn_tail: state length");
+    assert_eq!(q.len(), num_q_heads * head_dim, "gpu_gdn_tail: q length");
+    assert_eq!(k.len(), num_k_heads * head_dim, "gpu_gdn_tail: k length");
+    assert_eq!(v.len(), num_v_heads * head_dim, "gpu_gdn_tail: v length");
+    assert_eq!(g.len(), num_v_heads, "gpu_gdn_tail: g length");
+    assert_eq!(beta.len(), num_v_heads, "gpu_gdn_tail: beta length");
+    // The gate's x == the gdn out == the gate out; the matvec's k == the
+    // gate out. (ssm_norm is [n] == [head_dim] — the shared per-head gamma.)
+    let n_attn = num_v_heads * head_dim;
+    assert_eq!(ssm_norm.len(), head_dim, "gpu_gdn_tail: gamma length");
+    assert_eq!(z.len(), n_attn, "gpu_gdn_tail: z length");
+    let k_out = n_attn;
+    match w_out {
+        WeightSrc::Host(h) => assert_eq!(h.len(), m_out * k_out, "gpu_gdn_tail: A length"),
+        WeightSrc::Dev { rows, cols, .. } => {
+            assert_eq!(rows, m_out, "gpu_gdn_tail: resident rows");
+            assert_eq!(cols, k_out, "gpu_gdn_tail: resident cols");
+        }
+    }
+    if num_v_heads == 0 {
+        return Ok(vec![]);
+    }
+
+    let f4 = std::mem::size_of::<f32>();
+    let nstate = state.len() * f4;
+    let n_attn4 = n_attn * f4;
+    // Region (floats): [state_out | attn_out | gate_out | proj] — the state
+    // prefix, the gdn out / gate out / matvec out slots (the gate's x IS the
+    // gdn's out; the matvec's x IS the gate's out), and the projection.
+    let region_f = state.len() + 2 * n_attn + m_out;
+    let dregion = ctx.scratch(region_f * f4)?;
+    let base = dregion.ptr();
+
+    // Stage the gdn operands + the gate's gamma/z (+ the host weight when
+    // the matvec weight is a host slice).
+    let (nq, nk, nv, ng, nbeta, ngamma, nz) = (
+        q.len() * f4,
+        k.len() * f4,
+        v.len() * f4,
+        g.len() * f4,
+        beta.len() * f4,
+        ssm_norm.len() * f4,
+        z.len() * f4,
+    );
+    let dq = ctx.scratch(nq)?;
+    let dk = ctx.scratch(nk)?;
+    let dv = ctx.scratch(nv)?;
+    let dg = ctx.scratch(ng)?;
+    let dbeta = ctx.scratch(nbeta)?;
+    let dnorm = ctx.scratch(ngamma)?;
+    let dz = ctx.scratch(nz)?;
+    let mut sq = ctx.stage(nq)?;
+    let mut sk = ctx.stage(nk)?;
+    let mut sv = ctx.stage(nv)?;
+    let mut sg = ctx.stage(ng)?;
+    let mut sbeta = ctx.stage(nbeta)?;
+    let mut snorm = ctx.stage(ngamma)?;
+    let mut sz = ctx.stage(nz)?;
+    sq.fill(q);
+    sk.fill(k);
+    sv.fill(v);
+    sg.fill(g);
+    sbeta.fill(beta);
+    snorm.fill(ssm_norm);
+    sz.fill(z);
+    ctx.h2d_async(&dq, &sq)?;
+    ctx.h2d_async(&dk, &sk)?;
+    ctx.h2d_async(&dv, &sv)?;
+    ctx.h2d_async(&dg, &sg)?;
+    ctx.h2d_async(&dbeta, &sbeta)?;
+    ctx.h2d_async(&dnorm, &snorm)?;
+    ctx.h2d_async(&dz, &sz)?;
+    // The state goes straight into the region prefix: the kernel mutates it
+    // in-place there and the single download brings it back.
+    let mut sstate = ctx.stage(nstate)?;
+    sstate.fill(state);
+    ctx.h2d_async(&dregion, &sstate)?;
+    // The matvec weight (host slice staged; Dev read in place).
+    let mut sw: Option<Pinned> = None;
+    let mut dw: Option<Scratch> = None;
+    let w_ptr = match w_out {
+        WeightSrc::Host(h) => {
+            let nb = h.len() * f4;
+            let d = ctx.scratch(nb)?;
+            let mut s = ctx.stage(nb)?;
+            s.fill(h);
+            ctx.h2d_async(&d, &s)?;
+            let ptr = d.ptr();
+            dw = Some(d);
+            sw = Some(s);
+            ptr
+        }
+        WeightSrc::Dev { ptr, .. } => ptr,
+    };
+
+    // Launch 1: gdn_decode — state in-place at the region base, out_attn at
+    // base + nstate.
+    launch_gdn_decode(
+        gdn_k,
+        base,
+        dq.ptr(),
+        dk.ptr(),
+        dv.ptr(),
+        dg.ptr(),
+        dbeta.ptr(),
+        base + nstate,
+        num_q_heads,
+        num_k_heads,
+        num_v_heads,
+        head_dim,
+        ctx,
+        "gpu_gdn_tail_group:gdn",
+    )?;
+    // Launch 2: ssm gate — x = attn_out (base + nstate), gamma, z; out at
+    // base + nstate + n_attn. (Chained: the gate reads the gdn's rows the
+    // same-stream in-order issue has completed.)
+    {
+        let mut ax: CUdeviceptr = base + nstate;
+        let mut aw: CUdeviceptr = dnorm.ptr();
+        let mut agate: CUdeviceptr = dz.ptr();
+        let mut ao: CUdeviceptr = base + nstate + n_attn4;
+        let mut ah: i32 = num_v_heads as i32;
+        let mut an: i32 = head_dim as i32;
+        let mut aeps: f32 = eps;
+        let arg_ptrs: [*mut std::ffi::c_void; 7] = [
+            &mut ax as *mut CUdeviceptr as *mut _,
+            &mut aw as *mut CUdeviceptr as *mut _,
+            &mut agate as *mut CUdeviceptr as *mut _,
+            &mut ao as *mut CUdeviceptr as *mut _,
+            &mut ah as *mut i32 as *mut _,
+            &mut an as *mut i32 as *mut _,
+            &mut aeps as *mut f32 as *mut _,
+        ];
+        // One block per v-head (gpu_gdn_ssm_gate_batched's shape).
+        gate_k.launch((num_v_heads as u32, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+        let last = unsafe { cudaGetLastError() };
+        if last != CUDA_SUCCESS {
+            return Err(CudaError {
+                code: last,
+                message: "cudaGetLastError after launch".into(),
+                context: "gpu_gdn_tail_group:gate",
+            });
+        }
+    }
+    // Launch 3: output-projection matvec — x = gate_out (base + nstate +
+    // n_attn), y = proj (base + nstate + 2·n_attn).
+    if m_out > 0 {
+        let mut aa: CUdeviceptr = w_ptr;
+        let mut ax: CUdeviceptr = base + nstate + n_attn4;
+        let mut ay: CUdeviceptr = base + nstate + 2 * n_attn4;
+        let mut am: i32 = m_out as i32;
+        let mut ak: i32 = k_out as i32;
+        let arg_ptrs: [*mut std::ffi::c_void; 5] = [
+            &mut aa as *mut CUdeviceptr as *mut _,
+            &mut ax as *mut CUdeviceptr as *mut _,
+            &mut ay as *mut CUdeviceptr as *mut _,
+            &mut am as *mut i32 as *mut _,
+            &mut ak as *mut i32 as *mut _,
+        ];
+        let grid_x = ((m_out as u32) + block_dim - 1) / block_dim;
+        matvec_k.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+        let last = unsafe { cudaGetLastError() };
+        if last != CUDA_SUCCESS {
+            return Err(CudaError {
+                code: last,
+                message: "cudaGetLastError after launch".into(),
+                context: "gpu_gdn_tail_group:matvec",
+            });
+        }
+    }
+
+    // ONE boundary sync: drains the whole chain, then the guards go back.
+    let mut flat = vec![0.0f32; region_f];
+    ctx.d2h_sync(&dregion, &mut flat)?;
+    state.copy_from_slice(&flat[..state.len()]);
+    let proj = flat[state.len() + 2 * n_attn..].to_vec();
+
+    ctx.give(dregion);
+    ctx.give(dq);
+    ctx.give(dk);
+    ctx.give(dv);
+    ctx.give(dg);
+    ctx.give(dbeta);
+    ctx.give(dnorm);
+    ctx.give(dz);
+    ctx.unstage(sq);
+    ctx.unstage(sk);
+    ctx.unstage(sv);
+    ctx.unstage(sg);
+    ctx.unstage(sbeta);
+    ctx.unstage(snorm);
+    ctx.unstage(sz);
+    ctx.unstage(sstate);
+    if let Some(d) = dw {
+        ctx.give(d);
+    }
+    if let Some(s) = sw {
+        ctx.unstage(s);
+    }
+    Ok(proj)
+}
+
+/// QSA norm group (todo #78): the three per-head norm+rope launches that
+/// consume the matvec group's host outputs — indexer q (`idx_norm_rope`) +
+/// Q (`qk_norm_rope`) + K (`qk_norm_rope`) — batched into ONE staging +
+/// 3 launches + ONE boundary sync. The outputs land in ONE shared region
+/// `[q_idx | q_normed | k_normed]`; the single sync downloads all three
+/// (the host consumes q_idx for the indexer scores and the two normed
+/// tensors for the KV append / attention after). Same kernels + arithmetic
+/// as the single-op wrappers — see the section comment.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_qsa_norm_group(
+    idx_k: &Kernel,
+    qk_k: &Kernel,
+    q_idx_full: &[f32],
+    idx_gamma: &[f32],
+    idx_angles: &[f32],
+    q: &[f32],
+    q_gamma: &[f32],
+    q_ang: &[f32],
+    k: &[f32],
+    k_gamma: &[f32],
+    eps: f32,
+    n_idx_h: usize,
+    idx_dim: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    block_dim: u32,
+    ctx: &ExecCtx,
+) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), CudaError> {
+    // Asserts mirror the two single-op wrappers.
+    assert_eq!(
+        q_idx_full.len(),
+        n_idx_h * idx_dim,
+        "gpu_qsa_norm_group: q_idx length"
+    );
+    assert_eq!(
+        idx_gamma.len(),
+        idx_dim,
+        "gpu_qsa_norm_group: idx gamma length"
+    );
+    assert!(
+        idx_dim >= idx_angles.len() * 2,
+        "gpu_qsa_norm_group: idx head_dim < rope_dim"
+    );
+    assert_eq!(q.len(), n_head * head_dim, "gpu_qsa_norm_group: q length");
+    assert_eq!(
+        q_gamma.len(),
+        head_dim,
+        "gpu_qsa_norm_group: q gamma length"
+    );
+    assert!(
+        head_dim >= q_ang.len() * 2,
+        "gpu_qsa_norm_group: q head_dim < rope_dim"
+    );
+    assert_eq!(k.len(), n_head_kv * head_dim, "gpu_qsa_norm_group: k length");
+    assert_eq!(
+        k_gamma.len(),
+        head_dim,
+        "gpu_qsa_norm_group: k gamma length"
+    );
+    if q_idx_full.is_empty() && q.is_empty() && k.is_empty() {
+        return Ok((vec![], vec![], vec![]));
+    }
+
+    let f4 = std::mem::size_of::<f32>();
+    // Region: [q_idx | q_normed | k_normed] (floats = the inputs' lengths).
+    let (n_qi, n_q, n_k) = (q_idx_full.len(), q.len(), k.len());
+    let region_f = n_qi + n_q + n_k;
+    let off_q = n_qi * f4;
+    let off_k = (n_qi + n_q) * f4;
+
+    // Stage the eight inputs (x's, gammas, angle sets).
+    let (nx_i, nw_i, na_i, nx_q, nw_q, na_q, nx_k, nw_k) = (
+        n_qi * f4,
+        idx_gamma.len() * f4,
+        idx_angles.len() * f4,
+        n_q * f4,
+        q_gamma.len() * f4,
+        q_ang.len() * f4,
+        n_k * f4,
+        k_gamma.len() * f4,
+    );
+    let d_xi = ctx.scratch(nx_i)?;
+    let d_wi = ctx.scratch(nw_i)?;
+    let d_ai = ctx.scratch(na_i)?;
+    let d_xq = ctx.scratch(nx_q)?;
+    let d_wq = ctx.scratch(nw_q)?;
+    let d_aq = ctx.scratch(na_q)?;
+    let d_xk = ctx.scratch(nx_k)?;
+    let d_wk = ctx.scratch(nw_k)?;
+    let dout = ctx.scratch(region_f * f4)?;
+    let mut s_xi = ctx.stage(nx_i)?;
+    let mut s_wi = ctx.stage(nw_i)?;
+    let mut s_ai = ctx.stage(na_i)?;
+    let mut s_xq = ctx.stage(nx_q)?;
+    let mut s_wq = ctx.stage(nw_q)?;
+    let mut s_aq = ctx.stage(na_q)?;
+    let mut s_xk = ctx.stage(nx_k)?;
+    let mut s_wk = ctx.stage(nw_k)?;
+    s_xi.fill(q_idx_full);
+    s_wi.fill(idx_gamma);
+    s_ai.fill(idx_angles);
+    s_xq.fill(q);
+    s_wq.fill(q_gamma);
+    s_aq.fill(q_ang);
+    s_xk.fill(k);
+    s_wk.fill(k_gamma);
+    ctx.h2d_async(&d_xi, &s_xi)?;
+    ctx.h2d_async(&d_wi, &s_wi)?;
+    ctx.h2d_async(&d_ai, &s_ai)?;
+    ctx.h2d_async(&d_xq, &s_xq)?;
+    ctx.h2d_async(&d_wq, &s_wq)?;
+    ctx.h2d_async(&d_aq, &s_aq)?;
+    ctx.h2d_async(&d_xk, &s_xk)?;
+    ctx.h2d_async(&d_wk, &s_wk)?;
+
+    // The three launches: (x, w, angles, out, n_head, head_dim, half, eps)
+    // — both kernels' exact arg shape; grids over each side's heads.
+    let launches: [(&Kernel, CUdeviceptr, CUdeviceptr, CUdeviceptr, CUdeviceptr, usize, usize, usize); 3] = [
+        (
+            idx_k,
+            d_xi.ptr(),
+            d_wi.ptr(),
+            d_ai.ptr(),
+            dout.ptr(),
+            n_idx_h,
+            idx_dim,
+            idx_angles.len(),
+        ),
+        (
+            qk_k,
+            d_xq.ptr(),
+            d_wq.ptr(),
+            d_aq.ptr(),
+            dout.ptr() + off_q,
+            n_head,
+            head_dim,
+            q_ang.len(),
+        ),
+        (
+            qk_k,
+            d_xk.ptr(),
+            d_wk.ptr(),
+            d_aq.ptr(),
+            dout.ptr() + off_k,
+            n_head_kv,
+            head_dim,
+            q_ang.len(),
+        ),
+    ];
+    for (kern, ax_ptr, aw_ptr, aa_ptr, ao_ptr, n_h, h_dim, half) in launches {
+        let mut ax: CUdeviceptr = ax_ptr;
+        let mut aw: CUdeviceptr = aw_ptr;
+        let mut aang: CUdeviceptr = aa_ptr;
+        let mut ao: CUdeviceptr = ao_ptr;
+        let mut ah: i32 = n_h as i32;
+        let mut ahd: i32 = h_dim as i32;
+        let mut ahalf: i32 = half as i32;
+        let mut aeps: f32 = eps;
+        let arg_ptrs: [*mut std::ffi::c_void; 8] = [
+            &mut ax as *mut CUdeviceptr as *mut _,
+            &mut aw as *mut CUdeviceptr as *mut _,
+            &mut aang as *mut CUdeviceptr as *mut _,
+            &mut ao as *mut CUdeviceptr as *mut _,
+            &mut ah as *mut i32 as *mut _,
+            &mut ahd as *mut i32 as *mut _,
+            &mut ahalf as *mut i32 as *mut _,
+            &mut aeps as *mut f32 as *mut _,
+        ];
+        // One block per head (the batched kernels' shape).
+        kern.launch((n_h as u32, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+        let last = unsafe { cudaGetLastError() };
+        if last != CUDA_SUCCESS {
+            return Err(CudaError {
+                code: last,
+                message: "cudaGetLastError after launch".into(),
+                context: "gpu_qsa_norm_group",
+            });
+        }
+    }
+
+    // ONE boundary sync + host slices.
+    let mut flat = vec![0.0f32; region_f];
+    ctx.d2h_sync(&dout, &mut flat)?;
+    let q_idx = flat[..n_qi].to_vec();
+    let q_normed = flat[n_qi..n_qi + n_q].to_vec();
+    let k_normed = flat[n_qi + n_q..].to_vec();
+
+    ctx.give(d_xi);
+    ctx.give(d_wi);
+    ctx.give(d_ai);
+    ctx.give(d_xq);
+    ctx.give(d_wq);
+    ctx.give(d_aq);
+    ctx.give(d_xk);
+    ctx.give(d_wk);
+    ctx.give(dout);
+    ctx.unstage(s_xi);
+    ctx.unstage(s_wi);
+    ctx.unstage(s_ai);
+    ctx.unstage(s_xq);
+    ctx.unstage(s_wq);
+    ctx.unstage(s_aq);
+    ctx.unstage(s_xk);
+    ctx.unstage(s_wk);
+    Ok((q_idx, q_normed, k_normed))
+}
+
+/// KV source for [`gpu_attention_gate_group`]: device-resident rows (todo
+/// #35's append output) or the host caches staged per call (the degraded /
+/// host-mode path).
+#[derive(Debug, Clone, Copy)]
+pub enum AttnKv<'a> {
+    /// Device-resident k/v rows — the pointers the KV manager's append
+    /// handed back; read in place (the `Dev` contract of
+    /// [`gpu_attention_sel_dev`]: each points at `n_kv * n_kv_heads *
+    /// head_dim` contiguous device f32).
+    Dev {
+        /// Device pointer to the k rows.
+        k_ptr: CUdeviceptr,
+        /// Device pointer to the v rows.
+        v_ptr: CUdeviceptr,
+    },
+    /// Host caches — staged per call (the pre-todo-#35 shape).
+    Host {
+        /// The layer's k cache.
+        k: &'a [f32],
+        /// The layer's v cache.
+        v: &'a [f32],
+    },
+}
+
+/// QSA attention group (todo #78): `attention_sel` + the output gate's
+/// `sigmoid(gate)` — the two INDEPENDENT ops after the KV append (the gate
+/// comes from the matvec group, the attention from the norm group + the
+/// appended rows) — batched into ONE staging + 2 launches + ONE boundary
+/// sync. The outputs land in ONE shared region `[attn_out | gate_sig]`;
+/// the host consumes both (the decode path multiplies them elementwise
+/// after). Same kernels + arithmetic as [`gpu_attention_sel`] /
+/// [`gpu_attention_sel_dev`] + [`gpu_sigmoid`] — see the section comment.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_attention_gate_group(
+    attn_k: &Kernel,
+    sigmoid_k: &Kernel,
+    q: &[f32],
+    kv: AttnKv<'_>,
+    sel: &[f32],
+    gate: &[f32],
+    n_q: usize,
+    n_kv: usize,
+    n_q_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    kq_scale: f32,
+    block_dim: u32,
+    ctx: &ExecCtx,
+) -> Result<(Vec<f32>, Vec<f32>), CudaError> {
+    // Asserts mirror both attention wrappers + the decode path's
+    // elementwise-multiply contract (gate length == attention out length).
+    let q_row_len = n_q_heads * head_dim;
+    assert_eq!(q.len(), n_q * q_row_len, "gpu_attn_gate: q length");
+    assert_eq!(sel.len(), n_q * n_kv, "gpu_attn_gate: sel length");
+    assert_eq!(gate.len(), q.len(), "gpu_attn_gate: gate length == q length");
+    let kv_row_len = n_kv_heads * head_dim;
+    if let AttnKv::Host { k, v } = kv {
+        assert_eq!(k.len(), n_kv * kv_row_len, "gpu_attn_gate: k length");
+        assert_eq!(v.len(), k.len(), "gpu_attn_gate: v length == k");
+    }
+    let total = n_q * n_q_heads;
+    if total == 0 {
+        return Ok((vec![], vec![]));
+    }
+
+    let f4 = std::mem::size_of::<f32>();
+    // Region: [attn_out (q.len()) | gate_sig (gate.len())].
+    let n_out = q.len();
+    let region_f = n_out + gate.len();
+    let off_sig = n_out * f4;
+
+    // Stage q + sel + gate (+ the host caches in the Host variant).
+    let (nq, nsel, ngate) = (q.len() * f4, sel.len() * f4, gate.len() * f4);
+    let dq = ctx.scratch(nq)?;
+    let dsel = ctx.scratch(nsel)?;
+    let dgate = ctx.scratch(ngate)?;
+    let dout = ctx.scratch(region_f * f4)?;
+    let mut sq = ctx.stage(nq)?;
+    let mut ssel = ctx.stage(nsel)?;
+    let mut sgate = ctx.stage(ngate)?;
+    sq.fill(q);
+    ssel.fill(sel);
+    sgate.fill(gate);
+    ctx.h2d_async(&dq, &sq)?;
+    ctx.h2d_async(&dsel, &ssel)?;
+    ctx.h2d_async(&dgate, &sgate)?;
+    // Host-cache variant: stage the k/v caches too (the Dev variant reads
+    // the manager's rows in place — no staging, todo #35).
+    let mut sk: Option<Pinned> = None;
+    let mut sv: Option<Pinned> = None;
+    let mut dk: Option<Scratch> = None;
+    let mut dv: Option<Scratch> = None;
+    let (k_ptr, v_ptr) = match kv {
+        AttnKv::Host { k, v } => {
+            let nk = k.len() * f4;
+            let dk_ = ctx.scratch(nk)?;
+            let mut s = ctx.stage(nk)?;
+            s.fill(k);
+            ctx.h2d_async(&dk_, &s)?;
+            dk = Some(dk_);
+            sk = Some(s);
+            let dv_ = ctx.scratch(nk)?;
+            let mut s2 = ctx.stage(nk)?;
+            s2.fill(v);
+            ctx.h2d_async(&dv_, &s2)?;
+            dv = Some(dv_);
+            sv = Some(s2);
+            (dk.as_ref().unwrap().ptr(), dv.as_ref().unwrap().ptr())
+        }
+        AttnKv::Dev { k_ptr, v_ptr } => (k_ptr, v_ptr),
+    };
+
+    // Launch 1: attention_sel (gpu_attention_sel's exact shape: grid over
+    // n_q * n_q_heads threads).
+    {
+        let mut aq: CUdeviceptr = dq.ptr();
+        let mut ak: CUdeviceptr = k_ptr;
+        let mut av: CUdeviceptr = v_ptr;
+        let mut asel: CUdeviceptr = dsel.ptr();
+        let mut ao: CUdeviceptr = dout.ptr();
+        let mut an_q: i32 = n_q as i32;
+        let mut an_kv: i32 = n_kv as i32;
+        let mut aq_h: i32 = n_q_heads as i32;
+        let mut akv_h: i32 = n_kv_heads as i32;
+        let mut ahd: i32 = head_dim as i32;
+        let mut ascale: f32 = kq_scale;
+        let arg_ptrs: [*mut std::ffi::c_void; 11] = [
+            &mut aq as *mut CUdeviceptr as *mut _,
+            &mut ak as *mut CUdeviceptr as *mut _,
+            &mut av as *mut CUdeviceptr as *mut _,
+            &mut asel as *mut CUdeviceptr as *mut _,
+            &mut ao as *mut CUdeviceptr as *mut _,
+            &mut an_q as *mut i32 as *mut _,
+            &mut an_kv as *mut i32 as *mut _,
+            &mut aq_h as *mut i32 as *mut _,
+            &mut akv_h as *mut i32 as *mut _,
+            &mut ahd as *mut i32 as *mut _,
+            &mut ascale as *mut f32 as *mut _,
+        ];
+        let grid_x = ((total as u32) + block_dim - 1) / block_dim;
+        attn_k.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+        let last = unsafe { cudaGetLastError() };
+        if last != CUDA_SUCCESS {
+            return Err(CudaError {
+                code: last,
+                message: "cudaGetLastError after launch".into(),
+                context: "gpu_attention_gate_group:attn",
+            });
+        }
+    }
+    // Launch 2: sigmoid(gate) -> region[n_out..] (gpu_unary_activation's
+    // shape: grid over the n elements).
+    {
+        let mut ax: CUdeviceptr = dgate.ptr();
+        let mut ao: CUdeviceptr = dout.ptr() + off_sig;
+        let mut an: i32 = gate.len() as i32;
+        let arg_ptrs: [*mut std::ffi::c_void; 3] = [
+            &mut ax as *mut CUdeviceptr as *mut _,
+            &mut ao as *mut CUdeviceptr as *mut _,
+            &mut an as *mut i32 as *mut _,
+        ];
+        let grid_x = ((gate.len() as u32) + block_dim - 1) / block_dim;
+        sigmoid_k.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+        let last = unsafe { cudaGetLastError() };
+        if last != CUDA_SUCCESS {
+            return Err(CudaError {
+                code: last,
+                message: "cudaGetLastError after launch".into(),
+                context: "gpu_attention_gate_group:sigmoid",
+            });
+        }
+    }
+
+    // ONE boundary sync + host slices.
+    let mut flat = vec![0.0f32; region_f];
+    ctx.d2h_sync(&dout, &mut flat)?;
+    let attn_out = flat[..n_out].to_vec();
+    let gate_sig = flat[n_out..].to_vec();
+
+    ctx.give(dq);
+    ctx.give(dsel);
+    ctx.give(dgate);
+    ctx.give(dout);
+    ctx.unstage(sq);
+    ctx.unstage(ssel);
+    ctx.unstage(sgate);
+    if let Some(d) = dk {
+        ctx.give(d);
+    }
+    if let Some(d) = dv {
+        ctx.give(d);
+    }
+    if let Some(s) = sk {
+        ctx.unstage(s);
+    }
+    if let Some(s) = sv {
+        ctx.unstage(s);
+    }
+    Ok((attn_out, gate_sig))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4465,6 +5574,351 @@ extern "C" __global__ void probe(
         let ai = if a.to_bits() & 0x8000_0000 != 0 { (!a.to_bits()).wrapping_add(1) } else { a.to_bits() };
         let bi = if b.to_bits() & 0x8000_0000 != 0 { (!b.to_bits()).wrapping_add(1) } else { b.to_bits() };
         ai.abs_diff(bi)
+    }
+
+    // -------------------------------------------------------------------
+    // Launch batching group tests (todo #78)
+    // -------------------------------------------------------------------
+    //
+    // Every group wrapper's contract: the SAME kernels, the SAME operand
+    // bytes, the SAME launch shape as the single-op path — so each group's
+    // outputs must be BIT-IDENTICAL to the per-op wrappers' results (the
+    // eliminated host round-trips are f32 store/load copies, which are
+    // bit-preserving; see the batching section comment). These tests pin
+    // the groups' offset/slicing wiring against the per-op path; the
+    // per-op wrappers' own CPU goldens complete the transitive chain.
+    // GPU-only: every test skips without a usable device.
+
+    /// [`gpu_matvec_group`] vs per-op [`gpu_matvec_f32`] /
+    /// [`gpu_matvec_f32_dev`]: several ops sharing one activation, mixed
+    /// row counts (including an `m = 0` op, whose slot stays empty), and a
+    /// Dev-resident weight read in place — bit-identical slices per op.
+    #[test]
+    fn gpu_matvec_group_matches_per_op() {
+        let mk = match matvec_kernel_or_skip() {
+            Some(k) => k,
+            None => return,
+        };
+        let ctx = test_ctx();
+        let k = 32usize;
+        let x = lcg_range(k, 1.0, 0x7818_0000_0000_0001);
+        let bd = 8u32;
+
+        // Op 0: host weight, m = 5 (partial grid block).
+        let w0 = lcg_range(5 * k, 1.0, 0x7818_0000_0000_0002);
+        // Op 1: m = 0 — the slot stays empty (no launch), like the per-op
+        // wrappers' early return.
+        // Op 2: Dev-resident weight, m = 13 (read in place).
+        let w1 = lcg_range(13 * k, 1.0, 0x7818_0000_0000_0003);
+        let dw1 = DeviceBuf::new(w1.len()).unwrap();
+        dw1.upload(&w1).unwrap();
+
+        let ops = [
+            MatvecOp {
+                w: WeightSrc::Host(&w0),
+                m: 5,
+            },
+            MatvecOp {
+                w: WeightSrc::Host(&[]),
+                m: 0,
+            },
+            MatvecOp {
+                w: WeightSrc::Dev {
+                    ptr: dw1.as_ptr(),
+                    rows: 13,
+                    cols: k,
+                },
+                m: 13,
+            },
+        ];
+        let out = gpu_matvec_group(&mk, &x, &ops, bd, &ctx).expect("gpu matvec group");
+        assert_eq!(out.len(), 3, "group: one result per op");
+
+        let per0 = gpu_matvec_f32(&mk, &w0, 5, k, &x, bd, &ctx).expect("gpu matvec op0");
+        assert_bit_exact(&out[0], &per0, "matvec_group op0 (host, m=5)");
+        assert!(out[1].is_empty(), "matvec_group op1 (m=0) must stay empty");
+        let per2 =
+            gpu_matvec_f32_dev(&mk, dw1.as_ptr(), 13, k, &x, bd, &ctx).expect("gpu matvec op2");
+        assert_bit_exact(&out[2], &per2, "matvec_group op2 (dev, m=13)");
+
+        // Edge: an empty op list returns no results (and issues nothing).
+        let empty = gpu_matvec_group(&mk, &x, &[], bd, &ctx).expect("gpu matvec group empty");
+        assert!(empty.is_empty());
+    }
+
+    /// [`gpu_gdn_pre_group`] vs the three single-op wrappers
+    /// ([`gpu_sigmoid`] / [`gpu_softplus`] / [`gpu_ssm_conv_decode_step`]):
+    /// one staging + 3 launches + one sync, bit-identical outputs.
+    #[test]
+    fn gpu_gdn_pre_group_matches_singles() {
+        let sig_k = match kernel_from_src(SIGMOID_KERNEL_SRC, "sigmoid") {
+            Some(k) => k,
+            None => return,
+        };
+        let sp_k = match kernel_from_src(SOFTPLUS_KERNEL_SRC, "softplus") {
+            Some(k) => k,
+            None => return,
+        };
+        let conv_k = match ssm_conv_kernel_or_skip() {
+            Some(k) => k,
+            None => return,
+        };
+        let ctx = test_ctx();
+        let bd = 256u32;
+        let n_gate = 32usize;
+        let channels = 64usize;
+        let conv_kernel = 4usize;
+
+        let beta_raw = lcg_range(n_gate, 6.0, 0x7818_0000_0000_0011);
+        let alpha_bias = lcg_range(n_gate, 15.0, 0x7818_0000_0000_0012);
+        let hist = lcg_range(channels * (conv_kernel - 1), 0.5, 0x7818_0000_0000_0013);
+        let qkv = lcg_range(channels, 0.5, 0x7818_0000_0000_0014);
+        let conv_w = lcg_range(channels * conv_kernel, 0.5, 0x7818_0000_0000_0015);
+
+        let (beta, sp, conv) = gpu_gdn_pre_group(
+            &sig_k, &sp_k, &conv_k,
+            &beta_raw, &alpha_bias, &hist, &qkv, &conv_w, conv_kernel, channels, bd, &ctx,
+        )
+        .expect("gpu gdn pre group");
+
+        let per_beta = gpu_sigmoid(&sig_k, &beta_raw, bd, &ctx).expect("gpu sigmoid");
+        assert_bit_exact(&beta, &per_beta, "pre_group beta");
+        let per_sp = gpu_softplus(&sp_k, &alpha_bias, bd, &ctx).expect("gpu softplus");
+        assert_bit_exact(&sp, &per_sp, "pre_group softplus");
+        let per_conv =
+            gpu_ssm_conv_decode_step(&conv_k, &hist, &qkv, &conv_w, conv_kernel, channels, bd, &ctx)
+                .expect("gpu conv");
+        assert_bit_exact(&conv, &per_conv, "pre_group conv");
+    }
+
+    /// [`gpu_gdn_l2_pair`] vs two [`gpu_gdn_l2_norm`] calls over the split
+    /// halves: one staging + 2 launches + one sync, bit-identical q/k.
+    #[test]
+    fn gpu_gdn_l2_pair_matches_singles() {
+        let l2_k = match gdn_l2_norm_kernel_or_skip() {
+            Some(k) => k,
+            None => return,
+        };
+        let ctx = test_ctx();
+        let bd = 256u32;
+        let n = 16usize;
+        let rows = 4usize;
+        let eps = 1e-6f32;
+        let q = lcg_range(rows * n, 1.0, 0x7818_0000_0000_0021);
+        let k = lcg_range(rows * n, 1.0, 0x7818_0000_0000_0022);
+        let mut qk = q.clone();
+        qk.extend_from_slice(&k);
+
+        let (gq, gk) = gpu_gdn_l2_pair(&l2_k, &qk, n, rows, eps, bd, &ctx)
+            .expect("gpu gdn l2 pair");
+        let per_q = gpu_gdn_l2_norm(&l2_k, &q, n, eps, bd, &ctx).expect("gpu l2 q");
+        assert_bit_exact(&gq, &per_q, "l2_pair q");
+        let per_k = gpu_gdn_l2_norm(&l2_k, &k, n, eps, bd, &ctx).expect("gpu l2 k");
+        assert_bit_exact(&gk, &per_k, "l2_pair k");
+    }
+
+    /// [`gpu_gdn_tail_group`] vs the per-op chain it replaces
+    /// ([`gpu_gdn_decode_step`] → [`gpu_gdn_ssm_gate_batched`] →
+    /// [`gpu_matvec_f32`]): the group keeps the two intermediates on the
+    /// device (same-stream in-order issue) instead of round-tripping them
+    /// through the host — f32 store/load copies are bit-preserving, so the
+    /// mutated state AND the projection must be bit-identical to the chain.
+    #[test]
+    fn gpu_gdn_tail_group_matches_chain() {
+        let gdn_k = match gdn_decode_kernel_or_skip() {
+            Some(k) => k,
+            None => return,
+        };
+        let gate_k = match kernel_from_src(GDN_SSM_GATE_KERNEL_SRC, "gdn_ssm_gate_batched") {
+            Some(k) => k,
+            None => return,
+        };
+        let mv_k = match matvec_kernel_or_skip() {
+            Some(k) => k,
+            None => return,
+        };
+        let ctx = test_ctx();
+        let bd = 128u32;
+        let num_q = 4usize;
+        let num_k = 4usize;
+        let num_v = 4usize;
+        let head_dim = 32usize;
+        let hd2 = head_dim * head_dim;
+        let m_out = 8usize;
+
+        let mut rs: u64 = 0x7a11_0000_0000_0031;
+        let mut nd = || {
+            rs = rs.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((rs >> 33) as f32) / ((u32::MAX) as f32) * 0.4 - 0.2
+        };
+        let state: Vec<f32> = (0..num_v * hd2).map(|_| nd()).collect();
+        let q: Vec<f32> = (0..num_q * head_dim).map(|_| nd()).collect();
+        let k: Vec<f32> = (0..num_k * head_dim).map(|_| nd()).collect();
+        let v: Vec<f32> = (0..num_v * head_dim).map(|_| nd()).collect();
+        let g: Vec<f32> = (0..num_v).map(|_| -0.5 + nd() * 0.2).collect();
+        let beta: Vec<f32> = (0..num_v).map(|_| nd() * 2.0).collect();
+        let ssm_norm = lcg_range(head_dim, 0.2, 0x7a11_0000_0000_0032);
+        let z = lcg_range(num_v * head_dim, 6.0, 0x7a11_0000_0000_0033);
+        let w_out = lcg_range(m_out * num_v * head_dim, 1.0, 0x7a11_0000_0000_0034);
+        let eps = 1e-6f32;
+
+        // The chain (what the decode path ran pre-#78): every intermediate
+        // downloaded to the host and re-uploaded by the next op.
+        let mut chain_state = state.clone();
+        let attn_out = gpu_gdn_decode_step(
+            &gdn_k, &mut chain_state, &q, &k, &v, &g, &beta, num_q, num_k, num_v, head_dim, &ctx,
+        )
+        .expect("chain gdn");
+        let normed = gpu_gdn_ssm_gate_batched(
+            &gate_k, &attn_out, &ssm_norm, &z, eps, num_v, head_dim, bd, &ctx,
+        )
+        .expect("chain gate");
+        let proj_chain =
+            gpu_matvec_f32(&mv_k, &w_out, m_out, num_v * head_dim, &normed, bd, &ctx)
+                .expect("chain matvec");
+
+        // The group: same kernels + bytes, intermediates stay on the device.
+        let mut group_state = state.clone();
+        let proj_group = gpu_gdn_tail_group(
+            &gdn_k, &gate_k, &mv_k, &mut group_state, &q, &k, &v, &g, &beta,
+            num_q, num_k, num_v, head_dim, &ssm_norm, &z, eps,
+            WeightSrc::Host(&w_out), m_out, bd, &ctx,
+        )
+        .expect("gpu gdn tail group");
+
+        assert_bit_exact(&group_state, &chain_state, "tail_group state");
+        assert_bit_exact(&proj_group, &proj_chain, "tail_group proj");
+    }
+
+    /// [`gpu_qsa_norm_group`] vs the three single-op wrappers
+    /// ([`gpu_idx_norm_rope_batched`] + 2× [`gpu_qk_norm_rope_batched`]):
+    /// one staging + 3 launches + one sync, bit-identical q_idx / q_normed /
+    /// k_normed.
+    #[test]
+    fn gpu_qsa_norm_group_matches_singles() {
+        let idx_k = match kernel_from_src(IDX_NORM_ROPE_KERNEL_SRC, "idx_norm_rope_batched") {
+            Some(k) => k,
+            None => return,
+        };
+        let qk_k = match kernel_from_src(QK_NORM_ROPE_KERNEL_SRC, "qk_norm_rope_batched") {
+            Some(k) => k,
+            None => return,
+        };
+        let ctx = test_ctx();
+        let bd = 128u32;
+        let n_idx_h = 2usize;
+        let idx_dim = 16usize;
+        let half = 8usize; // idx_dim >= half * 2
+        let n_head = 2usize;
+        let n_head_kv = 2usize;
+        let head_dim = 16usize;
+        let eps = 1e-6f32;
+
+        let q_idx_full = lcg_range(n_idx_h * idx_dim, 1.0, 0x7a11_0000_0000_0041);
+        let idx_gamma = lcg_range(idx_dim, 0.2, 0x7a11_0000_0000_0042);
+        let idx_angles = lcg_range(half, 1.0, 0x7a11_0000_0000_0043);
+        let q = lcg_range(n_head * head_dim, 1.0, 0x7a11_0000_0000_0044);
+        let q_gamma = lcg_range(head_dim, 0.2, 0x7a11_0000_0000_0045);
+        let q_ang = lcg_range(half, 1.0, 0x7a11_0000_0000_0046);
+        let k = lcg_range(n_head_kv * head_dim, 1.0, 0x7a11_0000_0000_0047);
+        let k_gamma = lcg_range(head_dim, 0.2, 0x7a11_0000_0000_0048);
+
+        let (g_qi, g_q, g_k) = gpu_qsa_norm_group(
+            &idx_k, &qk_k,
+            &q_idx_full, &idx_gamma, &idx_angles,
+            &q, &q_gamma, &q_ang,
+            &k, &k_gamma,
+            eps, n_idx_h, idx_dim, n_head, n_head_kv, head_dim, bd, &ctx,
+        )
+        .expect("gpu qsa norm group");
+
+        let per_qi = gpu_idx_norm_rope_batched(
+            &idx_k, &q_idx_full, &idx_gamma, &idx_angles, eps, n_idx_h, idx_dim, bd, &ctx,
+        )
+        .expect("gpu idx norm rope");
+        assert_bit_exact(&g_qi, &per_qi, "norm_group q_idx");
+        let per_q = gpu_qk_norm_rope_batched(
+            &qk_k, &q, &q_gamma, &q_ang, eps, n_head, head_dim, bd, &ctx,
+        )
+        .expect("gpu qk norm rope q");
+        assert_bit_exact(&g_q, &per_q, "norm_group q");
+        let per_k = gpu_qk_norm_rope_batched(
+            &qk_k, &k, &k_gamma, &q_ang, eps, n_head_kv, head_dim, bd, &ctx,
+        )
+        .expect("gpu qk norm rope k");
+        assert_bit_exact(&g_k, &per_k, "norm_group k");
+    }
+
+    /// [`gpu_attention_gate_group`] vs [`gpu_attention_sel`] +
+    /// [`gpu_sigmoid`] (Host variant) and vs [`gpu_attention_sel_dev`] +
+    /// [`gpu_sigmoid`] (Dev variant): one staging + 2 launches + one sync,
+    /// bit-identical attention output + gate sigmoid. Mirrors the
+    /// partially-masked selection convention of the attention parity test
+    /// (additive mask: 0.0 keeps, -inf masks).
+    #[test]
+    fn gpu_attention_gate_group_matches_singles() {
+        let attn_k = match attention_sel_kernel_or_skip() {
+            Some(k) => k,
+            None => return,
+        };
+        let sig_k = match kernel_from_src(SIGMOID_KERNEL_SRC, "sigmoid") {
+            Some(k) => k,
+            None => return,
+        };
+        let ctx = test_ctx();
+        let bd = 256u32;
+        let n_q = 1usize;
+        let n_kv = 8usize;
+        let n_q_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let head_dim = 64usize;
+        let kq_scale = 0.125f32;
+        let q_row_len = n_q_heads * head_dim;
+        let kv_row_len = n_kv_heads * head_dim;
+
+        let q = lcg_range(n_q * q_row_len, 0.3, 0x7a11_0000_0000_0051);
+        let k = lcg_range(n_kv * kv_row_len, 0.3, 0x7a11_0000_0000_0052);
+        let v = lcg_range(n_kv * kv_row_len, 0.3, 0x7a11_0000_0000_0053);
+        // Partially masked: keep cells 0..5, mask 6,7 with -inf.
+        let sel: Vec<f32> = (0..n_q * n_kv)
+            .map(|i| if i < 6 { 0.0 } else { f32::NEG_INFINITY })
+            .collect();
+        let gate = lcg_range(n_q * q_row_len, 12.0, 0x7a11_0000_0000_0054);
+
+        // --- Host variant vs the per-op wrappers ---
+        let (g_attn, g_sig) = gpu_attention_gate_group(
+            &attn_k, &sig_k, &q,
+            AttnKv::Host { k: &k, v: &v },
+            &sel, &gate,
+            n_q, n_kv, n_q_heads, n_kv_heads, head_dim, kq_scale, bd, &ctx,
+        )
+        .expect("gpu attention gate group (host)");
+        let per_attn = gpu_attention_sel(
+            &attn_k, &q, &k, &v, &sel, n_q, n_kv, n_q_heads, n_kv_heads, head_dim, kq_scale, bd,
+            &ctx,
+        )
+        .expect("gpu attention_sel");
+        assert_bit_exact(&g_attn, &per_attn, "attn_gate host: attn");
+        let per_sig = gpu_sigmoid(&sig_k, &gate, bd, &ctx).expect("gpu sigmoid");
+        assert_bit_exact(&g_sig, &per_sig, "attn_gate host: gate");
+
+        // --- Dev variant vs gpu_attention_sel_dev (k/v read in place) ---
+        let dk = DeviceBuf::new(k.len()).unwrap();
+        dk.upload(&k).unwrap();
+        let dv = DeviceBuf::new(v.len()).unwrap();
+        dv.upload(&v).unwrap();
+        let (d_attn, d_sig) = gpu_attention_gate_group(
+            &attn_k, &sig_k, &q,
+            AttnKv::Dev {
+                k_ptr: dk.as_ptr(),
+                v_ptr: dv.as_ptr(),
+            },
+            &sel, &gate,
+            n_q, n_kv, n_q_heads, n_kv_heads, head_dim, kq_scale, bd, &ctx,
+        )
+        .expect("gpu attention gate group (dev)");
+        assert_bit_exact(&d_attn, &per_attn, "attn_gate dev: attn");
+        assert_bit_exact(&d_sig, &per_sig, "attn_gate dev: gate");
     }
 
     // -------------------------------------------------------------------
