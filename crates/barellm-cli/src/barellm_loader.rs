@@ -436,7 +436,7 @@ fn read_barellm_f32(reader: &mut BarellmFileReader, name: &str) -> Result<Vec<f3
 // ---------------------------------------------------------------------------
 
 pub struct BarellmPleRows {
-    file: File,
+    mmap: Option<memmap2::Mmap>,
     file_offset: u64,
     row_width: usize,
     row_bytes: usize,
@@ -458,10 +458,17 @@ impl BarellmPleRows {
             });
         }
         let row_count = info.shape.get(1).copied().unwrap_or(0);
+        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let mmap = if file_len > 0 {
+            Some(unsafe {
+                memmap2::Mmap::map(file)
+                    .map_err(|e| LoadError::Incomplete(format!("mmap file for PLE: {e}")))?
+            })
+        } else {
+            None
+        };
         Ok(Self {
-            file: file
-                .try_clone()
-                .map_err(|e| LoadError::Incomplete(format!("clone file for PLE: {e}")))?,
+            mmap,
             file_offset: info.offset,
             row_width: embed_dim,
             row_bytes: embed_dim * 2,
@@ -491,22 +498,19 @@ impl PleRowSource for BarellmPleRows {
             rows.len() * self.row_width,
             "gather out length mismatch"
         );
-        let mut buf = vec![0u8; self.row_bytes];
-        use std::os::unix::fs::FileExt;
+        let mmap = self.mmap.as_ref().expect("PLE gather called on empty/unmapped file");
         for (i, &r) in rows.iter().enumerate() {
             assert!(r < self.row_count, "PLE row {r} >= row_count");
-            let off = self.file_offset + r as u64 * self.row_bytes as u64;
-            let n = self.file
-                .read_at(&mut buf, off)
-                .unwrap_or_else(|e| panic!("PLE row {r} read_at failed: {e}"));
-            assert_eq!(n, self.row_bytes, "PLE row {r} short read: {n} != {}", self.row_bytes);
-            // todo #64: attribute the row bytes actually read (the assert
-            // above guarantees a full row) — k rows == k × row_bytes.
+            let off = (self.file_offset + r as u64 * self.row_bytes as u64) as usize;
+            let end = off + self.row_bytes;
+            assert!(end <= mmap.len(), "PLE row {r} out of mmap bounds: {end} > {}", mmap.len());
+            let row_slice = &mmap[off..end];
+            // todo #64: attribute the row bytes actually gathered.
             self.io_ple_bytes.fetch_add(self.row_bytes as u64, Ordering::Relaxed);
             let base = i * self.row_width;
             for (o, chunk) in out[base..base + self.row_width]
                 .iter_mut()
-                .zip(buf.chunks_exact(2))
+                .zip(row_slice.chunks_exact(2))
             {
                 let bits = u16::from_le_bytes([chunk[0], chunk[1]]) as u32;
                 *o = f32::from_bits(bits << 16);
