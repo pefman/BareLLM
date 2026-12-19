@@ -33,7 +33,7 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::api::core::{ApiRequest, ApiResponse, Engine};
+use crate::api::core::{ApiError, ApiRequest, ApiResponse, Engine};
 use crate::chat_template::{ChatMessage, Role, StreamPiece, ToolCallMsg, ToolSpec};
 use crate::json;
 
@@ -124,6 +124,25 @@ pub(crate) fn server_error_body(message: &str) -> String {
         r#"{{"error":{{"message":{},"type":"server_error"}}}}"#,
         json_string(message)
     )
+}
+
+/// Map an engine error to its HTTP status + wire body: client-side
+/// [`ApiError::Config`] (prompt past the context window, template
+/// failure, empty tokenization) -> 400 `invalid_request_error`;
+/// server-side [`ApiError::Decode`] -> 500 `server_error`.
+fn api_error_response(err: &ApiError) -> (u16, String) {
+    match err {
+        ApiError::Config(msg) => (400, error_body(msg)),
+        ApiError::Decode(msg) => (500, server_error_body(msg)),
+    }
+}
+
+/// One SSE error event: the server_error JSON body as a `data:` line
+/// (emitted when generation fails mid-stream, after the 200 headers are
+/// already out, so clients see a terminal error instead of a silent
+/// null-finish stream).
+fn sse_error_event(message: &str) -> String {
+    format!("data: {}", server_error_body(message))
 }
 
 /// Write a full HTTP/1.1 error response (JSON body, connection close).
@@ -615,7 +634,8 @@ pub fn handle_chat_completions(
             }
             Err(e) => {
                 crate::status_log::status(&format!("barellm serve: generation failed: {e}"));
-                write_error(stream, 500, &server_error_body(&e.to_string()))
+                let (status, body) = api_error_response(&e);
+                write_error(stream, status, &body)
             }
         }
     }
@@ -671,7 +691,8 @@ pub fn handle_completions(
         }
         Err(e) => {
             crate::status_log::status(&format!("barellm serve: completion failed: {e}"));
-            write_error(stream, 500, &server_error_body(&e.to_string()))
+            let (status, body) = api_error_response(&e);
+            write_error(stream, status, &body)
         }
     }
 }
@@ -685,6 +706,14 @@ fn stream_chat_sse(
     engine: &Engine,
     req: &ApiRequest,
 ) -> std::io::Result<()> {
+    // Validate BEFORE any 200 headers go out: a request that cannot be
+    // rendered / tokenized / fits the context window gets a real HTTP
+    // error response (400) instead of a broken SSE stream.
+    if let Err(e) = engine.validate(req) {
+        let (status, body) = api_error_response(&e);
+        return write_error(stream, status, &body);
+    }
+
     // Headers for SSE.
     let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
     stream.write_all(headers.as_bytes())?;
@@ -703,7 +732,10 @@ fn stream_chat_sse(
     // (the scanner emits Begin/Name/Args/End as four pieces at block
     // close, so the index is always known before the first delta).
     let mut current_tool: Option<usize> = None;
-    let mut finish: Option<String> = None;
+    // Both match arms below assign `finish` before it is read (Ok -> the
+    // real reason; Err -> "error"), so no initializer: a dead `None`
+    // would trip the never-read lint.
+    let finish: Option<String>;
 
     let mut on_event = |piece: StreamPiece| {
         if let Some(delta) = sse_delta(&piece, &mut current_tool) {
@@ -720,9 +752,17 @@ fn stream_chat_sse(
     match engine.generate_stream(req, &mut on_event) {
         Ok(resp) => finish = Some(resp.finish_reason.as_str().to_string()),
         Err(e) => {
-            // Headers are already out — the best we can do is log and
-            // close the stream with a null finish_reason.
+            // Headers are already out — log, emit ONE SSE error event,
+            // and close with a non-null finish_reason so OpenAI clients
+            // (e.g. OpenCode) see a terminal stream instead of looping
+            // on "stream ended without finish_reason".
             crate::status_log::status(&format!("barellm serve: stream generation failed: {e}"));
+            let err_ev = sse_error_event(&e.to_string());
+            let _ = stream
+                .write_all(err_ev.as_bytes())
+                .and_then(|_| stream.write_all(b"\n\n"))
+                .and_then(|_| stream.flush());
+            finish = Some("error".to_string());
         }
     }
 
@@ -1052,6 +1092,32 @@ mod tests {
             "{head}"
         );
         assert!(head.contains(r#"{"error":{"message":"too large""#), "{head}");
+    }
+
+    // -- Serve robustness: engine-error mapping (Step 2) ---------------------
+
+    #[test]
+    fn api_error_response_maps_config_to_400_and_decode_to_500() {
+        let (status, body) = api_error_response(&ApiError::Config("boom".to_string()));
+        assert_eq!(status, 400);
+        assert_eq!(
+            body,
+            r#"{"error":{"message":"boom","type":"invalid_request_error"}}"#
+        );
+        let (status, body) = api_error_response(&ApiError::Decode("kaboom".to_string()));
+        assert_eq!(status, 500);
+        assert_eq!(
+            body,
+            r#"{"error":{"message":"kaboom","type":"server_error"}}"#
+        );
+    }
+
+    #[test]
+    fn sse_error_event_carries_server_error_json() {
+        assert_eq!(
+            sse_error_event("kaboom"),
+            r#"data: {"error":{"message":"kaboom","type":"server_error"}}"#
+        );
     }
 
     // -- Serialization (Step 3: RED until Step 4) ---------------------------

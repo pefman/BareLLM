@@ -1233,6 +1233,14 @@ impl Engine {
         Self::new_barellm(model_id, model, vocab, context_tokens as usize)
     }
 
+    /// Validate a request WITHOUT generating: template rendering,
+    /// non-empty tokenization, and context-window bounds
+    /// (`generation_room`). Lets HTTP handlers reject client errors
+    /// (HTTP 400) BEFORE any SSE 200 headers go out.
+    pub fn validate(&self, req: &ApiRequest) -> Result<(), ApiError> {
+        self.prepare(req).map(|_| ())
+    }
+
     /// Render + tokenize a request's messages. `ApiError::Config` on
     /// template failure or an empty tokenization (client-side problem).
     fn prepare(&self, req: &ApiRequest) -> Result<Vec<i32>, ApiError> {
