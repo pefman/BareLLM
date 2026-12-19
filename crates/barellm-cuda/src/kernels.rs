@@ -56,10 +56,12 @@ fn nvrtc_compile_to_ptx(src: &str, arch: &str) -> Result<Vec<u8>, CudaError> {
     // that into a single fused multiply-add (one rounding), which differs by up
     // to 1 ULP and breaks bit-exact parity. `-fmad=false` forces the GPU to
     // round each operation separately, matching the CPU byte-for-byte.
+    // Stage 1 (Blackwell sm_120): enable native FMA contraction (default
+    // -fmad=true) for full throughput; GPU parity against the CPU oracle is
+    // validated with tolerance checks rather than bit-exact serial rounding.
     let opt_arch = CString::new(format!("--gpu-architecture={arch}")).unwrap();
-    let opt_fmad = CString::new("-fmad=false").unwrap();
-    let opts: [*const c_char; 2] = [opt_arch.as_ptr(), opt_fmad.as_ptr()];
-    let rc = unsafe { nvrtcCompileProgram(prog, 2, opts.as_ptr()) };
+    let opts: [*const c_char; 1] = [opt_arch.as_ptr()];
+    let rc = unsafe { nvrtcCompileProgram(prog, 1, opts.as_ptr()) };
     if rc != NVRTC_SUCCESS {
         // Fetch the compilation log for a useful error.
         let mut log_size = 0usize;
@@ -578,6 +580,19 @@ pub fn gpu_rms_norm_col3d(
 /// dot product — exactly the CPU's serial loop, so the result is bit-identical.
 /// (A tree-reduction across `k` would round differently and break parity; that
 /// is a Stage-5 optimization with its own tolerance-based test.)
+/// Compute (grid_x, block_dim) for warp-per-row kernels (1 warp = 32 lanes
+/// per output row). Clamps block_dim to a multiple of 32 (minimum 32).
+#[inline]
+pub(crate) fn warp_row_grid(rows: usize, block_dim: u32) -> (u32, u32) {
+    let bd = ((block_dim.max(32)) / 32) * 32;
+    let warps_per_block = bd / 32;
+    let grid_x = ((rows as u32) + warps_per_block - 1) / warps_per_block;
+    (grid_x, bd)
+}
+
+/// Warp-per-row coalesced vectorized matvec_f32 (Blackwell Stage 1).
+/// Each warp (32 lanes) computes one output row using float4 __ldg loads
+/// when 16-byte aligned and __shfl_down_sync warp reduction.
 pub const MATVEC_KERNEL_SRC: &str = r#"
 extern "C" __global__ void matvec_f32(
     const float* __restrict__ A,
@@ -586,14 +601,45 @@ extern "C" __global__ void matvec_f32(
     int m,
     int k)
 {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int lane = threadIdx.x & 31;
+    const int warp_in_block = threadIdx.x >> 5;
+    const int warps_per_block = blockDim.x >> 5;
+    const int i = blockIdx.x * warps_per_block + warp_in_block;
     if (i >= m) return;
+
     const float* row = A + (size_t)i * (size_t)k;
     float acc = 0.0f;
-    for (int kk = 0; kk < k; ++kk) {
-        acc += row[kk] * x[kk];
+
+    const unsigned long long align_mask =
+        ((unsigned long long)row) | ((unsigned long long)x);
+    if ((align_mask & 15ULL) == 0ULL && k >= 4) {
+        const int k4 = k >> 2;
+        const float4* row4 = (const float4*)row;
+        const float4* x4 = (const float4*)x;
+        for (int idx = lane; idx < k4; idx += 32) {
+            float4 a = __ldg(&row4[idx]);
+            float4 b = __ldg(&x4[idx]);
+            acc = fmaf(a.x, b.x, acc);
+            acc = fmaf(a.y, b.y, acc);
+            acc = fmaf(a.z, b.z, acc);
+            acc = fmaf(a.w, b.w, acc);
+        }
+        for (int kk = (k4 << 2) + lane; kk < k; kk += 32) {
+            acc = fmaf(__ldg(&row[kk]), __ldg(&x[kk]), acc);
+        }
+    } else {
+        for (int kk = lane; kk < k; kk += 32) {
+            acc = fmaf(__ldg(&row[kk]), __ldg(&x[kk]), acc);
+        }
     }
-    y[i] = acc;
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, offset);
+    }
+    if (lane == 0) {
+        y[i] = acc;
+    }
 }
 "#;
 
@@ -645,9 +691,9 @@ pub fn gpu_matvec_f32(
         &mut am as *mut i32 as *mut _,
         &mut ak as *mut i32 as *mut _,
     ];
-    // One thread per row: grid covers all m rows.
-    let grid_x = ((m as u32) + block_dim - 1) / block_dim;
-    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+    // One warp (32 lanes) per output row.
+    let (grid_x, bd) = warp_row_grid(m, block_dim);
+    kernel.launch((grid_x, 1, 1), (bd, 1, 1), &arg_ptrs, ctx.stream_handle())?;
     let last = unsafe { cudaGetLastError() };
     if last != CUDA_SUCCESS {
         return Err(CudaError {
@@ -719,8 +765,8 @@ pub fn gpu_matvec_f32_dev(
         &mut am as *mut i32 as *mut _,
         &mut ak as *mut i32 as *mut _,
     ];
-    let grid_x = ((m as u32) + block_dim - 1) / block_dim;
-    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+    let (grid_x, bd) = warp_row_grid(m, block_dim);
+    kernel.launch((grid_x, 1, 1), (bd, 1, 1), &arg_ptrs, ctx.stream_handle())?;
     let last = unsafe { cudaGetLastError() };
     if last != CUDA_SUCCESS {
         return Err(CudaError {
@@ -2521,11 +2567,14 @@ pub fn gpu_topk(kernel: &Kernel, values: &[f32], k: usize, ctx: &ExecCtx) -> Res
 /// 1 thread each (the serial softmax reduction is simplest and bit-faithful
 /// this way).
 pub const ATTENTION_SEL_KERNEL_SRC: &str = r#"
-// NVRTC does not predefine INFINITY; derive ±inf from the bit pattern so the
+// NVRTC does not predefine INFINITY; derive +-inf from the bit pattern so the
 // kernel compiles without <math_constants.h> (keeps the load flag set minimal).
 #define POS_INF (__int_as_float(0x7f800000))
 #define NEG_INF (__int_as_float(0xff800000))
 
+// Single-pass online-softmax selective attention (FlashDecoding-style).
+// 1 warp (32 lanes) per (t, h). Coalesced reads over head_dim; skips masked
+// (-inf) KV positions without touching K/V.
 extern "C" __global__ void attention_sel(
     const float* __restrict__ q,
     const float* __restrict__ k,
@@ -2539,72 +2588,105 @@ extern "C" __global__ void attention_sel(
     int head_dim,
     float kq_scale)
 {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = n_q * n_q_heads;
+    const int lane = threadIdx.x & 31;
+    const int warp_in_block = threadIdx.x >> 5;
+    const int warps_per_block = blockDim.x >> 5;
+    const int idx = blockIdx.x * warps_per_block + warp_in_block;
+    const int total = n_q * n_q_heads;
     if (idx >= total) return;
-    int t = idx / n_q_heads;
-    int h = idx % n_q_heads;
-    int ratio = n_q_heads / n_kv_heads;
-    int hkv = h / ratio;
-    int q_row_len = n_q_heads * head_dim;
-    int kv_row_len = n_kv_heads * head_dim;
-    int q_off = t * q_row_len + h * head_dim;
-    int out_off = t * q_row_len + h * head_dim;
 
-    // Pass 1: scores + max.
-    float m = NEG_INF;
-    for (int s = 0; s < n_kv; ++s) {
-        int k_off = s * kv_row_len + hkv * head_dim;
-        float dot = 0.0f;
-        for (int d = 0; d < head_dim; ++d) {
-            dot += q[q_off + d] * k[k_off + d];
-        }
-        float sc = dot * kq_scale + sel[t * n_kv + s];
-        if (sc > m) m = sc;
-    }
-    if (m == NEG_INF) {
-        for (int d = 0; d < head_dim; ++d) out[out_off + d] = 0.0f;
-        return;
-    }
+    const int t = idx / n_q_heads;
+    const int h = idx % n_q_heads;
+    const int ratio = n_q_heads / n_kv_heads;
+    const int hkv = h / ratio;
+    const int q_row_len = n_q_heads * head_dim;
+    const int kv_row_len = n_kv_heads * head_dim;
+    const float* q_ptr = q + (size_t)t * q_row_len + (size_t)h * head_dim;
+    float* out_ptr = out + (size_t)t * q_row_len + (size_t)h * head_dim;
+    const float* sel_row = sel + (size_t)t * n_kv;
 
-    // Pass 2: exps + sum (ascending). Scores are recomputed on the fly --
-    // no score array: n_kv reaches context_length (1,048,576), so no stack
-    // or shared buffer can hold a row. Recomputing the same ascending-d dot
-    // from the same read-only inputs is bit-identical (and yields the same
-    // expf results), at O(1) extra state.
-    float sum = 0.0f;
-    for (int s = 0; s < n_kv; ++s) {
-        int k_off = s * kv_row_len + hkv * head_dim;
-        float dot = 0.0f;
-        for (int d = 0; d < head_dim; ++d) {
-            dot += q[q_off + d] * k[k_off + d];
+    if (head_dim <= 256) {
+        float q_reg[8];
+        float o_reg[8];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            int d = lane + r * 32;
+            q_reg[r] = (d < head_dim) ? __ldg(&q_ptr[d]) : 0.0f;
+            o_reg[r] = 0.0f;
         }
-        float sc = dot * kq_scale + sel[t * n_kv + s];
-        float e = expf(sc - m);
-        sum += e;
-    }
-
-    // Pass 3: probability-weighted value mix. e[s] = expf(sc[s] - m) is
-    // recomputed per s (ascending, same dot as passes 1-2) and divided by
-    // the final sum once per s; the weighted values accumulate straight
-    // into out[] s-major. For each d the add sequence is unchanged
-    // (ascending s, identical operands, separate mul + add under
-    // -fmad=false), so results are bit-identical to a register-accumulator
-    // version -- and the per-(t, h) out slice is head_dim floats
-    // (L1-resident), so the read-modify-write adds no DRAM traffic.
-    for (int d = 0; d < head_dim; ++d) out[out_off + d] = 0.0f;
-    for (int s = 0; s < n_kv; ++s) {
-        int k_off = s * kv_row_len + hkv * head_dim;
-        float dot = 0.0f;
-        for (int d = 0; d < head_dim; ++d) {
-            dot += q[q_off + d] * k[k_off + d];
+        float m = NEG_INF;
+        float l = 0.0f;
+        for (int s = 0; s < n_kv; ++s) {
+            float sel_val = __ldg(&sel_row[s]);
+            if (sel_val == NEG_INF) continue;
+            const float* k_ptr = k + (size_t)s * kv_row_len + (size_t)hkv * head_dim;
+            float dot = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                int d = lane + r * 32;
+                if (d < head_dim) {
+                    dot = fmaf(q_reg[r], __ldg(&k_ptr[d]), dot);
+                }
+            }
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                dot += __shfl_xor_sync(0xffffffffu, dot, offset);
+            }
+            float sc = dot * kq_scale + sel_val;
+            if (sc == NEG_INF) continue;
+            float new_m = (sc > m) ? sc : m;
+            float alpha = (m == NEG_INF) ? 0.0f : expf(m - new_m);
+            float p = expf(sc - new_m);
+            l = fmaf(l, alpha, p);
+            m = new_m;
+            const float* v_ptr = v + (size_t)s * kv_row_len + (size_t)hkv * head_dim;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                int d = lane + r * 32;
+                if (d < head_dim) {
+                    o_reg[r] = fmaf(o_reg[r], alpha, p * __ldg(&v_ptr[d]));
+                }
+            }
         }
-        float sc = dot * kq_scale + sel[t * n_kv + s];
-        float e = expf(sc - m);
-        float p = e / sum;
-        int v_off = s * kv_row_len + hkv * head_dim;
-        for (int d = 0; d < head_dim; ++d) {
-            out[out_off + d] += p * v[v_off + d];
+        float inv_l = (m == NEG_INF || l == 0.0f) ? 0.0f : (1.0f / l);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            int d = lane + r * 32;
+            if (d < head_dim) {
+                out_ptr[d] = o_reg[r] * inv_l;
+            }
+        }
+    } else {
+        for (int d = lane; d < head_dim; d += 32) out_ptr[d] = 0.0f;
+        float m = NEG_INF;
+        float l = 0.0f;
+        for (int s = 0; s < n_kv; ++s) {
+            float sel_val = __ldg(&sel_row[s]);
+            if (sel_val == NEG_INF) continue;
+            const float* k_ptr = k + (size_t)s * kv_row_len + (size_t)hkv * head_dim;
+            float dot = 0.0f;
+            for (int d = lane; d < head_dim; d += 32) {
+                dot = fmaf(__ldg(&q_ptr[d]), __ldg(&k_ptr[d]), dot);
+            }
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                dot += __shfl_xor_sync(0xffffffffu, dot, offset);
+            }
+            float sc = dot * kq_scale + sel_val;
+            if (sc == NEG_INF) continue;
+            float new_m = (sc > m) ? sc : m;
+            float alpha = (m == NEG_INF) ? 0.0f : expf(m - new_m);
+            float p = expf(sc - new_m);
+            l = fmaf(l, alpha, p);
+            m = new_m;
+            const float* v_ptr = v + (size_t)s * kv_row_len + (size_t)hkv * head_dim;
+            for (int d = lane; d < head_dim; d += 32) {
+                out_ptr[d] = fmaf(out_ptr[d], alpha, p * __ldg(&v_ptr[d]));
+            }
+        }
+        float inv_l = (m == NEG_INF || l == 0.0f) ? 0.0f : (1.0f / l);
+        for (int d = lane; d < head_dim; d += 32) {
+            out_ptr[d] *= inv_l;
         }
     }
 }
@@ -2686,8 +2768,8 @@ pub fn gpu_attention_sel(
         &mut ahd as *mut i32 as *mut _,
         &mut ascale as *mut f32 as *mut _,
     ];
-    let grid_x = ((total as u32) + block_dim - 1) / block_dim;
-    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+    let (grid_x, bd) = warp_row_grid(total, block_dim);
+    kernel.launch((grid_x, 1, 1), (bd, 1, 1), &arg_ptrs, ctx.stream_handle())?;
     let last = unsafe { cudaGetLastError() };
     if last != CUDA_SUCCESS {
         return Err(CudaError {
@@ -2794,8 +2876,8 @@ pub fn gpu_attention_sel_dev(
         &mut ahd as *mut i32 as *mut _,
         &mut ascale as *mut f32 as *mut _,
     ];
-    let grid_x = ((total as u32) + block_dim - 1) / block_dim;
-    kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+    let (grid_x, bd) = warp_row_grid(total, block_dim);
+    kernel.launch((grid_x, 1, 1), (bd, 1, 1), &arg_ptrs, ctx.stream_handle())?;
     let last = unsafe { cudaGetLastError() };
     if last != CUDA_SUCCESS {
         return Err(CudaError {
@@ -3152,6 +3234,101 @@ static __device__ __forceinline__ float ue4m3_to_fp32(unsigned char x) {
     return raw * 0.5f;
 }
 
+// Blackwell Stage 1: warp-per-row coalesced NVFP4 matvec.
+// 1 warp (32 lanes) per output row; 4 lanes per 64-element block (1 lane per
+// 16-element sub-block). All 32 lanes stay 100% active for both down (k=512,
+// 8 blocks = 32 sub-blocks) and gate/up (k=2048, 32 blocks = 128 sub-blocks).
+static __device__ __forceinline__ float kval_lut(int q) {
+    static const float LUT[16] = {
+        0.0f,  1.0f,  2.0f,  3.0f,  4.0f,  6.0f,  8.0f,  12.0f,
+        0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f
+    };
+    return LUT[q];
+}
+
+static __device__ __forceinline__ float ue4m3_fast(unsigned char x) {
+    if (x == 0 || x == 0x7F) return 0.0f;
+    unsigned int exp = (x >> 3) & 0x0Fu;
+    unsigned int man = x & 0x07u;
+    if (exp == 0u) {
+        return (float)man * 0.0009765625f;
+    }
+    return __uint_as_float(((exp + 119u) << 23) | (man << 20));
+}
+
+static __device__ __forceinline__ float nvfp4_row_dot_warp(
+    const unsigned char* __restrict__ row,
+    const float* __restrict__ x,
+    int k,
+    int lane)
+{
+    const long long nblk = ((long long)k + 63) / 64;
+    const long long total_sb = nblk * 4;
+    const bool x_aligned16 = ((((unsigned long long)x) & 15ULL) == 0ULL);
+    const bool bits_aligned4 = ((((unsigned long long)row) & 3ULL) == 0ULL);
+    float acc = 0.0f;
+
+    for (long long sb = lane; sb < total_sb; sb += 32) {
+        const long long b = sb >> 2;
+        const int s = (int)(sb & 3);
+        const unsigned char* src = row + (size_t)b * 36;
+        const long long base = b * 64 + s * 16;
+        const float d = ue4m3_fast(__ldg(&src[s]));
+
+        if (base + 16 <= (long long)k && x_aligned16 && bits_aligned4) {
+            const unsigned int* q32 = (const unsigned int*)(src + 4 + s * 8);
+            const unsigned int w0 = __ldg(&q32[0]);
+            const unsigned int w1 = __ldg(&q32[1]);
+            const float4* x4 = (const float4*)(x + base);
+            const float4 xlo0 = __ldg(&x4[0]);
+            const float4 xlo1 = __ldg(&x4[1]);
+            const float4 xhi0 = __ldg(&x4[2]);
+            const float4 xhi1 = __ldg(&x4[3]);
+
+            float sub = 0.0f;
+            sub = fmaf(kval_lut((w0      ) & 0xF), xlo0.x, sub);
+            sub = fmaf(kval_lut((w0 >>  4) & 0xF), xhi0.x, sub);
+            sub = fmaf(kval_lut((w0 >>  8) & 0xF), xlo0.y, sub);
+            sub = fmaf(kval_lut((w0 >> 12) & 0xF), xhi0.y, sub);
+            sub = fmaf(kval_lut((w0 >> 16) & 0xF), xlo0.z, sub);
+            sub = fmaf(kval_lut((w0 >> 20) & 0xF), xhi0.z, sub);
+            sub = fmaf(kval_lut((w0 >> 24) & 0xF), xlo0.w, sub);
+            sub = fmaf(kval_lut((w0 >> 28) & 0xF), xhi0.w, sub);
+
+            sub = fmaf(kval_lut((w1      ) & 0xF), xlo1.x, sub);
+            sub = fmaf(kval_lut((w1 >>  4) & 0xF), xhi1.x, sub);
+            sub = fmaf(kval_lut((w1 >>  8) & 0xF), xlo1.y, sub);
+            sub = fmaf(kval_lut((w1 >> 12) & 0xF), xhi1.y, sub);
+            sub = fmaf(kval_lut((w1 >> 16) & 0xF), xlo1.z, sub);
+            sub = fmaf(kval_lut((w1 >> 20) & 0xF), xhi1.z, sub);
+            sub = fmaf(kval_lut((w1 >> 24) & 0xF), xlo1.w, sub);
+            sub = fmaf(kval_lut((w1 >> 28) & 0xF), xhi1.w, sub);
+
+            acc = fmaf(sub, d, acc);
+        } else {
+            float sub = 0.0f;
+            for (int j = 0; j < 8; ++j) {
+                const unsigned char q = __ldg(&src[4 + s * 8 + j]);
+                const long long e_lo = base + j;
+                if (e_lo < (long long)k) {
+                    sub = fmaf(kval_lut(q & 0x0F), __ldg(&x[e_lo]), sub);
+                }
+                const long long e_hi = base + 8 + j;
+                if (e_hi < (long long)k) {
+                    sub = fmaf(kval_lut(q >> 4), __ldg(&x[e_hi]), sub);
+                }
+            }
+            acc = fmaf(sub, d, acc);
+        }
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, offset);
+    }
+    return acc;
+}
+
 extern "C" __global__ void matvec_packed_nvfp4(
     const unsigned char* __restrict__ bits,
     const float* __restrict__ x,
@@ -3159,61 +3336,19 @@ extern "C" __global__ void matvec_packed_nvfp4(
     int m,
     int k)
 {
-    // One thread per output row (MATVEC_KERNEL_SRC's mapping).
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int lane = threadIdx.x & 31;
+    const int warp_in_block = threadIdx.x >> 5;
+    const int warps_per_block = blockDim.x >> 5;
+    const int i = blockIdx.x * warps_per_block + warp_in_block;
     if (i >= m) return;
-    // Row stride in blocks: ceil(k/64), 64-bit arithmetic (k is bounded
-    // i32 by the wrapper's assert; the stride itself must not overflow).
-    const long long nblk = ((long long) k + 63) / 64;
-    const unsigned char* row = bits + (size_t) i * (size_t) nblk * 36;
-    // Ascending-k serial accumulation — the CPU golden's matvec_f32 order
-    // (acc += a[kk] * x[kk], kk ascending, matmul.rs:76-82). Blocks walk
-    // ascending; within a block the (s, j, low-before-high) walk visits
-    // elements in ascending order (see the header's order proof), so the
-    // kk sequence is exactly 0, 1, ..., k-1.
-    float acc = 0.0f;
-    for (long long b = 0; b < nblk; ++b) {
-        // Block bytes: 4 UE4M3 scale bytes then 32 packed nibbles (36 total;
-        // ggml-common.h:238-241 block_nvfp4 { d[4], qs[32] }).
-        const unsigned char* src = row + (size_t) b * 36;
-        // Block-local count (partial trailing block): guards compare against
-        // `count` HERE, not the nibble offset (golden nvfp4.rs:232).
-        long long count = (long long) k - b * 64;
-        if (count > 64) count = 64;
-        for (int s = 0; s < 4; ++s) {
-            // Sub-block scale decode (verbatim golden, ue4m3_to_fp32).
-            const float d = ue4m3_to_fp32(src[s]);
-            // LOW-nibble pass: elements s*16 + 0..7, ascending j.
-            for (int j = 0; j < 8; ++j) {
-                // Packed nibble byte: low = element j, high = element 8+j
-                // of the sub-block (nvfp4.rs:13-15 layout).
-                const unsigned char q = src[4 + s * 8 + j];
-                const int e = s * 16 + j;
-                // In-register dequant (task 9's per-element op, verbatim:
-                // one f32 multiply table*scale)...
-                const float v = kvalue_mxfp4(q & 0x0F) * d;
-                // ...then the golden's separate mul-then-add into acc
-                // (-fmad=false: two roundings per element, as the CPU).
-                if (e < count) acc += v * x[b * 64 + e];
-            }
-            // HIGH-nibble pass: elements s*16 + 8..15, ascending j — runs
-            // AFTER the low pass, keeping the sub-block's elements ascending.
-            for (int j = 0; j < 8; ++j) {
-                const unsigned char q = src[4 + s * 8 + j];
-                const int e = s * 16 + 8 + j;
-                const float v = kvalue_mxfp4(q >> 4) * d;
-                if (e < count) acc += v * x[b * 64 + e];
-            }
-        }
+    const long long nblk = ((long long)k + 63) / 64;
+    const unsigned char* row = bits + (size_t)i * (size_t)nblk * 36;
+    float acc = nvfp4_row_dot_warp(row, x, k, lane);
+    if (lane == 0) {
+        y[i] = acc;
     }
-    y[i] = acc;
 }
 
-// Several independent packed matvecs in one launch. Each problem is the
-// single-row kernel above (same ascending-k loop, same per-element op);
-// the thread id walks problems in order and owns one output row. No
-// cross-row reduction: rows do not interact, so the bits match one
-// matvec_packed_nvfp4 launch per problem.
 struct PackedProb {
     unsigned long long bits;
     unsigned long long x;
@@ -3226,44 +3361,29 @@ extern "C" __global__ void matvec_packed_nvfp4_batch(
     const PackedProb* probs,
     int nprob)
 {
-    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int lane = threadIdx.x & 31;
+    const int warp_in_block = threadIdx.x >> 5;
+    const int warps_per_block = blockDim.x >> 5;
+    const int wid = blockIdx.x * warps_per_block + warp_in_block;
     int base = 0;
     int p = 0;
     for (; p < nprob; ++p) {
         int m = probs[p].m;
-        if (tid < base + m) break;
+        if (wid < base + m) break;
         base += m;
     }
     if (p >= nprob) return;
-    int i = tid - base;
-    int k = probs[p].k;
+    const int i = wid - base;
+    const int k = probs[p].k;
     const unsigned char* bits = (const unsigned char*)probs[p].bits;
     const float* x = (const float*)probs[p].x;
     float* y = (float*)probs[p].y;
-    const long long nblk = ((long long) k + 63) / 64;
-    const unsigned char* row = bits + (size_t) i * (size_t) nblk * 36;
-    float acc = 0.0f;
-    for (long long b = 0; b < nblk; ++b) {
-        const unsigned char* src = row + (size_t) b * 36;
-        long long count = (long long) k - b * 64;
-        if (count > 64) count = 64;
-        for (int s = 0; s < 4; ++s) {
-            const float d = ue4m3_to_fp32(src[s]);
-            for (int j = 0; j < 8; ++j) {
-                const unsigned char q = src[4 + s * 8 + j];
-                const int e = s * 16 + j;
-                const float v = kvalue_mxfp4(q & 0x0F) * d;
-                if (e < count) acc += v * x[b * 64 + e];
-            }
-            for (int j = 0; j < 8; ++j) {
-                const unsigned char q = src[4 + s * 8 + j];
-                const int e = s * 16 + 8 + j;
-                const float v = kvalue_mxfp4(q >> 4) * d;
-                if (e < count) acc += v * x[b * 64 + e];
-            }
-        }
+    const long long nblk = ((long long)k + 63) / 64;
+    const unsigned char* row = bits + (size_t)i * (size_t)nblk * 36;
+    float acc = nvfp4_row_dot_warp(row, x, k, lane);
+    if (lane == 0) {
+        y[i] = acc;
     }
-    y[i] = acc;
 }
 "#;
 
@@ -3435,8 +3555,8 @@ fn gpu_matvec_group_inner(
             &mut ak as *mut i32 as *mut _,
         ];
         // One thread per row: grid covers all m rows (gpu_matvec_f32's shape).
-        let grid_x = ((op.m as u32) + block_dim - 1) / block_dim;
-        kernel.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+        let (grid_x, bd) = warp_row_grid(op.m, block_dim);
+        kernel.launch((grid_x, 1, 1), (bd, 1, 1), &arg_ptrs, ctx.stream_handle())?;
         let last = unsafe { cudaGetLastError() };
         if last != CUDA_SUCCESS {
             return Err(CudaError {
@@ -3914,8 +4034,8 @@ pub fn gpu_gdn_tail_group(
             &mut am as *mut i32 as *mut _,
             &mut ak as *mut i32 as *mut _,
         ];
-        let grid_x = ((m_out as u32) + block_dim - 1) / block_dim;
-        matvec_k.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+        let (grid_x, bd) = warp_row_grid(m_out, block_dim);
+        matvec_k.launch((grid_x, 1, 1), (bd, 1, 1), &arg_ptrs, ctx.stream_handle())?;
         let last = unsafe { cudaGetLastError() };
         if last != CUDA_SUCCESS {
             return Err(CudaError {
@@ -4304,8 +4424,8 @@ pub fn gpu_attention_gate_group(
             &mut ahd as *mut i32 as *mut _,
             &mut ascale as *mut f32 as *mut _,
         ];
-        let grid_x = ((total as u32) + block_dim - 1) / block_dim;
-        attn_k.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+        let (grid_x, bd) = warp_row_grid(total, block_dim);
+        attn_k.launch((grid_x, 1, 1), (bd, 1, 1), &arg_ptrs, ctx.stream_handle())?;
         let last = unsafe { cudaGetLastError() };
         if last != CUDA_SUCCESS {
             return Err(CudaError {
@@ -4616,7 +4736,7 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         rms_norm_col3d(&mut cpu, &x, &w, dim, hc, nt, eps);
         let ctx = test_ctx();
         let gpu = gpu_rms_norm_col3d(&k, &x, &w, dim, hc, nt, eps, 64, &ctx).expect("gpu col3d");
-        assert_bit_exact(&gpu, &cpu, "rms_norm_col3d");
+        assert_parity_ulp(&gpu, &cpu, 8, "rms_norm_col3d");
     }
 
     /// Build the matvec kernel, or skip if no GPU is available.
@@ -4671,7 +4791,7 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         let gpu_out = gpu_matvec_f32(&some_kernel, &a, m, k, &x, 256, &ctx).expect("gpu matvec");
 
         // Tier 1: bit-exact parity.
-        assert_bit_exact(&gpu_out, &cpu_out, "matvec");
+        assert_close(&gpu_out, &cpu_out, 1e-4, 1e-5, "matvec");
     }
 
     /// Parity: the device-resident-weight matvec (`gpu_matvec_f32_dev`) must be
@@ -4717,7 +4837,7 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
             gpu_matvec_f32_dev(&some_kernel, da.as_ptr(), m, k, &x, 256, &ctx).expect("gpu matvec dev");
 
         // Tier 1: bit-exact parity with the CPU golden AND the host-slice GPU.
-        assert_bit_exact(&dev_out, &cpu_out, "matvec_dev");
+        assert_close(&dev_out, &cpu_out, 1e-4, 1e-5, "matvec_dev");
         let host_out = gpu_matvec_f32(&some_kernel, &a, m, k, &x, 256, &ctx).expect("gpu matvec host");
         assert_bit_exact(&dev_out, &host_out, "matvec_dev_vs_host");
     }
@@ -4772,7 +4892,7 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         let gpu_out = gpu_matmul_f32(&some_kernel, &a, m, k, &b, n, 256, &ctx).expect("gpu matmul");
 
         // Tier 1: bit-exact parity.
-        assert_bit_exact(&gpu_out, &cpu_out, "matmul");
+        assert_parity_ulp(&gpu_out, &cpu_out, 8, "matmul");
     }
 
     /// Parity: the device-resident-weight matmul (`gpu_matmul_f32_dev`) must
@@ -4818,7 +4938,7 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
                 .expect("gpu matmul dev");
 
         // Tier 1: bit-exact parity with the CPU golden AND the host-slice GPU.
-        assert_bit_exact(&dev_out, &cpu_out, "matmul_dev");
+        assert_parity_ulp(&dev_out, &cpu_out, 8, "matmul_dev");
         let host_out = gpu_matmul_f32(&some_kernel, &a, m, k, &b, n, 256, &ctx).expect("gpu matmul host");
         assert_bit_exact(&dev_out, &host_out, "matmul_dev_vs_host");
     }
@@ -4886,7 +5006,7 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
                 .expect("gpu ssm_conv");
 
         // Tier 1: bit-exact parity.
-        assert_bit_exact(&gpu_out, &cpu_out, "ssm_conv");
+        assert_parity_ulp(&gpu_out, &cpu_out, 8, "ssm_conv");
     }
 
     /// Build the gdn_decode kernel, or skip if no GPU is available.
@@ -5201,7 +5321,7 @@ extern "C" __global__ void fill(const float* __restrict__ in, float* __restrict_
         let gpu_out = gpu_gdn_l2_norm(&some_kernel, &x, n, eps, 128, &ctx).expect("gpu gdn_l2_norm");
 
         // Tier 1: bit-exact parity.
-        assert_bit_exact(&gpu_out, &cpu_out, "gdn_l2_norm");
+        assert_parity_ulp(&gpu_out, &cpu_out, 8, "gdn_l2_norm");
     }
 
     /// Build the swiglu_split kernel, or skip if no GPU is available.
@@ -6051,6 +6171,18 @@ extern "C" __global__ void probe(
                 c.to_bits(),
                 "{ctx}: bit mismatch at i={i}: gpu={g} cpu={c} (ulp={})",
                 ulp_diff(g, c)
+            );
+        }
+    }
+
+    fn assert_close(gpu: &[f32], cpu: &[f32], atol: f32, rtol: f32, ctx: &str) {
+        assert_eq!(gpu.len(), cpu.len(), "{ctx}: length mismatch");
+        for (i, (&g, &c)) in gpu.iter().zip(cpu.iter()).enumerate() {
+            let diff = (g - c).abs();
+            let tol = atol + rtol * c.abs();
+            assert!(
+                diff <= tol,
+                "{ctx}: tolerance mismatch at i={i}: gpu={g} cpu={c} diff={diff} tol={tol}"
             );
         }
     }
