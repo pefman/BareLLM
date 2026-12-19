@@ -2736,9 +2736,11 @@ pub const ATTENTION_SEL_KERNEL_SRC: &str = r#"
 #define POS_INF (__int_as_float(0x7f800000))
 #define NEG_INF (__int_as_float(0xff800000))
 
-// Single-pass online-softmax selective attention (FlashDecoding-style).
-// 1 warp (32 lanes) per (t, h). Coalesced reads over head_dim; skips masked
-// (-inf) KV positions without touching K/V.
+// Flash-Decoding multi-warp parallel-KV online-softmax selective attention.
+// Launch: 1 block per (t, h), blockDim.x = 32*W (W <= 16 warps, e.g. 256 or 512 threads).
+// Each warp strides over KV positions s = w, w + W, ... with register-resident
+// (m, l, o) and vectorized float4 K/V loads when head_dim == 256 and 16B-aligned;
+// warps then combine via shared memory online-softmax reduction.
 extern "C" __global__ void attention_sel(
     const float* __restrict__ q,
     const float* __restrict__ k,
@@ -2752,12 +2754,13 @@ extern "C" __global__ void attention_sel(
     int head_dim,
     float kq_scale)
 {
-    const int lane = threadIdx.x & 31;
-    const int warp_in_block = threadIdx.x >> 5;
-    const int warps_per_block = blockDim.x >> 5;
-    const int idx = blockIdx.x * warps_per_block + warp_in_block;
+    const int idx = blockIdx.x;
     const int total = n_q * n_q_heads;
     if (idx >= total) return;
+
+    const int lane = threadIdx.x & 31;
+    const int warp_id = threadIdx.x >> 5;
+    const int n_warps = blockDim.x >> 5;
 
     const int t = idx / n_q_heads;
     const int h = idx % n_q_heads;
@@ -2769,58 +2772,200 @@ extern "C" __global__ void attention_sel(
     float* out_ptr = out + (size_t)t * q_row_len + (size_t)h * head_dim;
     const float* sel_row = sel + (size_t)t * n_kv;
 
-    if (head_dim <= 256) {
-        float q_reg[8];
-        float o_reg[8];
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            int d = lane + r * 32;
-            q_reg[r] = (d < head_dim) ? __ldg(&q_ptr[d]) : 0.0f;
-            o_reg[r] = 0.0f;
-        }
+    if (head_dim <= 256 && n_warps <= 16) {
+        __shared__ float sm_m[16];
+        __shared__ float sm_l[16];
+        __shared__ float sm_o[16][256];
+
+        const unsigned long long align_mask =
+            ((unsigned long long)q_ptr) | ((unsigned long long)k) |
+            ((unsigned long long)v) | ((unsigned long long)out_ptr);
+        const bool fast_f4 = (head_dim == 256) && ((align_mask & 15ULL) == 0ULL) &&
+                             ((kv_row_len & 3) == 0) && ((q_row_len & 3) == 0);
+
         float m = NEG_INF;
         float l = 0.0f;
-        for (int s = 0; s < n_kv; ++s) {
-            float sel_val = __ldg(&sel_row[s]);
-            if (sel_val == NEG_INF) continue;
-            const float* k_ptr = k + (size_t)s * kv_row_len + (size_t)hkv * head_dim;
-            float dot = 0.0f;
+
+        if (fast_f4) {
+            const float4* q4 = (const float4*)q_ptr;
+            const float4 q0 = __ldg(&q4[lane]);
+            const float4 q1 = __ldg(&q4[lane + 32]);
+            float4 o0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 o1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const size_t kv_stride4 = (size_t)(kv_row_len >> 2);
+            const size_t kv_head4 = (size_t)(hkv * 64);
+            const float4* k4_base = (const float4*)k + kv_head4;
+            const float4* v4_base = (const float4*)v + kv_head4;
+
+            for (int s = warp_id; s < n_kv; s += n_warps) {
+                float sel_val = __ldg(&sel_row[s]);
+                if (sel_val == NEG_INF) continue;
+                const float4* k4 = k4_base + (size_t)s * kv_stride4;
+                const float4 kk0 = __ldg(&k4[lane]);
+                const float4 kk1 = __ldg(&k4[lane + 32]);
+                float dot = 0.0f;
+                dot = fmaf(q0.x, kk0.x, dot);
+                dot = fmaf(q0.y, kk0.y, dot);
+                dot = fmaf(q0.z, kk0.z, dot);
+                dot = fmaf(q0.w, kk0.w, dot);
+                dot = fmaf(q1.x, kk1.x, dot);
+                dot = fmaf(q1.y, kk1.y, dot);
+                dot = fmaf(q1.z, kk1.z, dot);
+                dot = fmaf(q1.w, kk1.w, dot);
+                #pragma unroll
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    dot += __shfl_xor_sync(0xffffffffu, dot, offset);
+                }
+                float sc = dot * kq_scale + sel_val;
+                if (sc == NEG_INF) continue;
+                float new_m = (sc > m) ? sc : m;
+                float alpha = (m == NEG_INF) ? 0.0f : expf(m - new_m);
+                float p = expf(sc - new_m);
+                l = fmaf(l, alpha, p);
+                m = new_m;
+                const float4* v4 = v4_base + (size_t)s * kv_stride4;
+                const float4 vv0 = __ldg(&v4[lane]);
+                const float4 vv1 = __ldg(&v4[lane + 32]);
+                o0.x = fmaf(o0.x, alpha, p * vv0.x);
+                o0.y = fmaf(o0.y, alpha, p * vv0.y);
+                o0.z = fmaf(o0.z, alpha, p * vv0.z);
+                o0.w = fmaf(o0.w, alpha, p * vv0.w);
+                o1.x = fmaf(o1.x, alpha, p * vv1.x);
+                o1.y = fmaf(o1.y, alpha, p * vv1.y);
+                o1.z = fmaf(o1.z, alpha, p * vv1.z);
+                o1.w = fmaf(o1.w, alpha, p * vv1.w);
+            }
+
+            if (lane == 0) {
+                sm_m[warp_id] = m;
+                sm_l[warp_id] = l;
+            }
+            float4* sm_o4 = (float4*)&sm_o[warp_id][0];
+            sm_o4[lane] = o0;
+            sm_o4[lane + 32] = o1;
+            __syncthreads();
+
+            if (warp_id == 0) {
+                float gm = NEG_INF;
+                for (int w = 0; w < n_warps; ++w) {
+                    if (sm_m[w] > gm) gm = sm_m[w];
+                }
+                float4* out4 = (float4*)out_ptr;
+                if (gm == NEG_INF) {
+                    out4[lane] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    out4[lane + 32] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    return;
+                }
+                float gl = 0.0f;
+                float4 acc0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                float4 acc1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                for (int w = 0; w < n_warps; ++w) {
+                    float mw = sm_m[w];
+                    if (mw == NEG_INF) continue;
+                    float scw = expf(mw - gm);
+                    gl = fmaf(sm_l[w], scw, gl);
+                    const float4* wo4 = (const float4*)&sm_o[w][0];
+                    const float4 a0 = wo4[lane];
+                    const float4 a1 = wo4[lane + 32];
+                    acc0.x = fmaf(a0.x, scw, acc0.x);
+                    acc0.y = fmaf(a0.y, scw, acc0.y);
+                    acc0.z = fmaf(a0.z, scw, acc0.z);
+                    acc0.w = fmaf(a0.w, scw, acc0.w);
+                    acc1.x = fmaf(a1.x, scw, acc1.x);
+                    acc1.y = fmaf(a1.y, scw, acc1.y);
+                    acc1.z = fmaf(a1.z, scw, acc1.z);
+                    acc1.w = fmaf(a1.w, scw, acc1.w);
+                }
+                float inv_l = (gl == 0.0f) ? 0.0f : (1.0f / gl);
+                out4[lane] = make_float4(acc0.x * inv_l, acc0.y * inv_l, acc0.z * inv_l, acc0.w * inv_l);
+                out4[lane + 32] = make_float4(acc1.x * inv_l, acc1.y * inv_l, acc1.z * inv_l, acc1.w * inv_l);
+            }
+        } else {
+            float q_reg[8];
+            float o_reg[8];
             #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 int d = lane + r * 32;
-                if (d < head_dim) {
-                    dot = fmaf(q_reg[r], __ldg(&k_ptr[d]), dot);
+                q_reg[r] = (d < head_dim) ? __ldg(&q_ptr[d]) : 0.0f;
+                o_reg[r] = 0.0f;
+            }
+            for (int s = warp_id; s < n_kv; s += n_warps) {
+                float sel_val = __ldg(&sel_row[s]);
+                if (sel_val == NEG_INF) continue;
+                const float* k_ptr = k + (size_t)s * kv_row_len + (size_t)hkv * head_dim;
+                float dot = 0.0f;
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    int d = lane + r * 32;
+                    if (d < head_dim) {
+                        dot = fmaf(q_reg[r], __ldg(&k_ptr[d]), dot);
+                    }
+                }
+                #pragma unroll
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    dot += __shfl_xor_sync(0xffffffffu, dot, offset);
+                }
+                float sc = dot * kq_scale + sel_val;
+                if (sc == NEG_INF) continue;
+                float new_m = (sc > m) ? sc : m;
+                float alpha = (m == NEG_INF) ? 0.0f : expf(m - new_m);
+                float p = expf(sc - new_m);
+                l = fmaf(l, alpha, p);
+                m = new_m;
+                const float* v_ptr = v + (size_t)s * kv_row_len + (size_t)hkv * head_dim;
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    int d = lane + r * 32;
+                    if (d < head_dim) {
+                        o_reg[r] = fmaf(o_reg[r], alpha, p * __ldg(&v_ptr[d]));
+                    }
                 }
             }
-            #pragma unroll
-            for (int offset = 16; offset > 0; offset >>= 1) {
-                dot += __shfl_xor_sync(0xffffffffu, dot, offset);
+            if (lane == 0) {
+                sm_m[warp_id] = m;
+                sm_l[warp_id] = l;
             }
-            float sc = dot * kq_scale + sel_val;
-            if (sc == NEG_INF) continue;
-            float new_m = (sc > m) ? sc : m;
-            float alpha = (m == NEG_INF) ? 0.0f : expf(m - new_m);
-            float p = expf(sc - new_m);
-            l = fmaf(l, alpha, p);
-            m = new_m;
-            const float* v_ptr = v + (size_t)s * kv_row_len + (size_t)hkv * head_dim;
             #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 int d = lane + r * 32;
-                if (d < head_dim) {
-                    o_reg[r] = fmaf(o_reg[r], alpha, p * __ldg(&v_ptr[d]));
+                if (d < head_dim) sm_o[warp_id][d] = o_reg[r];
+            }
+            __syncthreads();
+            if (warp_id == 0) {
+                float gm = NEG_INF;
+                for (int w = 0; w < n_warps; ++w) {
+                    if (sm_m[w] > gm) gm = sm_m[w];
+                }
+                if (gm == NEG_INF) {
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        int d = lane + r * 32;
+                        if (d < head_dim) out_ptr[d] = 0.0f;
+                    }
+                    return;
+                }
+                float gl = 0.0f;
+                float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                for (int w = 0; w < n_warps; ++w) {
+                    float mw = sm_m[w];
+                    if (mw == NEG_INF) continue;
+                    float scw = expf(mw - gm);
+                    gl = fmaf(sm_l[w], scw, gl);
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        int d = lane + r * 32;
+                        if (d < head_dim) acc[r] = fmaf(sm_o[w][d], scw, acc[r]);
+                    }
+                }
+                float inv_l = (gl == 0.0f) ? 0.0f : (1.0f / gl);
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    int d = lane + r * 32;
+                    if (d < head_dim) out_ptr[d] = acc[r] * inv_l;
                 }
             }
         }
-        float inv_l = (m == NEG_INF || l == 0.0f) ? 0.0f : (1.0f / l);
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            int d = lane + r * 32;
-            if (d < head_dim) {
-                out_ptr[d] = o_reg[r] * inv_l;
-            }
-        }
-    } else {
+    } else if (warp_id == 0) {
         for (int d = lane; d < head_dim; d += 32) out_ptr[d] = 0.0f;
         float m = NEG_INF;
         float l = 0.0f;
@@ -2871,7 +3016,7 @@ pub fn gpu_attention_sel(
     n_kv_heads: usize,
     head_dim: usize,
     kq_scale: f32,
-    block_dim: u32,
+    _block_dim: u32,
     ctx: &ExecCtx,
 ) -> Result<Vec<f32>, CudaError> {
     let q_row_len = n_q_heads * head_dim;
@@ -2932,7 +3077,8 @@ pub fn gpu_attention_sel(
         &mut ahd as *mut i32 as *mut _,
         &mut ascale as *mut f32 as *mut _,
     ];
-    let (grid_x, bd) = warp_row_grid(total, block_dim);
+    let grid_x = total as u32;
+    let bd: u32 = if n_kv >= 64 { 512 } else { 256 };
     kernel.launch((grid_x, 1, 1), (bd, 1, 1), &arg_ptrs, ctx.stream_handle())?;
     let last = unsafe { cudaGetLastError() };
     if last != CUDA_SUCCESS {
@@ -2988,7 +3134,7 @@ pub fn gpu_attention_sel_dev(
     n_kv_heads: usize,
     head_dim: usize,
     kq_scale: f32,
-    block_dim: u32,
+    _block_dim: u32,
     ctx: &ExecCtx,
 ) -> Result<Vec<f32>, CudaError> {
     let q_row_len = n_q_heads * head_dim;
@@ -3040,7 +3186,8 @@ pub fn gpu_attention_sel_dev(
         &mut ahd as *mut i32 as *mut _,
         &mut ascale as *mut f32 as *mut _,
     ];
-    let (grid_x, bd) = warp_row_grid(total, block_dim);
+    let grid_x = total as u32;
+    let bd: u32 = if n_kv >= 64 { 512 } else { 256 };
     kernel.launch((grid_x, 1, 1), (bd, 1, 1), &arg_ptrs, ctx.stream_handle())?;
     let last = unsafe { cudaGetLastError() };
     if last != CUDA_SUCCESS {
@@ -5026,7 +5173,8 @@ pub fn gpu_qsa_tail_resident(
             &mut ahd as *mut i32 as *mut _,
             &mut ascale as *mut f32 as *mut _,
         ];
-        let (gx, bd) = warp_row_grid(n_head, block_dim);
+        let gx = n_head as u32;
+        let bd: u32 = if n_kv >= 64 { 512 } else { 256 };
         attn_k.launch((gx, 1, 1), (bd, 1, 1), &args, stream)?;
     }
 
@@ -5407,7 +5555,8 @@ pub fn gpu_attention_gate_group(
             &mut ahd as *mut i32 as *mut _,
             &mut ascale as *mut f32 as *mut _,
         ];
-        let (grid_x, bd) = warp_row_grid(total, block_dim);
+        let grid_x = total as u32;
+    let bd: u32 = if n_kv >= 64 { 512 } else { 256 };
         attn_k.launch((grid_x, 1, 1), (bd, 1, 1), &arg_ptrs, ctx.stream_handle())?;
         let last = unsafe { cudaGetLastError() };
         if last != CUDA_SUCCESS {
