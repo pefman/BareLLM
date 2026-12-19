@@ -552,6 +552,7 @@ where
                 // Append nt K/V rows to device KV cache in one D2D copy
                 let (k_base, v_base) = gpu.kv.borrow_mut().try_append_kv_dev_batch(
                     fa_idx, t0, nt, d_k_rot.as_ptr(), d_v_rot.as_ptr(), &gpu.exec,
+                    &mut |bytes| experts.release_vram_bytes(bytes),
                 ).ok_or_else(|| DecodeError::Other("prefill: KV batch append failed".into()))?;
 
                 // Download k_raw & q_idx_rot to update host indexer pools & build causal sel_mat

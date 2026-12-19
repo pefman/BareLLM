@@ -258,6 +258,42 @@ struct VramExpert {
 /// LRU cache key: (block_id, expert_id).
 type ExpertKey = (usize, usize);
 
+/// VRAM bytes kept in reserve when deciding whether a cold miss may allocate
+/// a brand-new [`VramExpert`] slot (Step 1b): prefill scratch buffers,
+/// cuBLAS workspace, KV growth, and desktop jitter all draw from the same
+/// device. Real GPU testing of `barellm serve` filled the expert cache up to
+/// `vram_capacity` during Turn-1 prefill and then hit `CUDA error 2`
+/// (out of memory) in `cudaMalloc` inside `ensure_vram`, because startup-time
+/// capacity assumed startup-time free VRAM.
+const VRAM_ALLOC_HEADROOM: usize = 128 << 20;
+
+/// Pure headroom gate (no CUDA — unit-tested): allocate a fresh expert slot
+/// only when live free VRAM covers the request AND the headroom reserve
+/// (saturating, so a near-`usize::MAX` need can't overflow the sum).
+pub(crate) fn should_alloc_new_slot(free_vram: usize, need_bytes: usize, headroom: usize) -> bool {
+    free_vram >= need_bytes.saturating_add(headroom)
+}
+
+/// Pure slot-reclaim math (no CUDA — unit-tested): given a byte request,
+/// how many cached expert slots must be freed, and what is the resulting
+/// VRAM cache capacity? `want = bytes.div_ceil(slot_bytes.max(1))`; the new
+/// capacity is `current_cap - want`, floored at `min_cap.min(current_cap)`
+/// (the expert cache never collapses below the floor); `slots_to_free` is
+/// the saturated difference (the caller actually frees that many slots).
+pub(crate) fn slots_to_release(
+    bytes: usize,
+    slot_bytes: usize,
+    current_cap: usize,
+    min_cap: usize,
+) -> (usize, usize) {
+    let want = bytes.div_ceil(slot_bytes.max(1));
+    let new_cap = current_cap
+        .saturating_sub(want)
+        .max(min_cap.min(current_cap));
+    let slots_to_free = current_cap.saturating_sub(new_cap);
+    (slots_to_free, new_cap)
+}
+
 /// Reusable pinned host staging buffer + dedicated CUDA stream for batched
 /// async H2D expert uploads (Stage 2a: eliminates per-miss cudaMalloc/cudaFree
 /// and blocking pageable cudaMemcpy stalls).
@@ -491,6 +527,16 @@ impl BarellmExpertProvider {
         self.io_expert_bytes.load(Ordering::Relaxed)
     }
 
+    /// Approximate VRAM bytes per cached NVFP4 expert slot: 3 matrices
+    /// (gate, up, down), each `expert_ffn × n_embd` elements stored as
+    /// packed u8 data (`elems / 2` bytes) + FP8 scales (`elems / 16` bytes)
+    /// + a 4-byte global scale. Used by [`ExpertProvider::
+    /// release_vram_bytes`] to convert a byte request into a slot count.
+    fn slot_vram_bytes(&self) -> usize {
+        let elems = self.expert_ffn * self.cfg.n_embd;
+        3 * (elems / 2 + elems / 16 + 4).max(1)
+    }
+
     /// Read one expert's gate/up/down NVFP4 blobs from .barellm — VERBATIM
     /// packed bytes, no dequantization (todo #74: the VRAM cache installs
     /// what the file holds; the fused forward dequantizes in registers).
@@ -658,6 +704,71 @@ impl BarellmExpertProvider {
         for item in skipped {
             self.lru_heap.push(item);
         }
+    }
+
+    /// Acquire a VRAM slot for one expert blob triple: recycle a freed slot
+    /// when its geometry matches, else allocate fresh ONLY while live free
+    /// VRAM covers `need + headroom` (Step 1b — the serve Turn-1 prefill
+    /// OOM'd because `ensure_vram` allocated blindly up to the startup-time
+    /// `vram_capacity`; see [`VRAM_ALLOC_HEADROOM`]). On headroom shortfall
+    /// or a `DeviceBuf::new` OOM, clamp the capacity to the live cache size,
+    /// evict one non-protected slot into `free_slots`, and retry the
+    /// recycle; a truly empty (or fully protected) cache falls through to
+    /// `DeviceBuf::new` with `map_err` so a real CUDA error still surfaces.
+    fn acquire_vram_slot(
+        &mut self,
+        g_len: usize,
+        u_len: usize,
+        d_len: usize,
+        n_ff: usize,
+        n_embd: usize,
+        protect: &HashSet<ExpertKey>,
+    ) -> Result<VramExpert> {
+        // Recycle a freed slot when its geometry matches (Stage 2a: zero
+        // cudaMalloc/cudaFree after warmup).
+        if let Some(s) = self.free_slots.pop() {
+            if s.gate.len() == g_len && s.up.len() == u_len && s.down.len() == d_len {
+                return Ok(s);
+            }
+        }
+        let need = g_len + u_len + d_len;
+        let free_now = crate::weights::free_vram().unwrap_or(usize::MAX);
+        if should_alloc_new_slot(free_now, need, VRAM_ALLOC_HEADROOM) {
+            // Headroom allows it: prefer a fresh allocation (partial
+            // failures drop the already-allocated bufs via DeviceBuf's RAII).
+            if let Ok(gate) = DeviceBuf::new(g_len) {
+                if let Ok(up) = DeviceBuf::new(u_len) {
+                    if let Ok(down) = DeviceBuf::new(d_len) {
+                        return Ok(VramExpert {
+                            gate,
+                            up,
+                            down,
+                            n_ff,
+                            n_embd,
+                        });
+                    }
+                }
+            }
+        }
+        // Headroom reached, or DeviceBuf::new OOM'd: stop growing past live
+        // free VRAM — clamp the capacity to the live cache size, evict one
+        // non-protected slot, and retry the recycle.
+        self.vram_capacity = self.vram_cache.len().max(8);
+        self.evict_lru_for(1, protect);
+        if let Some(s) = self.free_slots.pop() {
+            if s.gate.len() == g_len && s.up.len() == u_len && s.down.len() == d_len {
+                return Ok(s);
+            }
+        }
+        // Truly empty (or fully protected) cache: allocate anyway so the
+        // real CUDA error surfaces instead of silently starving.
+        Ok(VramExpert {
+            gate: DeviceBuf::new(g_len).map_err(cuda_err)?,
+            up: DeviceBuf::new(u_len).map_err(cuda_err)?,
+            down: DeviceBuf::new(d_len).map_err(cuda_err)?,
+            n_ff,
+            n_embd,
+        })
     }
 
     /// Render the single-line VRAM cache progress bar (carriage-return, no
@@ -836,18 +947,11 @@ impl BarellmExpertProvider {
             };
             let fetch_ms = fetch_start.elapsed().as_secs_f64() * 1000.0;
 
-            // Recycle a VRAM slot from free_slots, or allocate once during warmup.
+            // Recycle a VRAM slot from free_slots, or allocate within the
+            // live-free-VRAM + headroom budget (Step 1b — see
+            // `acquire_vram_slot` / [`VRAM_ALLOC_HEADROOM`]).
             let upload_start = Instant::now();
-            let slot = match self.free_slots.pop() {
-                Some(s) if s.gate.len() == g_len && s.up.len() == u_len && s.down.len() == d_len => s,
-                _ => VramExpert {
-                    gate: DeviceBuf::new(g_len).map_err(cuda_err)?,
-                    up: DeviceBuf::new(u_len).map_err(cuda_err)?,
-                    down: DeviceBuf::new(d_len).map_err(cuda_err)?,
-                    n_ff,
-                    n_embd,
-                },
-            };
+            let slot = self.acquire_vram_slot(g_len, u_len, d_len, n_ff, n_embd, &protect)?;
             let uctx = self.upload_ctx.as_ref().expect("upload_ctx initialized");
             uctx.h2d_async(slot.gate.as_ptr(), src_gate, g_len).map_err(cuda_err)?;
             uctx.h2d_async(slot.up.as_ptr(), src_up, u_len).map_err(cuda_err)?;
@@ -1007,11 +1111,102 @@ impl ExpertProvider for BarellmExpertProvider {
         }
         Ok(())
     }
+
+    /// Release up to `bytes` of VRAM by shrinking the VRAM expert cache
+    /// (KV-cache growth reclaim — the KV manager calls this when a growth
+    /// gate fails and `cudaMalloc` would OOM). Slots already recycled in
+    /// `free_slots` are dropped first; remaining evictions take the oldest
+    /// LRU entry from `vram_cache` outright (NOT pushed back to
+    /// `free_slots` — the point is to free the DeviceBufs NOW). The cache
+    /// capacity never drops below 8 slots. Returns the bytes actually freed
+    /// (`freed × slot_vram_bytes`, approximate).
+    fn release_vram_bytes(&mut self, bytes: usize) -> usize {
+        if bytes == 0 || self.vram_capacity <= 8 {
+            return 0;
+        }
+        let slot_bytes = self.slot_vram_bytes();
+        let (_, new_cap) = slots_to_release(bytes, slot_bytes, self.vram_capacity, 8);
+        self.vram_capacity = new_cap;
+        let mut freed = 0usize;
+        // Recycled slots first: pop and drop (DeviceBufs RAII-free).
+        while self.vram_cache.len() + self.free_slots.len() > self.vram_capacity {
+            if self.free_slots.pop().is_none() {
+                break;
+            }
+            freed += 1;
+        }
+        // Then evict the oldest LRU cache entries down to capacity — freed
+        // outright (no free_slots push: this reclaim must hand the bytes
+        // back to the allocator immediately).
+        while self.vram_cache.len() > self.vram_capacity {
+            let victim = self
+                .vram_cache
+                .keys()
+                .min_by_key(|k| self.hit_meta.get(k).map(|m| m.1).unwrap_or(0))
+                .copied();
+            match victim {
+                Some(key) => {
+                    self.vram_cache.remove(&key);
+                    freed += 1;
+                }
+                None => break,
+            }
+        }
+        freed * slot_bytes
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// KV-reclaim slot math (pure): `want` slots to free from a `want`-byte
+    /// request, the new capacity clamped to `[min_cap.min(current_cap),
+    /// current_cap]`, and the slot count actually freed. The min cap keeps
+    /// the expert cache from collapsing to zero mid-request.
+    #[test]
+    fn slots_to_release_respects_min_cap() {
+        // 1 slot to free, cap 10 → new_cap 9 (> min 8), freed 1.
+        assert_eq!(slots_to_release(100, 100, 10, 8), (1, 9));
+        // 3 slots requested, cap 10 → new_cap clamped to min_cap 8, freed 2.
+        assert_eq!(slots_to_release(300, 100, 10, 8), (2, 8));
+        // Zero bytes → nothing freed.
+        assert_eq!(slots_to_release(0, 100, 10, 8), (0, 10));
+        // min_cap above current_cap → cap stays (min_cap.min(current)).
+        assert_eq!(slots_to_release(100, 100, 5, 8), (0, 5));
+        // min_cap above current: new_cap floors at current (min_cap.min(cap)),
+        // so a 1-slot request frees nothing (cap 10 → new_cap 10).
+        assert_eq!(slots_to_release(100, 100, 10, 12), (0, 10));
+        // slot_bytes 0 → divisor floored to 1.
+        assert_eq!(slots_to_release(5, 0, 10, 8), (2, 8));
+    }
+
+    /// Step 1b headroom gate (pure): a fresh expert slot may be allocated
+    /// only when live free VRAM covers the request AND the headroom reserve
+    /// — the serve Turn-1 prefill OOM'd inside `ensure_vram`'s cudaMalloc
+    /// when startup-time capacity assumed startup-time free VRAM.
+    #[test]
+    fn should_alloc_new_slot_enforces_headroom() {
+        // Plenty of free VRAM → allocate.
+        assert!(should_alloc_new_slot(1 << 30, 100, VRAM_ALLOC_HEADROOM));
+        // Exactly need + headroom → allocate (the gate is >=).
+        assert!(should_alloc_new_slot(100 + VRAM_ALLOC_HEADROOM, 100, VRAM_ALLOC_HEADROOM));
+        // One byte short of need + headroom → reclaim via eviction instead.
+        assert!(!should_alloc_new_slot(
+            100 + VRAM_ALLOC_HEADROOM - 1,
+            100,
+            VRAM_ALLOC_HEADROOM
+        ));
+        // Zero free VRAM with a non-zero need → never allocate.
+        assert!(!should_alloc_new_slot(0, 1, VRAM_ALLOC_HEADROOM));
+        // Zero headroom → plain need check (>=).
+        assert!(should_alloc_new_slot(50, 50, 0));
+        assert!(!should_alloc_new_slot(49, 50, 0));
+        // Saturating add: a near-usize::MAX need can't overflow the sum;
+        // free == MAX still satisfies the clamped sum, MAX-1 does not.
+        assert!(should_alloc_new_slot(usize::MAX, usize::MAX, 1));
+        assert!(!should_alloc_new_slot(usize::MAX - 1, usize::MAX, 1));
+    }
 
     /// Dummy config for the cold-load byte math: only `n_experts` and
     /// `n_embd` are consulted by `load_expert_cold` (field list mirrors

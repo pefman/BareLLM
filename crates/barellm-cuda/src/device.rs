@@ -128,7 +128,14 @@ impl<T> DeviceBuf<T> {
     pub fn new(len: usize) -> Result<DeviceBuf<T>, CudaError> {
         let bytes = len * std::mem::size_of::<T>();
         let mut p: CUdeviceptr = 0;
-        check(unsafe { cudaMalloc(&mut p, bytes) }, "cudaMalloc")?;
+        let rc = unsafe { cudaMalloc(&mut p, bytes) };
+        if rc != CUDA_SUCCESS {
+            // Clear the CUDA runtime sticky thread-local error so callers that
+            // recover from OOM (e.g. KV growth / expert cache reclaim) do not
+            // poison a subsequent kernel's cudaGetLastError() check.
+            let _ = unsafe { crate::sys::cudaGetLastError() };
+            check(rc, "cudaMalloc")?;
+        }
         Ok(DeviceBuf { ptr: p, len, _marker: PhantomData })
     }
 

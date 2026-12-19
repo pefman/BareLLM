@@ -152,6 +152,15 @@ pub trait ExpertProvider {
     fn wait_ready_on(&self, _compute_stream: crate::sys::CUDAStream) -> Result<()> {
         Ok(())
     }
+
+    /// Release up to `bytes` of provider-held VRAM (KV-cache growth reclaim):
+    /// evict cached experts until the provider's VRAM footprint shrinks by at
+    /// least `bytes`, returning the bytes actually freed. Default: no-op
+    /// (the provider holds no reclaimable VRAM); the .barellm provider
+    /// overrides it to shrink its VRAM expert cache.
+    fn release_vram_bytes(&mut self, _bytes: usize) -> usize {
+        0
+    }
 }
 
 /// Persistent device activations for one decode token. Sized from the model
@@ -1000,6 +1009,7 @@ where
                 // Device-to-device async KV append (k_normed + v_cur never leave GPU)
                 let dev_kv_ptrs = gpu.kv.borrow_mut().try_append_kv_dev(
                     fa_idx, t, act.qsa_work.k_normed, act.qsa_work.v_cur, &gpu.exec,
+                    &mut |bytes| experts.release_vram_bytes(bytes),
                 );
                 if let Some((k_ptr, v_ptr)) = dev_kv_ptrs {
                     gpu.kv.borrow_mut().index_append(fa_idx, t, &k_raw, idx_dim, kpool);

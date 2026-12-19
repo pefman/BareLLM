@@ -611,6 +611,17 @@ pub(crate) fn free_vram() -> Option<usize> {
         .map(|(free, _total)| free)
 }
 
+/// Total device VRAM bytes, or `None` if the query fails (no device / driver
+/// error). Used by the KV cache manager to size its budget from TOTAL VRAM
+/// (not startup-free), so a resident expert cache loaded before the first KV
+/// sync cannot starve the KV budget.
+pub(crate) fn total_vram() -> Option<usize> {
+    Cuda::init()
+        .and_then(|c| c.mem_info())
+        .ok()
+        .map(|(_free, total)| total)
+}
+
 /// The residency gate decision (todo #68): engage the resident set iff the
 /// planner wants VRAM residency AND the free-VRAM query succeeded. PURE — no
 /// device — so the decision branches are testable without CUDA. The

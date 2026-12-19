@@ -260,11 +260,14 @@ impl KvCacheManager {
     fn init(&mut self, key: (usize, usize, usize)) -> Result<(), String> {
         let (layer_count, row_len, _idx_dim) = key;
         let free = crate::weights::free_vram().ok_or("cannot query free VRAM")?;
-        // T2.4 conservatism: budget = a quarter of the free VRAM at init.
-        // The rest stays available to the expert cache (which main.rs sizes
-        // from startup-free VRAM and grows toward its capacity), the weight
-        // residency set, activations, and fragmentation.
-        self.budget_bytes = free / 4;
+        // Budget from TOTAL VRAM (not startup-free): the expert cache and
+        // weight residency may already be loaded by the time the first KV
+        // sync runs, and a quarter of the ALREADY-DRAINED free VRAM would
+        // starve the KV budget (~4 GiB on a 16 GB card covers 65,536 tokens
+        // = 2.56 GiB at the verified shape). The max() keeps the old
+        // free-VRAM-derived floor when total is unknown/queries oddly.
+        let total = crate::weights::total_vram().unwrap_or(free);
+        self.budget_bytes = (total / 4).max(free / 4);
         let row_bytes = row_len.saturating_mul(F32_BYTES);
         let want = layer_count
             .saturating_mul(2)
@@ -307,6 +310,8 @@ impl KvCacheManager {
     /// MID-run is a wiring bug the CPU path carries too (compress_ratios is
     /// fixed per model) — asserted, not papered over.
     /// Append nt contiguous token-major K/V rows ([nt, row_len]) starting at cell_start.
+    /// `reclaim_vram` releases provider-held VRAM (expert cache eviction) when
+    /// a growth gate fails — it returns the bytes actually freed.
     pub fn try_append_kv_dev_batch(
         &mut self,
         layer: usize,
@@ -315,6 +320,7 @@ impl KvCacheManager {
         d_k: CUdeviceptr,
         d_v: CUdeviceptr,
         ctx: &ExecCtx,
+        reclaim_vram: &mut dyn FnMut(usize) -> usize,
     ) -> Option<(CUdeviceptr, CUdeviceptr)> {
         if !matches!(self.mode, KvMode::Device) || nt == 0 {
             return None;
@@ -323,14 +329,7 @@ impl KvCacheManager {
             return None;
         }
         if cell_start == 0 {
-            if let Some(slot) = self.slots.get_mut(layer) {
-                if slot.filled > 0 {
-                    slot.k = None;
-                    slot.v = None;
-                    slot.filled = 0;
-                    slot.cap = 0;
-                }
-            }
+            self.reset_slot_for_new_request(layer);
         }
         if self.slots[layer].filled != cell_start {
             return None;
@@ -338,26 +337,8 @@ impl KvCacheManager {
         let need = cell_start + nt;
         let row_bytes = self.row_len * F32_BYTES;
         if self.slots[layer].cap < need {
-            let new_cap = if self.slots[layer].cap == 0 {
-                INITIAL_CELLS
-            } else {
-                self.slots[layer].cap.saturating_mul(2)
-            }
-            .max(need);
-            let cur_total: usize = self
-                .slots
-                .iter()
-                .map(|s| s.cap.saturating_mul(row_bytes).saturating_mul(2))
-                .sum();
-            let delta = new_cap
-                .saturating_sub(self.slots[layer].cap)
-                .saturating_mul(row_bytes)
-                .saturating_mul(2);
-            let free_now = crate::weights::free_vram().unwrap_or(0);
-            if !grow_ok(cur_total.saturating_add(delta), self.budget_bytes, free_now) {
-                return None;
-            }
-            if self.grow_layer(layer, new_cap).is_err() {
+            if let Err(msg) = self.ensure_layer_cap(layer, need, reclaim_vram) {
+                eprintln!("barellm-cuda: {msg}");
                 return None;
             }
         }
@@ -482,7 +463,9 @@ impl KvCacheManager {
     /// Device-to-device async KV append (Stage 3a.3): copies k_normed and v_cur
     /// directly from device scratch pointers into the device KV cache on the
     /// exec stream with ZERO host involvement. Returns Some((k_ptr, v_ptr)) on
-    /// success, or None if not in device mode or growth failed (caller falls back).
+    /// success, or None if not in device mode or growth failed (caller falls
+    /// back). `reclaim_vram` releases provider-held VRAM (expert cache
+    /// eviction) when a growth gate fails — it returns the bytes actually freed.
     pub fn try_append_kv_dev(
         &mut self,
         layer: usize,
@@ -490,6 +473,7 @@ impl KvCacheManager {
         d_k: CUdeviceptr,
         d_v: CUdeviceptr,
         ctx: &ExecCtx,
+        reclaim_vram: &mut dyn FnMut(usize) -> usize,
     ) -> Option<(CUdeviceptr, CUdeviceptr)> {
         if !matches!(self.mode, KvMode::Device) {
             return None;
@@ -498,14 +482,7 @@ impl KvCacheManager {
             return None;
         }
         if cell == 0 {
-            if let Some(slot) = self.slots.get_mut(layer) {
-                if slot.filled > 0 {
-                    slot.k = None;
-                    slot.v = None;
-                    slot.filled = 0;
-                    slot.cap = 0;
-                }
-            }
+            self.reset_slot_for_new_request(layer);
         }
         if self.slots[layer].filled != cell {
             return None;
@@ -513,26 +490,8 @@ impl KvCacheManager {
         let need = cell + 1;
         let row_bytes = self.row_len * F32_BYTES;
         if self.slots[layer].cap < need {
-            let new_cap = if self.slots[layer].cap == 0 {
-                INITIAL_CELLS
-            } else {
-                self.slots[layer].cap.saturating_mul(2)
-            }
-            .max(need);
-            let cur_total: usize = self
-                .slots
-                .iter()
-                .map(|s| s.cap.saturating_mul(row_bytes).saturating_mul(2))
-                .sum();
-            let delta = new_cap
-                .saturating_sub(self.slots[layer].cap)
-                .saturating_mul(row_bytes)
-                .saturating_mul(2);
-            let free_now = crate::weights::free_vram().unwrap_or(0);
-            if !grow_ok(cur_total.saturating_add(delta), self.budget_bytes, free_now) {
-                return None;
-            }
-            if self.grow_layer(layer, new_cap).is_err() {
+            if let Err(msg) = self.ensure_layer_cap(layer, need, reclaim_vram) {
+                eprintln!("barellm-cuda: {msg}");
                 return None;
             }
         }
@@ -745,6 +704,106 @@ impl KvCacheManager {
         Ok(())
     }
 
+    /// New-request reset (multi-turn serve fix): a `cell == 0` append means a
+    /// fresh request started on a reused manager. Reset `filled` to 0 while
+    /// KEEPING `slot.k`, `slot.v`, and `slot.cap` allocated — the buffers
+    /// (and their VRAM) are reused across requests instead of being freed
+    /// and realloc'd on every turn. A slot whose buffers are gone (never
+    /// allocated, or a prior degrade path) gets `cap = 0` so the next growth
+    /// event re-arms from [`INITIAL_CELLS`]. The stale rows under the
+    /// kept buffers are simply overwritten by the new request's appends
+    /// (`filled == 0` ⇒ nothing reads them; `grow_layer` copies only
+    /// `filled × row_len` bytes).
+    fn reset_slot_for_new_request(&mut self, layer: usize) {
+        if let Some(slot) = self.slots.get_mut(layer) {
+            slot.filled = 0;
+            if slot.k.is_none() || slot.v.is_none() {
+                slot.cap = 0;
+            }
+        }
+    }
+
+    /// Capacity gate + growth for one layer (the KV-reclaim path): ensure
+    /// the slot holds at least `need` cells with live buffers, growing with
+    /// doubling. Unlike the old inline gate, the budget check compares the
+    /// GROWTH against `budget_bytes` and the alloc-need against live free
+    /// VRAM (`grow_delta_ok`) — `cur_total` is already allocated in VRAM and
+    /// must not be counted as new pressure. When the alloc gate fails, the
+    /// provider's VRAM cache is asked to release (`reclaim_vram`) and the
+    /// query re-run; a failed `grow_layer` (cudaMalloc OOM) triggers one
+    /// more reclaim + retry before the error surfaces. Err carries a
+    /// human-readable reason (the caller logs it and returns None).
+    fn ensure_layer_cap(
+        &mut self,
+        layer: usize,
+        need: usize,
+        reclaim_vram: &mut dyn FnMut(usize) -> usize,
+    ) -> std::result::Result<(), String> {
+        if self.slots[layer].cap >= need
+            && self.slots[layer].k.is_some()
+            && self.slots[layer].v.is_some()
+        {
+            return Ok(());
+        }
+        let new_cap = if self.slots[layer].cap == 0 {
+            INITIAL_CELLS
+        } else {
+            self.slots[layer].cap.saturating_mul(2)
+        }
+        .max(need);
+        let row_bytes = self.row_len * F32_BYTES;
+        let cur_total: usize = self
+            .slots
+            .iter()
+            .map(|s| s.cap.saturating_mul(row_bytes).saturating_mul(2))
+            .sum();
+        let delta = new_cap
+            .saturating_sub(self.slots[layer].cap)
+            .saturating_mul(row_bytes)
+            .saturating_mul(2);
+        let new_total = cur_total.saturating_add(delta);
+        // Temporary peak allocation for `new_k` + `new_v` during grow_layer
+        // (the old buffers are still resident until the swap).
+        let alloc_need = new_cap.saturating_mul(row_bytes).saturating_mul(2);
+        // Headroom for activations / fragmentation on the same stream.
+        const MARGIN: usize = 64 << 20; // 64 MiB
+        let mut free_now = crate::weights::free_vram().unwrap_or(0);
+        if new_total > self.budget_bytes {
+            return Err(format!(
+                "KV budget exceeded: {new_total} > {}",
+                self.budget_bytes
+            ));
+        }
+        if !grow_delta_ok(
+            new_total,
+            alloc_need.saturating_add(MARGIN),
+            self.budget_bytes,
+            free_now,
+        ) {
+            // Ask the provider to hand back VRAM: target enough free space
+            // for the alloc need + margin (want_free inverts the 3/4 gate),
+            // with a floor of one alloc's worth so a near-zero query can't
+            // stall the reclaim.
+            let want_free = alloc_need.saturating_add(MARGIN).saturating_mul(4) / 3;
+            reclaim_vram(want_free.saturating_sub(free_now).max(alloc_need + MARGIN));
+            // Re-query after the reclaim so the failure path below can
+            // report the post-reclaim free VRAM (the growth retry is gated
+            // by grow_layer's own OOM → reclaim → retry path).
+            free_now = crate::weights::free_vram().unwrap_or(0);
+        }
+        if self.grow_layer(layer, new_cap).is_err() {
+            // cudaMalloc OOM (or copy failure): reclaim once more, retry.
+            reclaim_vram(alloc_need.saturating_add(MARGIN));
+            if let Err(e) = self.grow_layer(layer, new_cap) {
+                return Err(format!(
+                    "grow_layer({layer}, {new_cap}) failed: {e} \
+                     (free VRAM after reclaim: {free_now} B, need {alloc_need} B)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Degrade recovery (todo #35): copy every device-resident layer's k/v
     /// history back into the graph's host caches, reconstruct the indexer
     /// ring's window in `index_cache`, then drop the device buffers. Called
@@ -845,6 +904,21 @@ impl Default for KvCacheManager {
 /// activations / fragmentation.
 fn grow_ok(new_total: usize, budget: usize, free_now: usize) -> bool {
     new_total <= budget && new_total <= free_now / 2
+}
+
+/// The growth gate for the KV-reclaim path (pure — unit-tested without a
+/// GPU): may the cache grow? Two checks, neither of which counts the
+/// ALREADY-allocated `cur_total` against live free VRAM (it is resident by
+/// definition — the old `grow_ok`'s `new_total <= free_now / 2` rejected
+/// growth once the expert cache filled VRAM even though the delta was
+/// tiny): (a) `new_total <= budget` — the init-time total-VRAM-derived
+/// budget caps total device KV; (b) `alloc_need <= free_now * 3 / 4` — the
+/// TEMPORARY peak allocation (the grow's new_k + new_v, with margin) must
+/// fit in three quarters of the live free VRAM, leaving a quarter to the
+/// expert cache / weights / activations / fragmentation.
+#[allow(dead_code)] // grow_ok stays for try_append_kv (host path) + its test
+fn grow_delta_ok(new_total: usize, alloc_need: usize, budget: usize, free_now: usize) -> bool {
+    new_total <= budget && alloc_need <= free_now.saturating_mul(3) / 4
 }
 
 #[cfg(test)]
@@ -1057,6 +1131,56 @@ mod tests {
         // Exact boundaries are inclusive.
         assert!(grow_ok(200, 200, 400));
         assert!(grow_ok(200, 1000, 400));
+    }
+
+    /// The KV-reclaim growth gate: `new_total` counts the ALREADY-allocated
+    /// KV bytes (resident by definition — a large `new_total` must NOT fail
+    /// just because live free VRAM is low), while `alloc_need` (the grow's
+    /// temporary peak, with margin) is checked against `free_now * 3 / 4`.
+    /// The old `grow_ok`'s `new_total <= free_now / 2` rejected exactly the
+    /// expert-cache-full case this gate exists to allow.
+    #[test]
+    fn grow_delta_ok_checks_budget_and_alloc_need() {
+        // Large already-allocated new_total (15 GiB of KV+growth) with a
+        // generous budget and a modest alloc need → succeeds even though
+        // free_now is small (the 15 GiB is already resident).
+        let new_total = 15 << 30;
+        let alloc_need = 64 << 20; // 64 MiB temp peak
+        let budget = 16 << 30;
+        let free_now = 128 << 20; // 128 MiB free (expert cache filled VRAM)
+        assert!(grow_delta_ok(new_total, alloc_need, budget, free_now));
+        // alloc_need over the 3/4-of-free cap → denied (free*3/4 = 96 MiB).
+        assert!(!grow_delta_ok(new_total, 100 << 20, budget, free_now));
+        // alloc_need exactly at the cap → inclusive.
+        assert!(grow_delta_ok(new_total, 96 << 20, budget, free_now));
+        // Budget exceeded → denied even with tons of free VRAM.
+        assert!(!grow_delta_ok(17 << 30, 1 << 20, 16 << 30, 8 << 30));
+        // Exact budget boundary is inclusive.
+        assert!(grow_delta_ok(16 << 30, 1 << 20, 16 << 30, 8 << 30));
+        // Zero free VRAM denies any alloc need > 0.
+        assert!(!grow_delta_ok(100, 1, 1000, 0));
+    }
+
+    /// New-request reset (multi-turn serve fix): `reset_slot_for_new_request`
+    /// zeroes `filled` and, for a slot WITHOUT live device buffers (hand-
+    /// built manager — `DeviceBuf` needs CUDA), clears `cap` so the next
+    /// growth event re-arms from `INITIAL_CELLS`. With buffers present the
+    /// capacity is KEPT (the VRAM is reused across requests — the point of
+    /// the fix); that branch needs a real device, so this pin covers the
+    /// bufferless arm + the filled reset.
+    #[test]
+    fn reset_slot_preserves_capacity_without_buffers() {
+        let mut mgr = ring_manager(1);
+        // Slot with no buffers and a stale cap: reset clears cap to 0.
+        mgr.slots[0].filled = 4096;
+        mgr.slots[0].cap = 4096;
+        mgr.reset_slot_for_new_request(0);
+        assert_eq!(mgr.slots[0].filled, 0, "filled must reset on a new request");
+        assert_eq!(mgr.slots[0].cap, 0, "cap re-arms to 0 without live buffers");
+        // Second reset on an already-clean slot: still a no-op-safe reset.
+        mgr.reset_slot_for_new_request(0);
+        assert_eq!(mgr.slots[0].filled, 0);
+        assert_eq!(mgr.slots[0].cap, 0);
     }
 
     /// Sizing math: the verified shape's initial allocation and per-token
