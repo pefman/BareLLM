@@ -1430,7 +1430,8 @@ mod tests {
         let mut next = || {
             s += 1;
             // tame [-0.5, 0.5]
-            det_f32s(1, s)[0] - 0.5
+            let v = det_f32s(1, s)[0] - 0.5;
+            f32::from_bits((crate::weights::f32_to_bf16_rne(v) as u32) << 16)
         };
         let mut fill = |n: usize| -> Vec<f32> { (0..n).map(|_| next()).collect() };
 
@@ -1560,7 +1561,7 @@ mod tests {
         let top = TopWeights {
             vocab_size: vocab,
             token_embd: det_f32s(vocab * dim, 0xA11CE),
-            output: det_f32s(vocab * dim, 0xB0B),
+            output: det_f32s(vocab * dim, 0xB0B).into_iter().map(|v| f32::from_bits((crate::weights::f32_to_bf16_rne(v) as u32) << 16)).collect(),
             out_hc_norm: det_f32s(cfg.hc_dim(), 0xC0C0),
             out_hc_up: det_f32s(cfg.hc_dim() * cfg.hc_lowrank, 0xD00D),
             out_hc_down: det_f32s(cfg.hc_lowrank * cfg.hc_dim(), 0xE0E0),
@@ -1629,7 +1630,7 @@ mod tests {
             let d = (a - b).abs();
             max_diff = max_diff.max(d);
             assert!(
-                d <= 0.1 + 0.05 * a.abs(),
+                d <= 1e-3 + 1e-3 * a.abs(),
                 "logit[{i}]: cpu {a} vs gpu {b} (diff {d})"
             );
         }
@@ -1706,7 +1707,7 @@ mod tests {
         let top = TopWeights {
             vocab_size: vocab,
             token_embd: det_f32s(vocab * dim, 0xA11CE),
-            output: det_f32s(vocab * dim, 0xB0B),
+            output: det_f32s(vocab * dim, 0xB0B).into_iter().map(|v| f32::from_bits((crate::weights::f32_to_bf16_rne(v) as u32) << 16)).collect(),
             out_hc_norm: det_f32s(cfg.hc_dim(), 0xC0C0),
             out_hc_up: det_f32s(cfg.hc_dim() * cfg.hc_lowrank, 0xD00D),
             out_hc_down: det_f32s(cfg.hc_lowrank * cfg.hc_dim(), 0xE0E0),
