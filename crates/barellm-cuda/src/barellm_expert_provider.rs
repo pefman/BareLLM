@@ -19,6 +19,7 @@
 //! resident experts.
 
 use std::cmp::Reverse;
+use crate::sys::CUdeviceptr;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -83,6 +84,10 @@ pub struct RamExpertTier {
     /// Bytes read from the file at load — attributed to the provider's
     /// expert IO counter (one-time startup vs decode-phase discipline).
     bytes_read: u64,
+    /// Per-blob CUDA-mapped device pointer when registered with
+    /// cudaHostRegister(PORTABLE | MAPPED) for zero-memcpy PCIe DMA and
+    /// zero-copy GPU reads (Stage 7a).
+    dev_ptrs: Vec<Option<CUdeviceptr>>,
 }
 
 impl RamExpertTier {
@@ -134,12 +139,37 @@ impl RamExpertTier {
             }
         }
 
+        // Register non-empty blobs with CUDA as page-locked + device-mapped
+        // memory so H2D is a direct zero-memcpy PCIe DMA and GPU kernels can
+        // read cold prefill experts directly over PCIe (Stage 7a).
+        let mut dev_ptrs: Vec<Option<CUdeviceptr>> = vec![None; blobs.len()];
+        let want_pin = std::env::var_os("BARELLM_NO_PIN_TIER").is_none();
+        if want_pin && crate::device::Cuda::init().is_ok() {
+            let flags = crate::sys::CUDA_HOST_REGISTER_PORTABLE | crate::sys::CUDA_HOST_REGISTER_MAPPED;
+            for (i, blob) in blobs.iter_mut().enumerate() {
+                if blob.is_empty() { continue; }
+                let rc = unsafe {
+                    crate::sys::cudaHostRegister(blob.as_mut_ptr() as *mut std::ffi::c_void, blob.len(), flags)
+                };
+                if rc == crate::sys::CUDA_SUCCESS {
+                    let mut dptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                    let rc2 = unsafe {
+                        crate::sys::cudaHostGetDevicePointer(&mut dptr, blob.as_mut_ptr() as *mut std::ffi::c_void, 0)
+                    };
+                    if rc2 == crate::sys::CUDA_SUCCESS && !dptr.is_null() {
+                        dev_ptrs[i] = Some(dptr as CUdeviceptr);
+                    }
+                }
+            }
+        }
+
         Ok(RamExpertTier {
             slots,
             n_experts,
             per_expert_bytes,
             blobs,
             bytes_read,
+            dev_ptrs,
         })
     }
 
@@ -181,6 +211,30 @@ impl RamExpertTier {
     /// charges these to its expert counter at construction).
     pub fn bytes_read(&self) -> u64 {
         self.bytes_read
+    }
+
+    /// True if blob (bid, proj) is page-locked with cudaHostRegister (zero-memcpy DMA).
+    pub(crate) fn is_blob_pinned(&self, bid: usize, proj: usize) -> bool {
+        self.dev_ptrs.get(bid * N_PROJ + proj).and_then(|o| *o).is_some()
+    }
+
+    #[allow(dead_code)]
+    /// Zero-copy device pointer for (bid, eid, proj) in mapped pinned host RAM.
+    pub(crate) fn mapped_dev_ptr(&self, bid: usize, eid: usize, proj: usize) -> Option<CUdeviceptr> {
+        let base = self.dev_ptrs.get(bid * N_PROJ + proj).and_then(|o| *o)?;
+        Some(base + eid * self.per_expert_bytes)
+    }
+}
+
+impl Drop for RamExpertTier {
+    fn drop(&mut self) {
+        for (blob, dptr) in self.blobs.iter_mut().zip(self.dev_ptrs.iter()) {
+            if dptr.is_some() && !blob.is_empty() {
+                unsafe {
+                    let _ = crate::sys::cudaHostUnregister(blob.as_mut_ptr() as *mut std::ffi::c_void);
+                }
+            }
+        }
     }
 }
 
@@ -722,48 +776,64 @@ impl BarellmExpertProvider {
             self.upload_ctx = Some(ExpertUploadCtx::new().map_err(cuda_err)?);
         }
         let expert_total_bytes = per_expert_nvfp4_bytes * 3;
-        let batch_bytes = cold_misses.len() * expert_total_bytes;
-        let pinned_base = self
-            .upload_ctx
-            .as_mut()
-            .expect("upload_ctx initialized")
-            .acquire_pinned(batch_bytes)
-            .map_err(cuda_err)?;
+        let all_pinned_tier = self.tier.as_ref().map_or(false, |t| {
+            t.is_blob_pinned(bid, PROJ_GATE)
+                && t.is_blob_pinned(bid, PROJ_UP)
+                && t.is_blob_pinned(bid, PROJ_DOWN)
+                && cold_misses.iter().all(|&eid| t.is_resident(bid, eid))
+        });
+        let pinned_base = if all_pinned_tier {
+            std::ptr::null_mut()
+        } else {
+            let batch_bytes = cold_misses.len() * expert_total_bytes;
+            self.upload_ctx
+                .as_mut()
+                .expect("upload_ctx initialized")
+                .acquire_pinned(batch_bytes)
+                .map_err(cuda_err)?
+        };
 
-        // Stage all misses into pinned RAM and enqueue async H2D into recycled
-        // VRAM slots (zero per-miss cudaMalloc/cudaFree, zero Vec<u8> copies on
-        // RAM-tier hits, and one single stream sync for the whole layer batch).
+        // Direct zero-memcpy PCIe DMA when RamExpertTier is page-locked (Stage 7a);
+        // fallback to pinned staging buffer for unpinned or disk-resident misses.
         for (idx, &eid) in cold_misses.iter().enumerate() {
             let expert_start = Instant::now();
-            let slot_off = idx * expert_total_bytes;
-            let dst_gate = unsafe { pinned_base.add(slot_off) };
-            let dst_up = unsafe { pinned_base.add(slot_off + per_expert_nvfp4_bytes) };
-            let dst_down = unsafe { pinned_base.add(slot_off + per_expert_nvfp4_bytes * 2) };
-
             let tier_hit = match self.tier.as_ref() {
                 Some(t) => t.is_resident(bid, eid),
                 None => false,
             };
             let fetch_start = Instant::now();
-            let (g_len, u_len, d_len) = if tier_hit {
-                let tier = self.tier.as_ref().expect("tier_hit implies a tier");
+            let (src_gate, src_up, src_down, g_len, u_len, d_len) = if all_pinned_tier {
+                let tier = self.tier.as_ref().expect("all_pinned_tier implies tier");
                 let g = tier.nvfp4(bid, eid, PROJ_GATE);
                 let u = tier.nvfp4(bid, eid, PROJ_UP);
                 let d = tier.nvfp4(bid, eid, PROJ_DOWN);
-                unsafe {
-                    std::ptr::copy_nonoverlapping(g.as_ptr(), dst_gate, g.len());
-                    std::ptr::copy_nonoverlapping(u.as_ptr(), dst_up, u.len());
-                    std::ptr::copy_nonoverlapping(d.as_ptr(), dst_down, d.len());
-                }
-                (g.len(), u.len(), d.len())
+                (g.as_ptr(), u.as_ptr(), d.as_ptr(), g.len(), u.len(), d.len())
             } else {
-                let (g, u, d) = self.load_expert_cold(bid, eid)?;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(g.as_ptr(), dst_gate, g.len());
-                    std::ptr::copy_nonoverlapping(u.as_ptr(), dst_up, u.len());
-                    std::ptr::copy_nonoverlapping(d.as_ptr(), dst_down, d.len());
-                }
-                (g.len(), u.len(), d.len())
+                let slot_off = idx * expert_total_bytes;
+                let dst_gate = unsafe { pinned_base.add(slot_off) };
+                let dst_up = unsafe { pinned_base.add(slot_off + per_expert_nvfp4_bytes) };
+                let dst_down = unsafe { pinned_base.add(slot_off + per_expert_nvfp4_bytes * 2) };
+                let (gl, ul, dl) = if tier_hit {
+                    let tier = self.tier.as_ref().expect("tier_hit implies a tier");
+                    let g = tier.nvfp4(bid, eid, PROJ_GATE);
+                    let u = tier.nvfp4(bid, eid, PROJ_UP);
+                    let d = tier.nvfp4(bid, eid, PROJ_DOWN);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(g.as_ptr(), dst_gate, g.len());
+                        std::ptr::copy_nonoverlapping(u.as_ptr(), dst_up, u.len());
+                        std::ptr::copy_nonoverlapping(d.as_ptr(), dst_down, d.len());
+                    }
+                    (g.len(), u.len(), d.len())
+                } else {
+                    let (g, u, d) = self.load_expert_cold(bid, eid)?;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(g.as_ptr(), dst_gate, g.len());
+                        std::ptr::copy_nonoverlapping(u.as_ptr(), dst_up, u.len());
+                        std::ptr::copy_nonoverlapping(d.as_ptr(), dst_down, d.len());
+                    }
+                    (g.len(), u.len(), d.len())
+                };
+                (dst_gate as *const u8, dst_up as *const u8, dst_down as *const u8, gl, ul, dl)
             };
             let fetch_ms = fetch_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -780,9 +850,9 @@ impl BarellmExpertProvider {
                 },
             };
             let uctx = self.upload_ctx.as_ref().expect("upload_ctx initialized");
-            uctx.h2d_async(slot.gate.as_ptr(), dst_gate, g_len).map_err(cuda_err)?;
-            uctx.h2d_async(slot.up.as_ptr(), dst_up, u_len).map_err(cuda_err)?;
-            uctx.h2d_async(slot.down.as_ptr(), dst_down, d_len).map_err(cuda_err)?;
+            uctx.h2d_async(slot.gate.as_ptr(), src_gate, g_len).map_err(cuda_err)?;
+            uctx.h2d_async(slot.up.as_ptr(), src_up, u_len).map_err(cuda_err)?;
+            uctx.h2d_async(slot.down.as_ptr(), src_down, d_len).map_err(cuda_err)?;
             let upload_ms = upload_start.elapsed().as_secs_f64() * 1000.0;
 
             let key = (bid, eid);

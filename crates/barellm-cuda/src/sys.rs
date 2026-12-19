@@ -94,6 +94,9 @@ unsafe extern "C" {
         kind: cudaMemcpyKind,
     ) -> cudaError_t;
     /// Synchronous variant of memcpy on a stream (stream may be null).
+    pub fn cudaHostRegister(ptr: *mut c_void, size: usize, flags: u32) -> i32;
+    pub fn cudaHostUnregister(ptr: *mut c_void) -> i32;
+    pub fn cudaHostGetDevicePointer(pDevice: *mut *mut c_void, pHost: *mut c_void, flags: u32) -> i32;
     pub fn cudaMemsetAsync(devPtr: *mut c_void, value: i32, count: usize, stream: CUDAStream) -> i32;
     pub fn cudaMemcpyAsync(
         dst: *mut c_void,
@@ -252,3 +255,6 @@ unsafe extern "C" {
         computeType: i32, algo: i32,
     ) -> cublasStatus_t;
 }
+
+pub const CUDA_HOST_REGISTER_PORTABLE: u32 = 0x01;
+pub const CUDA_HOST_REGISTER_MAPPED: u32 = 0x02;
