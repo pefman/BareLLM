@@ -109,6 +109,24 @@ impl std::error::Error for ApiError {}
 // Pure termination helpers (unit-tested below)
 // ---------------------------------------------------------------------------
 
+/// Chat-template end markers. The HTTP path (`decode_request`) always
+/// stops on these, on top of the client's list. `barellm gen` calls
+/// [`run_decode`] directly and stays raw.
+const CHAT_END_STOPS: [&str; 2] = ["<|im_end|>", "<|endoftext|>"];
+
+/// `client` stops plus [`CHAT_END_STOPS`], without duplicating a marker
+/// the client already sent.
+fn with_chat_end_stops(client: &[String]) -> Vec<String> {
+    let mut stops = Vec::with_capacity(client.len() + CHAT_END_STOPS.len());
+    stops.extend(client.iter().cloned());
+    for s in CHAT_END_STOPS {
+        if !stops.iter().any(|c| c == s) {
+            stops.push(s.to_string());
+        }
+    }
+    stops
+}
+
 /// Earliest byte position where any stop candidate occurs in `text`;
 /// `None` when the list is empty or nothing matches. Empty candidates are
 /// skipped (they would match at position 0 of everything).
@@ -187,33 +205,94 @@ pub fn generation_room(
 /// precedent (half the allocation). A mid-stream KV OOM is an unfinishable
 /// SSE stream — clients retry the whole prefill — so the decision is made
 /// BEFORE the 200 headers go out.
+///
+/// `free` is driver-visible free VRAM. The expert cache is not a single
+/// number: `cache_held` is resident now, `cache_limit` is what it will
+/// occupy if prefill fills it to capacity (that fill spends `free` before
+/// KV grows), and `cache_floor` is the `top_k` minimum. A fresh serve with
+/// several GiB free still OOMs an 11k-token prefill once the empty cache
+/// fills the card; a packed card with ~100 MiB free OOMs the same way
+/// because the free bytes are scattered holes. Shrink the cache by the
+/// shortfall before chunk 0.
 #[derive(Debug)]
 pub(crate) enum KvAdmission {
     Admit,
-    /// Evict `bytes` of expert cache up front, then admit (F2): the
-    /// projected growth is paid for before chunk 0 instead of racing
-    /// per-step reclaims.
+    /// Shrink expert-cache capacity by `bytes` (and free that many resident
+    /// bytes) up front, then admit. The projected growth is paid for before
+    /// chunk 0 instead of racing per-step reclaims.
     EvictAndAdmit(usize),
-    /// Cannot cover even after evicting everything reclaimable (the expert
-    /// cache sits at its `top_k` floor); `need`/`available` go into the
-    /// 500 body so the failure is legible.
+    /// Cannot cover even after shrinking the cache to its floor.
+    /// `need`/`available` go into the 500 body so the failure is legible.
     Deny { need: usize, available: usize },
 }
 
-pub(crate) fn kv_admission(free: usize, reclaimable: usize, required: usize) -> KvAdmission {
+pub(crate) fn kv_admission(
+    free: usize,
+    cache_held: usize,
+    cache_limit: usize,
+    cache_floor: usize,
+    required: usize,
+) -> KvAdmission {
     if required == 0 {
         return KvAdmission::Admit;
     }
     let need = required.saturating_add(required / 2);
-    let available = free.saturating_add(reclaimable);
-    if available >= need {
+    let will_consume = cache_limit.saturating_sub(cache_held);
+    let projected_free = free.saturating_sub(will_consume);
+    if projected_free >= need {
         return KvAdmission::Admit;
     }
-    let shortfall = need - available;
-    if reclaimable == 0 || shortfall > reclaimable {
-        return KvAdmission::Deny { need, available };
+    let shortfall = need - projected_free;
+    let shrinkable = cache_limit.saturating_sub(cache_floor);
+    if shortfall > shrinkable {
+        return KvAdmission::Deny {
+            need,
+            available: projected_free.saturating_add(shrinkable),
+        };
     }
     KvAdmission::EvictAndAdmit(shortfall)
+}
+
+/// Cells whose KV schedule is reserved before the first prefill chunk.
+///
+/// The doubling cap that covers the prompt also covers every generated
+/// token that still fits in it. Reserving `prompt + max_new` pays for
+/// doublings that have not happened, and the reclaim that pays for them
+/// lowers expert-cache capacity for the rest of the process. Reserve
+/// through the first generated token so a prompt that already sits on a
+/// cap boundary does not grow on decode step 0. `max_new == 0` reserves
+/// the prompt alone. Later doublings stay on the per-step reclaim in
+/// `ensure_layer_cap`.
+pub(crate) fn admission_reserve_cells(prompt_tokens: usize, max_new_tokens: usize) -> usize {
+    if max_new_tokens == 0 {
+        prompt_tokens
+    } else {
+        prompt_tokens.saturating_add(1)
+    }
+}
+
+/// Admission before chunk 0.
+///
+/// `required_full` (prompt + every requested new token) is the deny
+/// check: a schedule the cache floor cannot pay fails here, before any
+/// response bytes. When that schedule fits only by shrinking the cache,
+/// the bytes actually released are `required_now` (through the first
+/// generated token). The rest of the expert cache stays resident for
+/// prefill.
+pub(crate) fn kv_admission_now(
+    free: usize,
+    cache_held: usize,
+    cache_limit: usize,
+    cache_floor: usize,
+    required_now: usize,
+    required_full: usize,
+) -> KvAdmission {
+    match kv_admission(free, cache_held, cache_limit, cache_floor, required_full) {
+        KvAdmission::EvictAndAdmit(_) => {
+            kv_admission(free, cache_held, cache_limit, cache_floor, required_now)
+        }
+        decision => decision,
+    }
 }
 
 /// One startup line. `effective` is the window decode will enforce (after
@@ -335,13 +414,219 @@ pub(crate) fn emit_io_accounting(stats: &IoStats) {
     eprintln!("{}", stats.line());
 }
 
-/// One `[progress] X/Y tokens (R tok/s, T s elapsed)` line (todo #64):
+/// One `[progress] X/Y tokens (R tok/s, T s elapsed)` record (todo #64):
 /// extracted from [`run_decode`] so the bench harness's parse contract
 /// (`tools/bench_decode.sh`) is pinned by a unit test instead of drifting
 /// with the reporter. `T` stays at millisecond precision — per-token delta
 /// parsing needs it. `R` is two decimals, which is what you can see.
+///
+/// Decode meters embed this exact string. Prefill meters use the same
+/// counts without the `[progress]` tag, so a prefill bar cannot move the
+/// harness's steady tok/s.
+fn progress_stats(tokens: usize, max_tokens: usize, tps: f64, elapsed: f64) -> String {
+    format!("{tokens}/{max_tokens} tokens ({tps:.2} tok/s, {elapsed:.3}s elapsed)")
+}
+
 fn progress_line(tokens: usize, max_tokens: usize, tps: f64, elapsed: f64) -> String {
-    format!("[progress] {tokens}/{max_tokens} tokens ({tps:.2} tok/s, {elapsed:.3}s elapsed)")
+    format!(
+        "[progress] {}",
+        progress_stats(tokens, max_tokens, tps, elapsed)
+    )
+}
+
+const METER_WIDTH: usize = 24;
+
+/// One watchable meter row. `parseable` appends the harness `[progress]`
+/// record (decode). Prefill leaves it off.
+fn progress_meter_line(
+    phase: &str,
+    tokens: usize,
+    max_tokens: usize,
+    tps: f64,
+    elapsed: f64,
+    parseable: bool,
+) -> String {
+    let filled = if max_tokens == 0 {
+        0
+    } else {
+        (tokens.saturating_mul(METER_WIDTH) / max_tokens).min(METER_WIDTH)
+    };
+    let mut bar = String::with_capacity(METER_WIDTH);
+    for i in 0..METER_WIDTH {
+        bar.push(if i < filled { '█' } else { '░' });
+    }
+    let stats = if parseable {
+        progress_line(tokens, max_tokens, tps, elapsed)
+    } else {
+        progress_stats(tokens, max_tokens, tps, elapsed)
+    };
+    format!("{phase:<7} |{bar}| {stats}")
+}
+
+/// In-place stderr meter for one prefill or one decode. Redraws with `\r`
+/// so a serve log shows one row per phase instead of one line per token.
+/// Samples stay in the stream, separated by `\r`, which the bench parser
+/// collects. A newline is written when the phase ends or when another log
+/// line has to take the row.
+struct PromptMeter {
+    phase: &'static str,
+    total: usize,
+    parseable: bool,
+    start: std::time::Instant,
+    /// A redraw is sitting on the current stderr row.
+    open: bool,
+    active: bool,
+}
+
+impl PromptMeter {
+    fn start(phase: &'static str, total: usize, parseable: bool) -> Self {
+        let mut meter = Self {
+            phase,
+            total,
+            parseable,
+            start: std::time::Instant::now(),
+            open: false,
+            active: total > 0,
+        };
+        if meter.active {
+            meter.redraw(0);
+        }
+        meter
+    }
+
+    fn redraw(&mut self, done: usize) {
+        if !self.active {
+            return;
+        }
+        let elapsed = self.start.elapsed().as_secs_f64();
+        let tps = if elapsed > 0.0 {
+            done as f64 / elapsed
+        } else {
+            0.0
+        };
+        crate::status_log::redraw(&progress_meter_line(
+            self.phase,
+            done,
+            self.total,
+            tps,
+            elapsed,
+            self.parseable,
+        ));
+        self.open = true;
+    }
+
+    fn break_line(&mut self) {
+        if self.open {
+            crate::status_log::end_redraw();
+            self.open = false;
+        }
+    }
+
+    fn finish(&mut self) {
+        self.break_line();
+        self.active = false;
+    }
+}
+
+impl Drop for PromptMeter {
+    fn drop(&mut self) {
+        self.break_line();
+    }
+}
+
+/// Startup copy meter. Same in-place row as prefill and decode, counted in
+/// blocks or slots. It must not contain `[progress]` or the word `tokens`:
+/// the bench harness treats every `[progress]` sample as decode.
+fn load_meter_line(
+    phase: &str,
+    done: usize,
+    total: usize,
+    unit: &str,
+    gib: f64,
+    elapsed: f64,
+) -> String {
+    let filled = if total == 0 {
+        0
+    } else {
+        (done.saturating_mul(METER_WIDTH) / total).min(METER_WIDTH)
+    };
+    let mut bar = String::with_capacity(METER_WIDTH);
+    for i in 0..METER_WIDTH {
+        bar.push(if i < filled { '█' } else { '░' });
+    }
+    format!(
+        "{phase:<7} |{bar}| {done}/{total} {unit} ({gib:.2} GiB, {elapsed:.1}s)"
+    )
+}
+
+/// One startup row (trunk preload, resident VRAM, expert RAM tier, expert
+/// VRAM fill). A newline is written when the phase ends.
+struct LoadMeter {
+    phase: &'static str,
+    unit: &'static str,
+    total: usize,
+    start: std::time::Instant,
+    open: bool,
+    active: bool,
+}
+
+impl LoadMeter {
+    fn start(phase: &'static str, total: usize, unit: &'static str) -> Self {
+        let mut meter = Self {
+            phase,
+            unit,
+            total,
+            start: std::time::Instant::now(),
+            open: false,
+            active: total > 0,
+        };
+        if meter.active {
+            meter.redraw(0, 0);
+        }
+        meter
+    }
+
+    fn set_total(&mut self, total: usize) {
+        if total == 0 {
+            self.break_line();
+            self.active = false;
+            return;
+        }
+        self.total = total;
+        self.active = true;
+    }
+
+    fn redraw(&mut self, done: usize, bytes: u64) {
+        if !self.active {
+            return;
+        }
+        let total = self.total.max(1);
+        let done = done.min(total);
+        let elapsed = self.start.elapsed().as_secs_f64();
+        let gib = bytes as f64 / (1u64 << 30) as f64;
+        crate::status_log::redraw(&load_meter_line(
+            self.phase, done, total, self.unit, gib, elapsed,
+        ));
+        self.open = true;
+    }
+
+    fn break_line(&mut self) {
+        if self.open {
+            crate::status_log::end_redraw();
+            self.open = false;
+        }
+    }
+
+    fn finish(&mut self) {
+        self.break_line();
+        self.active = false;
+    }
+}
+
+impl Drop for LoadMeter {
+    fn drop(&mut self) {
+        self.break_line();
+    }
 }
 
 /// One `[sync]` line for a GPU token. Separate from [`progress_line`] so the
@@ -376,10 +661,13 @@ pub(crate) trait Decoder {
         &mut self,
         state: &mut barellm_core::model::graph::DecodeState,
         tokens: &[u32],
+        on_progress: &mut dyn FnMut(usize, usize),
     ) -> std::result::Result<Vec<f32>, String> {
+        let n = tokens.len();
         let mut logits = Vec::new();
-        for &tok in tokens {
+        for (i, &tok) in tokens.iter().enumerate() {
             logits = self.decode(state, tok)?;
+            on_progress(i + 1, n);
         }
         Ok(logits)
     }
@@ -499,6 +787,7 @@ impl<'a> Decoder for GpuDecoder<'a> {
         &mut self,
         state: &mut barellm_core::model::graph::DecodeState,
         tokens: &[u32],
+        on_progress: &mut dyn FnMut(usize, usize),
     ) -> std::result::Result<Vec<f32>, String> {
         barellm_cuda::prefill_tokens_gpu(
             self.gpu,
@@ -510,6 +799,7 @@ impl<'a> Decoder for GpuDecoder<'a> {
             state,
             tokens,
             &mut *self.experts.borrow_mut(),
+            on_progress,
         )
         .map_err(|e| e.to_string())
     }
@@ -611,6 +901,8 @@ pub(crate) fn run_decode_with_prefix<D: Decoder>(
     // boundary instead of the merged prompt end — otherwise the next turn's
     // prefix match misses by exactly that token.
     let mut last_logits;
+    let prefill_total = pf_tokens.len().saturating_sub(prefix_len);
+    let mut prefill_meter = PromptMeter::start("prefill", prefill_total, false);
     if prefix_len == pf_tokens.len() {
         last_logits = initial_logits
             .ok_or_else(|| "prefix cache hit at exact prompt end missing logits".to_string())?;
@@ -618,29 +910,44 @@ pub(crate) fn run_decode_with_prefix<D: Decoder>(
         on_prompt_done(state, &last_logits);
     } else if checkpoint_pos > prefix_len && checkpoint_pos < pf_tokens.len() {
         // History up to the clean boundary first...
+        let n_hist = checkpoint_pos - prefix_len;
         let mid_logits = decoder
-            .prefill(state, &pf_tokens[prefix_len..checkpoint_pos])
+            .prefill(
+                state,
+                &pf_tokens[prefix_len..checkpoint_pos],
+                &mut |done, _| prefill_meter.redraw(done),
+            )
             .map_err(|e| format!("prefill failed: {e}"))?;
         // ...snapshot the prompt-end AT the boundary...
         on_prompt_done(state, &mid_logits);
         // ...then the short generation-prompt tail.
         last_logits = decoder
-            .prefill(state, &pf_tokens[checkpoint_pos..])
+            .prefill(
+                state,
+                &pf_tokens[checkpoint_pos..],
+                &mut |done, _| prefill_meter.redraw(n_hist + done),
+            )
             .map_err(|e| format!("prefill failed: {e}"))?;
     } else {
         last_logits = decoder
-            .prefill(state, &pf_tokens[prefix_len..])
+            .prefill(state, &pf_tokens[prefix_len..], &mut |done, _| {
+                prefill_meter.redraw(done)
+            })
             .map_err(|e| format!("prefill failed: {e}"))?;
         on_prompt_done(state, &last_logits);
     }
+    prefill_meter.finish();
 
     let mut rng = if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed };
 
-    // Progress reporter: show status every 10 seconds with CPU/GPU usage.
+    // One in-place decode meter. The bench harness still reads every
+    // `[progress]` sample; they are separated by `\r` instead of a new
+    // timestamped line. Host/GPU memory stays on a 10 s line of its own.
     use std::time::{Duration, Instant};
-    let start_time = Instant::now();
     let mut last_status = Instant::now();
     let mut tokens_generated = 0;
+    let mut decode_meter = PromptMeter::start("decode", max_tokens, true);
+    let debug_sync = std::env::var_os("BARELLM_DEBUG").is_some();
 
     // RAW accumulated generated text + how much of it has reached `emit`.
     let mut raw = String::new();
@@ -665,32 +972,24 @@ pub(crate) fn run_decode_with_prefix<D: Decoder>(
             emit(&raw[emitted..pos]);
             raw.truncate(pos);
             hit_stop = true;
+            decode_meter.redraw(tokens_generated);
             break;
         }
         emit(&piece);
         emitted = raw.len();
 
+        // A debug `[sync]` line is a full stderr row. Close the meter
+        // first so that row is not glued onto the bar.
+        if debug_sync {
+            decode_meter.break_line();
+        }
         // Advance the state with the sampled token to get the next logits.
         last_logits = decoder
             .decode(state, next)
             .map_err(|e| format!("decode failed: {e}"))?;
         fed_tokens.push(next);
+        decode_meter.redraw(tokens_generated);
 
-        // Progress reporter (todo #64): ONE line per token — the bench
-        // harness computes per-token deltas from these, and the old 10 s
-        // throttle starved short runs (a 64-token GPU decode emitted 0–1
-        // lines). The CPU/RSS/GPU stats block stays 10 s-gated.
-        let elapsed = start_time.elapsed().as_secs_f64();
-        let tps = tokens_generated as f64 / elapsed;
-        // Wipe a leftover expert-cache bar (`\r` with no newline) so the
-        // token line is not glued onto it.
-        eprint!("\r\x1b[K");
-        crate::status_log::status(&progress_line(
-            tokens_generated,
-            max_tokens,
-            tps,
-            elapsed,
-        ));
         if last_status.elapsed() >= Duration::from_secs(10) {
             #[cfg(target_os = "linux")]
             {
@@ -715,13 +1014,16 @@ pub(crate) fn run_decode_with_prefix<D: Decoder>(
                     (None, None) => String::new(),
                 };
                 if !line.is_empty() {
+                    decode_meter.break_line();
                     crate::status_log::status(&line);
+                    decode_meter.redraw(tokens_generated);
                 }
             }
 
             last_status = Instant::now();
         }
     }
+    decode_meter.finish();
     let _ = std::io::stdout().flush();
     Ok((
         DecodeOutcome {
@@ -975,50 +1277,79 @@ pub(crate) fn want_residency(knob: Option<&str>, placement: Placement) -> bool {
 
 #[cfg(feature = "gpu")]
 impl GpuCtx {
-    /// KV admission for one request (serve OOM fix F1/F2, plan §9): compute
-    /// the VRAM the lockstep ring-growth schedule needs for
-    /// `prompt_tokens + max_new_tokens` and either admit, evict the expert
-    /// cache up front, or fail with the numbers — BEFORE any 200 headers go
-    /// out. A mid-stream KV OOM is an unfinishable SSE stream; clients
-    /// (OpenCode) retry the whole prefill, so the failure must be legible
-    /// at request time instead. `Err` carries the human-readable numbers
-    /// for the 500 body.
+    /// KV admission for one request (serve OOM fix F1/F2, plan §9).
+    ///
+    /// The full `prompt + max_new` schedule is the deny check, so a
+    /// request the cache floor cannot pay fails here, before any 200
+    /// headers. The bytes released up front are only the schedule through
+    /// the first generated token ([`admission_reserve_cells`]). Reserving
+    /// every requested new token up front (OpenCode sends 32768) lowers
+    /// expert-cache capacity for doublings that have not happened, and
+    /// that cap stays down for the rest of the process. Later doublings
+    /// reclaim inside `ensure_layer_cap`. `Err` carries the numbers for
+    /// the 500 body.
     pub(crate) fn admit_kv_request(
         &self,
         prompt_tokens: usize,
         max_new_tokens: usize,
+        n_kv_layers: usize,
+        bytes_per_cell: usize,
     ) -> std::result::Result<(), String> {
-        let cells = prompt_tokens.saturating_add(max_new_tokens);
-        let required = match self.gpu.kv.borrow().growth_required_bytes(cells) {
-            // Idle/host mode: no device KV growth to admit.
+        let cells_full = prompt_tokens.saturating_add(max_new_tokens);
+        let cells_now = admission_reserve_cells(prompt_tokens, max_new_tokens);
+        let kv = self.gpu.kv.borrow();
+        let required_full = match kv.admission_growth_bytes(
+            cells_full,
+            n_kv_layers,
+            bytes_per_cell,
+        ) {
+            // Host degrade: no device KV growth to admit.
             None => return Ok(()),
             Some(r) => r,
         };
-        if required == 0 {
+        let required_now = match kv.admission_growth_bytes(
+            cells_now,
+            n_kv_layers,
+            bytes_per_cell,
+        ) {
+            None => return Ok(()),
+            Some(r) => r,
+        };
+        drop(kv);
+        if required_full == 0 {
             return Ok(());
         }
+        debug_assert!(required_now <= required_full);
         let free = barellm_cuda::weights::free_vram().unwrap_or(0);
-        let reclaimable = self.experts.borrow().reclaimable_vram_bytes();
-        match kv_admission(free, reclaimable, required) {
+        let (held, limit, floor) = self.experts.borrow().cache_pressure_bytes();
+        match kv_admission_now(free, held, limit, floor, required_now, required_full) {
             KvAdmission::Admit => Ok(()),
             KvAdmission::EvictAndAdmit(bytes) => {
                 // `release_vram_bytes` is an `ExpertProvider` trait method
                 // (the provider overrides the default no-op); scoped import
-                // keeps the non-gpu build free of an unused import.
+                // keeps the non-gpu build free of an unused import. It both
+                // drops resident slots and lowers `vram_capacity`, so an
+                // empty cache cannot fill into the reserve for this cap.
                 use barellm_cuda::ExpertProvider;
                 let freed = self.experts.borrow_mut().release_vram_bytes(bytes);
                 eprintln!(
-                    "barellm: kv admission: evicted {freed} B of expert cache for \
-                     the projected {required} B of KV growth ({prompt_tokens} prompt \
-                     + {max_new_tokens} new tokens; free VRAM was {free} B)"
+                    "barellm: kv admission: reserved {bytes} B of expert-cache \
+                     capacity (freed {freed} B resident) for the projected \
+                     {required_now} B of KV growth through the prompt \
+                     ({prompt_tokens} prompt + 1 token); the full request is \
+                     {prompt_tokens} prompt + {max_new_tokens} new tokens \
+                     ({required_full} B) and later doublings reclaim as tokens \
+                     land; free VRAM was {free} B, cache held {held} B / limit \
+                     {limit} B"
                 );
                 Ok(())
             }
             KvAdmission::Deny { need, available } => Err(format!(
                 "KV admission: {prompt_tokens} prompt + {max_new_tokens} new tokens \
-                 need ~{required} B of KV growth ({need} B with headroom) but only \
-                 {available} B are available (free {free} B + reclaimable expert \
-                 cache {reclaimable} B) — shorten the prompt or free GPU memory"
+                 need ~{required_full} B of KV growth ({need} B with headroom) but only \
+                 {available} B are available (free {free} B, expert cache held \
+                 {held} B of limit {limit} B, floor {floor} B) — shorten the \
+                 prompt or free GPU memory"
             )),
         }
     }
@@ -1102,16 +1433,16 @@ impl GpuCtx {
             .filter(|v| !v.is_empty() && *v != "auto");
         let (blocks, source) = match arm {
             TrunkArm::Preload => {
-                crate::status_log::status(&format!(
-                    "barellm gpu: preloading {} trunk blocks (streaming shape — no routed experts)…",
-                    model.config.trunk_layers
-                ));
-                let t0 = std::time::Instant::now();
-                let pre = crate::barellm_loader::PreloadedBlocks::preload_all(model)?;
-                crate::status_log::status(&format!(
-                    "barellm gpu: trunk preload done in {:.1}s",
-                    t0.elapsed().as_secs_f64()
-                ));
+                let n = model.config.trunk_layers;
+                let before = model.io_trunk_bytes();
+                let mut meter = LoadMeter::start("trunk", n, "blocks");
+                let pre = crate::barellm_loader::PreloadedBlocks::preload_with_progress(
+                    model,
+                    &mut |done, _total, bytes| {
+                        meter.redraw(done, bytes.saturating_sub(before));
+                    },
+                )?;
+                meter.finish();
                 let source = match explicit {
                     Some(k) => format!("knob '{k}' forces preload"),
                     None => format!("plan trunk={}", plan_out.trunk),
@@ -1180,15 +1511,14 @@ impl GpuCtx {
         // knob/plan derivation as the trunk-source arm above.
         gpu.want_vram = want_vram;
 
-        // Resident trunk + top weights. Routed experts stay on the VRAM
-        // LRU: the plan's slot cap is smaller than the full table, and
-        // which experts a prompt needs is only known once it is routed.
+        // Resident trunk + top weights. The plan's expert cap is filled
+        // from the RAM tier after that tier is loaded (below) — a prompt's
+        // routed set is not known yet, so the fill is the bid-major prefix.
         if want_vram {
             let n = model.config.trunk_layers;
-            crate::status_log::status(&format!(
-                "barellm gpu: uploading resident weights to VRAM (top + {n} trunk blocks)…"
-            ));
-            let t0 = std::time::Instant::now();
+            let total_bytes =
+                barellm_core::model::budget::resident_vram_bytes(&model.config, &model.top);
+            let mut meter = LoadMeter::start("vram", n, "blocks");
             let mut weights = gpu.weights.borrow_mut();
             weights.sync_model(&model.config, &model.top, true);
             let mut resident = weights.top().is_some();
@@ -1200,15 +1530,13 @@ impl GpuCtx {
                         resident = false;
                         break;
                     }
+                    let bytes = total_bytes.saturating_mul((bid + 1) as u64) / (n.max(1) as u64);
+                    meter.redraw(bid + 1, bytes);
                 }
             }
             drop(weights);
-            if resident {
-                crate::status_log::status(&format!(
-                    "barellm gpu: resident weights in VRAM in {:.1}s",
-                    t0.elapsed().as_secs_f64()
-                ));
-            } else {
+            meter.finish();
+            if !resident {
                 crate::status_log::status(
                     "barellm gpu: resident upload fell back to per-token uploads",
                 );
@@ -1232,30 +1560,28 @@ impl GpuCtx {
         // decode-phase discipline — gen's post-construction expert
         // snapshot excludes them from the decode delta).
         let tier = if ram_tier > 0 {
-            crate::status_log::status(&format!(
-                "barellm gpu: loading expert RAM tier ({ram_tier} slots)…"
-            ));
-            let t0 = std::time::Instant::now();
-            let t = barellm_cuda::RamExpertTier::load(
+            let nlayers = model.config.trunk_layers;
+            let mut meter = LoadMeter::start("ram", nlayers, "layers");
+            let t = barellm_cuda::RamExpertTier::load_with_progress(
                 &mut expert_file,
                 &tensor_info,
                 &model.config,
                 expert_ffn,
                 ram_tier,
+                &mut |done, total, bytes| {
+                    meter.set_total(total);
+                    meter.redraw(done, bytes);
+                },
             )
             .map_err(|e| format!("expert RAM tier load failed: {e}"))?;
-            crate::status_log::status(&format!(
-                "barellm gpu: expert RAM tier loaded: {:.1} GiB in {:.1}s",
-                t.bytes_read() as f64 / (1u64 << 30) as f64,
-                t0.elapsed().as_secs_f64()
-            ));
+            meter.finish();
             Some(t)
         } else {
             crate::status_log::status("barellm gpu: expert RAM tier disabled (plan sized 0 slots)");
             None
         };
 
-        let experts = barellm_cuda::BarellmExpertProvider::new(
+        let mut experts = barellm_cuda::BarellmExpertProvider::new(
             expert_file,
             tensor_info,
             model.config.clone(),
@@ -1263,9 +1589,24 @@ impl GpuCtx {
             expert_ffn,
             tier,
         );
-        crate::status_log::status(&format!(
-            "barellm gpu: expert VRAM cache fills when a request routes experts ({vram_experts} slots)"
-        ));
+        // Plan cap, from the RAM tier just loaded. Not the full 10240:
+        // `budget::plan` already sized `vram_experts`. Experts past the
+        // prefix stay cold and fill the LRU when a request routes them.
+        let fill = experts.planned_vram_fill();
+        if fill > 0 {
+            let mut meter = LoadMeter::start("experts", fill, "slots");
+            experts
+                .preload_planned(&mut |done, total, bytes| {
+                    meter.set_total(total);
+                    meter.redraw(done, bytes);
+                })
+                .map_err(|e| format!("expert VRAM fill failed: {e}"))?;
+            meter.finish();
+        } else if vram_experts == 0 {
+            crate::status_log::status(
+                "barellm gpu: expert VRAM cache disabled (plan sized 0 slots)",
+            );
+        }
 
         Ok(Self {
             gpu,
@@ -1469,7 +1810,17 @@ impl Engine {
             let room =
                 generation_room(prompt_ids.len(), req.max_tokens, self.context_tokens)
                     .unwrap_or(0);
-            if let Err(msg) = gpu.admit_kv_request(prompt_ids.len(), room) {
+            let cfg = &self.model.config;
+            let n_kv = (0..cfg.trunk_layers)
+                .filter(|&i| cfg.layer_is_full_attention(i))
+                .count();
+            let bytes_per_cell = cfg
+                .n_head_kv
+                .saturating_mul(cfg.key_length)
+                .saturating_mul(std::mem::size_of::<f32>())
+                .saturating_mul(2);
+            if let Err(msg) = gpu.admit_kv_request(prompt_ids.len(), room, n_kv, bytes_per_cell)
+            {
                 return Err(ApiError::Decode(msg));
             }
         }
@@ -1518,6 +1869,11 @@ impl Engine {
         let ple_rows = model
             .ple_rows()
             .map_err(|e| ApiError::Decode(format!("PLE rows failed: {e}")))?;
+        // HTTP surfaces stop at the chat-template end even when the client
+        // sends an empty stop list (OpenCode's max_tokens is the window, so
+        // a missing `<|im_end|>` stop keeps generating the next turn).
+        // `barellm gen` does not come through here.
+        let stops = with_chat_end_stops(&req.stop);
 
         // todo #64: IO attribution — snapshot the shared counters BEFORE
         // the decode; the end-of-decode summary prints per-decode DELTAS
@@ -1667,7 +2023,7 @@ impl Engine {
                 self.context_tokens,
                 req.temperature,
                 req.seed,
-                &req.stop,
+                &stops,
                 emit,
                 prefix_len,
                 checkpoint_pos,
@@ -1761,7 +2117,7 @@ impl Engine {
             self.context_tokens,
             req.temperature,
             req.seed,
-            &req.stop,
+            &stops,
             emit,
         );
         if outcome.is_ok() {
@@ -1913,6 +2269,43 @@ mod tests {
     fn stop_hit_empty_candidate_is_skipped() {
         // An empty stop string would match at 0 of everything — skipped.
         assert_eq!(stop_hit("abc", &["".to_string()]), None);
+    }
+
+    #[test]
+    fn chat_end_stop_keeps_only_the_greeting() {
+        // The harness ran on past the answer (`<|im_end|>`, a new user
+        // turn, then a counting loop) because max_tokens is the window
+        // and the client stop list was empty.
+        let raw = "Hi!<|im_end|>\n<|im_start|>user\n1000000";
+        let stops = with_chat_end_stops(&[]);
+        let pos = stop_hit(raw, &stops).expect("im_end ends the turn");
+        assert_eq!(&raw[..pos], "Hi!");
+        assert!(stops.iter().any(|s| s == "<|endoftext|>"));
+
+        let raw = "pong<|endoftext|>more";
+        let pos = stop_hit(raw, &with_chat_end_stops(&[])).expect("eos");
+        assert_eq!(&raw[..pos], "pong");
+
+        // A marker the client already sent is not duplicated.
+        let stops = with_chat_end_stops(&["<|im_end|>".to_string()]);
+        assert_eq!(
+            stops.iter().filter(|s| s.as_str() == "<|im_end|>").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn load_meter_line_stays_off_the_decode_parser() {
+        let line = load_meter_line("experts", 64, 4694, "slots", 0.11, 1.2);
+        assert!(line.starts_with("experts |"), "{line}");
+        assert!(line.contains("64/4694 slots (0.11 GiB, 1.2s)"), "{line}");
+        assert!(!line.contains("[progress]"), "{line}");
+        assert!(!line.contains("tokens"), "{line}");
+        let filled = line.chars().filter(|&c| c == '█').count();
+        assert_eq!(filled, 0, "64/4694 is under one cell: {line}");
+        let full = load_meter_line("trunk", 40, 40, "blocks", 1.5, 3.0);
+        assert_eq!(full.chars().filter(|&c| c == '█').count(), METER_WIDTH);
+        assert!(!full.contains("[progress]"), "{full}");
     }
 
     // -- finish_reason (pinned matrix) ----------------------------------------
@@ -2221,6 +2614,30 @@ mod tests {
         assert_eq!(
             progress_line(1, 256, 12.3, 0.081),
             "[progress] 1/256 tokens (12.30 tok/s, 0.081s elapsed)"
+        );
+    }
+
+    #[test]
+    fn progress_meter_keeps_decode_parseable_and_prefill_separate() {
+        let decode = progress_meter_line("decode", 32, 64, 45.806, 0.698, true);
+        assert!(decode.starts_with("decode  |"), "{decode}");
+        assert!(
+            decode.contains("[progress] 32/64 tokens (45.81 tok/s, 0.698s elapsed)"),
+            "{decode}"
+        );
+        let filled = decode.chars().filter(|&c| c == '█').count();
+        let empty = decode.chars().filter(|&c| c == '░').count();
+        assert_eq!((filled, empty), (12, 12), "{decode}");
+
+        let prefill = progress_meter_line("prefill", 128, 11015, 300.0, 0.427, false);
+        assert!(prefill.starts_with("prefill |"), "{prefill}");
+        assert!(
+            prefill.contains("128/11015 tokens (300.00 tok/s, 0.427s elapsed)"),
+            "{prefill}"
+        );
+        assert!(
+            !prefill.contains("[progress]"),
+            "prefill must not enter the decode parser: {prefill}"
         );
     }
 
@@ -2709,59 +3126,135 @@ mod tests {
 
     // -- KV admission (serve OOM fix, plan §9 F1/F2) ---------------------------
 
-    /// Plenty of free VRAM (or free + reclaimable covering required + the
-    /// half-of-required headroom) admits without eviction; zero growth is
-    /// always admissible.
+    /// A cache that is already full: held == limit, floor 0, so the
+    /// shrinkable bytes are exactly the resident cache.
+    fn full_cache(free: usize, held: usize, required: usize) -> KvAdmission {
+        kv_admission(free, held, held, 0, required)
+    }
+
+    /// Free VRAM still covers the schedule after the cache fills: admit.
+    /// Zero growth is always admissible.
     #[test]
-    fn kv_admission_admits_when_room_covers_need_with_margin() {
+    fn kv_admission_admits_when_free_covers_need_with_margin() {
         let req = 696_254_464;
         assert!(matches!(
-            kv_admission(2_000_000_000, 0, req),
+            full_cache(2_000_000_000, 0, req),
             KvAdmission::Admit
         ));
-        // Boundary: free + reclaimable == required + required/2 exactly.
+        // Empty cache whose limit cannot eat the free margin.
         assert!(matches!(
-            kv_admission(req, req / 2, req),
+            kv_admission(10_000_000_000, 0, 3_800_000_000, 14_000_000, req),
             KvAdmission::Admit
         ));
         assert!(matches!(
-            kv_admission(0, 0, 0),
+            kv_admission(0, 0, 0, 0, 0),
             KvAdmission::Admit
         ));
     }
 
-    /// Short on free VRAM but the expert cache can pay: evict exactly the
-    /// shortfall up front (F2) instead of racing per-step reclaims.
+    /// Shrink the cache so the bytes are free before chunk 0. A packed
+    /// card and a fresh card (empty cache that will fill the GPU during
+    /// prefill) both reserve the shortfall.
     #[test]
     fn kv_admission_evicts_up_front_when_reclaim_can_cover() {
         let req = 696_254_464;
         let need = req + req / 2;
-        // The 12k-prompt case: 94.5 MiB free, a fat expert cache.
-        match kv_admission(94_561_600, 800_000_000, req) {
+        // free == required, cache holds the headroom and is full.
+        match full_cache(req, req / 2, req) {
+            KvAdmission::EvictAndAdmit(bytes) => assert_eq!(bytes, req / 2),
+            other => panic!("expected EvictAndAdmit, got {other:?}"),
+        }
+        // Observed serve failure: ~106 MiB free, multi-GB full cache.
+        let free = 111_804_416usize;
+        match full_cache(free, 3_000_000_000, req) {
+            KvAdmission::EvictAndAdmit(bytes) => assert_eq!(bytes, need - free),
+            other => panic!("expected EvictAndAdmit, got {other:?}"),
+        }
+        // Fresh serve: 4 GiB free, cache empty, limit 3.8 GiB. Prefill
+        // would fill that limit before KV grows. Reserve the gap.
+        let free = 4_000_000_000usize;
+        let limit = 3_800_000_000usize;
+        let floor = 14_000_000usize;
+        match kv_admission(free, 0, limit, floor, req) {
             KvAdmission::EvictAndAdmit(bytes) => {
-                assert_eq!(bytes, need - (94_561_600 + 800_000_000));
+                let projected = free - limit;
+                assert_eq!(bytes, need - projected);
             }
             other => panic!("expected EvictAndAdmit, got {other:?}"),
         }
     }
 
-    /// Nothing reclaimable (expert cache at its `top_k` floor), or evicting
-    /// it all still falls short: deny with the numbers for the 500 body.
+    /// Nothing left above the floor, or shrinking it all still falls short:
+    /// deny with the numbers for the 500 body.
     #[test]
     fn kv_admission_denies_when_reclaim_cannot_cover() {
         let req = 696_254_464;
+        let need = req + req / 2;
         assert!(matches!(
-            kv_admission(94_561_600, 0, req),
+            full_cache(94_561_600, 0, req),
             KvAdmission::Deny { .. }
         ));
-        match kv_admission(0, 100, 1000) {
+        // 94.5 MiB free + 800 MiB full cache is still short of need.
+        match full_cache(94_561_600, 800_000_000, req) {
             KvAdmission::Deny {
-                need, available
+                need: n,
+                available,
             } => {
+                assert_eq!(n, need);
+                assert_eq!(available, 94_561_600 + 800_000_000);
+            }
+            other => panic!("expected Deny, got {other:?}"),
+        }
+        match full_cache(0, 100, 1000) {
+            KvAdmission::Deny { need, available } => {
                 assert_eq!(need, 1500);
                 assert_eq!(available, 100);
             }
             other => panic!("expected Deny, got {other:?}"),
         }
+    }
+
+    /// A harness `max_tokens` of 32768 must not be the schedule that is
+    /// freed before chunk 0. The 00:10:46 serve line reserved 3,908,698,112 B
+    /// for a 12,268 + 32,768 request (cap 65,536, peak 2,952,790,016 B) and
+    /// left ~4 GiB of experts. The prompt's own cap is 16,384: peak
+    /// `(10 + 1) × 16384 × 4096` = 738,197,504 B.
+    #[test]
+    fn kv_admission_reserves_the_prompt_cap_not_max_tokens() {
+        assert_eq!(admission_reserve_cells(12_268, 32_768), 12_269);
+        assert_eq!(admission_reserve_cells(16_384, 32_768), 16_385);
+        assert_eq!(admission_reserve_cells(12_268, 0), 12_268);
+        assert_eq!(admission_reserve_cells(usize::MAX, 1), usize::MAX);
+
+        let free = 520_486_912usize;
+        let held = 8_261_720_796usize;
+        let required_full = 2_952_790_016usize;
+        let required_now = 738_197_504usize;
+        let far = match full_cache(free, held, required_full) {
+            KvAdmission::EvictAndAdmit(bytes) => bytes,
+            other => panic!("expected the full schedule to evict, got {other:?}"),
+        };
+        assert_eq!(far, 3_908_698_112);
+        match kv_admission_now(free, held, held, 0, required_now, required_full) {
+            KvAdmission::EvictAndAdmit(near) => {
+                let need = required_now + required_now / 2;
+                assert_eq!(near, need - free);
+                assert_eq!(near, 586_809_344);
+                assert!(near < far / 4);
+            }
+            other => panic!("expected the prompt schedule to evict less, got {other:?}"),
+        }
+        // The prompt cap already fits in free VRAM: keep the whole cache,
+        // even though the 32k schedule would have shrunk it.
+        assert!(matches!(
+            kv_admission_now(2_000_000_000, held, held, 0, required_now, required_full),
+            KvAdmission::Admit
+        ));
+        // A schedule the floor cannot pay is still a deny, from the full
+        // request, before any tokens are streamed.
+        assert!(matches!(
+            kv_admission_now(94_561_600, 0, 0, 0, required_now, required_full),
+            KvAdmission::Deny { .. }
+        ));
     }
 }

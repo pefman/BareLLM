@@ -1273,13 +1273,25 @@ impl PreloadedBlocks {
     /// Read every trunk block once (streaming shape — no routed experts,
     /// matching what the disk arm and today's closures serve).
     pub fn preload_all(model: &Arc<BarellmLoadedModel>) -> std::result::Result<Self, String> {
-        let mut blocks = Vec::with_capacity(model.config.trunk_layers);
-        for bid in 0..model.config.trunk_layers {
+        Self::preload_with_progress(model, &mut |_, _, _| {})
+    }
+
+    /// [`Self::preload_all`] plus a callback after each block:
+    /// `(done, total, io_trunk_bytes)`. `io_trunk_bytes` is the model's
+    /// cumulative trunk counter, not a delta.
+    pub fn preload_with_progress(
+        model: &Arc<BarellmLoadedModel>,
+        on_block: &mut dyn FnMut(usize, usize, u64),
+    ) -> std::result::Result<Self, String> {
+        let n = model.config.trunk_layers;
+        let mut blocks = Vec::with_capacity(n);
+        for bid in 0..n {
             blocks.push(Arc::new(
                 model
                     .load_block_streaming(bid)
                     .map_err(|e| format!("block {bid} load failed: {e}"))?,
             ));
+            on_block(bid + 1, n, model.io_trunk_bytes());
         }
         Ok(Self { blocks })
     }

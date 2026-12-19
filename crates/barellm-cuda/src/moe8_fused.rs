@@ -353,6 +353,63 @@ mod tests {
         }
     }
 
+    /// The VRAM decode entry (`moe_forward_gpu_dev_into`) must take the moe8
+    /// path for 8 packed experts. `moe_forward_gpu_dev` stays on the old
+    /// kernels and is the reference.
+    #[test]
+    fn moe_forward_gpu_dev_into_matches_moe_forward_gpu_dev() {
+        if Cuda::init().is_err() { return; }
+        let ctx = ExecCtx::new().unwrap();
+        let moe_k = MoeKernels::new(ARCH_BLACKWELL_5080, 256).unwrap();
+
+        let (n_embd, n_ff) = (256usize, 128usize);
+        let gu_bytes = n_ff * (n_embd / 64) * 36;
+        let dn_bytes = n_embd * (n_ff / 64) * 36;
+        let mut g_bufs = Vec::new();
+        let mut u_bufs = Vec::new();
+        let mut d_bufs = Vec::new();
+        let mut dev_ex: Vec<Option<ExpertDev>> = Vec::new();
+        let mut weights = [0.0f32; 8];
+
+        for e in 0..8 {
+            let mk = |len: usize, seed: usize| -> DeviceBuf<u8> {
+                let v: Vec<u8> = (0..len).map(|i| if i % 36 < 4 { 0x38 } else { ((i * 29 + seed * 17 + 3) & 0xFF) as u8 }).collect();
+                let b = DeviceBuf::new(len).unwrap();
+                b.upload(&v).unwrap();
+                b
+            };
+            let gb = mk(gu_bytes, e * 3 + 1);
+            let ub = mk(gu_bytes, e * 3 + 2);
+            let db = mk(dn_bytes, e * 3 + 3);
+            weights[e] = 0.05 + (e as f32) * 0.02;
+            dev_ex.push(Some(ExpertDev::Packed {
+                gate: gb.as_ptr(), up: ub.as_ptr(), down: db.as_ptr(), n_ff, n_embd,
+            }));
+            g_bufs.push(gb); u_bufs.push(ub); d_bufs.push(db);
+        }
+
+        let x: Vec<f32> = (0..n_embd).map(|i| (((i * 13 + 7) % 23) as f32 - 11.0) * 0.05).collect();
+        let dx = DeviceBuf::new(n_embd).unwrap();
+        dx.upload(&x).unwrap();
+        let dout: DeviceBuf<f32> = DeviceBuf::new(n_embd).unwrap();
+        let ids: Vec<usize> = (0..8).collect();
+
+        let hold = crate::moe_forward::moe_forward_gpu_dev_into(
+            &moe_k, &[], &dev_ex, &ids, &weights, &ctx, Some((dx.as_ptr(), n_embd)), dout.as_ptr(),
+        ).unwrap();
+        drop(hold);
+        let mut got = vec![0.0f32; n_embd];
+        ctx.d2h_sync_ptr(dout.as_ptr(), n_embd * 4, &mut got).unwrap();
+
+        let expected = crate::moe_forward::moe_forward_gpu_dev(
+            &moe_k, &[], &dev_ex, &ids, &weights, &ctx, Some((dx.as_ptr(), n_embd)),
+        ).unwrap();
+        for i in 0..n_embd {
+            let err = (got[i] - expected[i]).abs();
+            assert!(err < 1e-3, "dev_into mismatch at {i}: got={} ref={} err={err}", got[i], expected[i]);
+        }
+    }
+
     #[test]
     #[ignore = "566 MB VRAM bandwidth microbenchmark; run with -- --ignored --nocapture"]
     fn bench_moe8_bandwidth() {

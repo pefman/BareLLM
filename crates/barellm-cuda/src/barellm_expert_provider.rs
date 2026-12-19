@@ -90,6 +90,35 @@ pub struct RamExpertTier {
     dev_ptrs: Vec<Option<CUdeviceptr>>,
 }
 
+fn pin_tier_blob(blob: &mut Vec<u8>, flags: u32) -> Option<CUdeviceptr> {
+    if blob.is_empty() {
+        return None;
+    }
+    let rc = unsafe {
+        crate::sys::cudaHostRegister(
+            blob.as_mut_ptr() as *mut std::ffi::c_void,
+            blob.len(),
+            flags,
+        )
+    };
+    if rc != crate::sys::CUDA_SUCCESS {
+        return None;
+    }
+    let mut dptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    let rc2 = unsafe {
+        crate::sys::cudaHostGetDevicePointer(
+            &mut dptr,
+            blob.as_mut_ptr() as *mut std::ffi::c_void,
+            0,
+        )
+    };
+    if rc2 == crate::sys::CUDA_SUCCESS && !dptr.is_null() {
+        Some(dptr as CUdeviceptr)
+    } else {
+        None
+    }
+}
+
 impl RamExpertTier {
     /// Load the tier: `slots` experts (bid-major prefix) across
     /// `cfg.trunk_layers` blocks, read as per-tensor concatenated NVFP4
@@ -104,6 +133,19 @@ impl RamExpertTier {
         expert_ffn: usize,
         slots: usize,
     ) -> Result<RamExpertTier> {
+        Self::load_with_progress(file, tensor_info, cfg, expert_ffn, slots, &mut |_, _, _| {})
+    }
+
+    /// [`Self::load`] plus a callback after each trunk layer (read and
+    /// pin): `(layers_done, trunk_layers, bytes_read)`.
+    pub fn load_with_progress(
+        file: &mut File,
+        tensor_info: &HashMap<String, u64>,
+        cfg: &ModelConfig,
+        expert_ffn: usize,
+        slots: usize,
+        on_progress: &mut dyn FnMut(usize, usize, u64),
+    ) -> Result<RamExpertTier> {
         let n_experts = cfg.n_experts;
         let n_embd = cfg.n_embd;
         let trunk_layers = cfg.trunk_layers;
@@ -113,54 +155,40 @@ impl RamExpertTier {
         let per_expert_bytes = (per_expert_elems / 64) * 36;
 
         let mut blobs: Vec<Vec<u8>> = vec![Vec::new(); trunk_layers * N_PROJ];
+        let mut dev_ptrs: Vec<Option<CUdeviceptr>> = vec![None; trunk_layers * N_PROJ];
         let mut bytes_read: u64 = 0;
+        // Page-lock each blob as it lands so the progress row covers the
+        // pin, not only the read. Same flags as the old second pass.
+        let want_pin =
+            std::env::var_os("BARELLM_NO_PIN_TIER").is_none() && crate::device::Cuda::init().is_ok();
+        let flags = crate::sys::CUDA_HOST_REGISTER_PORTABLE | crate::sys::CUDA_HOST_REGISTER_MAPPED;
         for bid in 0..trunk_layers {
             let resident = slots.saturating_sub(bid * n_experts).min(n_experts);
-            if resident == 0 {
-                continue; // past the prefix — no reads, empty blob
-            }
-            let blob_len = resident * per_expert_bytes;
-            for (name, proj) in [("gate", PROJ_GATE), ("up", PROJ_UP), ("down", PROJ_DOWN)] {
-                let key = format!("blk.{bid}.ffn_{name}_exps.weight");
-                let base = *tensor_info.get(&key).ok_or_else(|| {
-                    DecodeError::Other(format!("tensor {key} not found in metadata"))
-                })?;
-                // One sequential read per tensor: the resident prefix's
-                // concatenated per-expert blobs.
-                let mut blob = vec![0u8; blob_len];
-                file.seek(SeekFrom::Start(base)).map_err(|e| {
-                    DecodeError::Other(format!("tier seek {key}: {e}"))
-                })?;
-                file.read_exact(&mut blob).map_err(|e| {
-                    DecodeError::Other(format!("tier read {key}: {e}"))
-                })?;
-                blobs[bid * N_PROJ + proj] = blob;
-                bytes_read += blob_len as u64;
-            }
-        }
-
-        // Register non-empty blobs with CUDA as page-locked + device-mapped
-        // memory so H2D is a direct zero-memcpy PCIe DMA and GPU kernels can
-        // read cold prefill experts directly over PCIe (Stage 7a).
-        let mut dev_ptrs: Vec<Option<CUdeviceptr>> = vec![None; blobs.len()];
-        let want_pin = std::env::var_os("BARELLM_NO_PIN_TIER").is_none();
-        if want_pin && crate::device::Cuda::init().is_ok() {
-            let flags = crate::sys::CUDA_HOST_REGISTER_PORTABLE | crate::sys::CUDA_HOST_REGISTER_MAPPED;
-            for (i, blob) in blobs.iter_mut().enumerate() {
-                if blob.is_empty() { continue; }
-                let rc = unsafe {
-                    crate::sys::cudaHostRegister(blob.as_mut_ptr() as *mut std::ffi::c_void, blob.len(), flags)
-                };
-                if rc == crate::sys::CUDA_SUCCESS {
-                    let mut dptr: *mut std::ffi::c_void = std::ptr::null_mut();
-                    let rc2 = unsafe {
-                        crate::sys::cudaHostGetDevicePointer(&mut dptr, blob.as_mut_ptr() as *mut std::ffi::c_void, 0)
-                    };
-                    if rc2 == crate::sys::CUDA_SUCCESS && !dptr.is_null() {
-                        dev_ptrs[i] = Some(dptr as CUdeviceptr);
+            if resident > 0 {
+                let blob_len = resident * per_expert_bytes;
+                for (name, proj) in [("gate", PROJ_GATE), ("up", PROJ_UP), ("down", PROJ_DOWN)] {
+                    let key = format!("blk.{bid}.ffn_{name}_exps.weight");
+                    let base = *tensor_info.get(&key).ok_or_else(|| {
+                        DecodeError::Other(format!("tensor {key} not found in metadata"))
+                    })?;
+                    // One sequential read per tensor: the resident prefix's
+                    // concatenated per-expert blobs.
+                    let mut blob = vec![0u8; blob_len];
+                    file.seek(SeekFrom::Start(base)).map_err(|e| {
+                        DecodeError::Other(format!("tier seek {key}: {e}"))
+                    })?;
+                    file.read_exact(&mut blob).map_err(|e| {
+                        DecodeError::Other(format!("tier read {key}: {e}"))
+                    })?;
+                    let idx = bid * N_PROJ + proj;
+                    blobs[idx] = blob;
+                    bytes_read += blob_len as u64;
+                    if want_pin {
+                        dev_ptrs[idx] = pin_tier_blob(&mut blobs[idx], flags);
                     }
                 }
             }
+            on_progress(bid + 1, trunk_layers, bytes_read);
         }
 
         Ok(RamExpertTier {
@@ -174,7 +202,6 @@ impl RamExpertTier {
     }
 
     /// Tier slot capacity (plan-sized).
-    #[cfg(test)]
     pub(crate) fn slots(&self) -> usize {
         self.slots
     }
@@ -535,6 +562,24 @@ impl BarellmExpertProvider {
             .saturating_mul(self.slot_vram_bytes())
     }
 
+    /// Expert-cache pressure for KV admission, in bytes: `(held, limit, floor)`.
+    /// `held` is live cache entries plus recycled free slots (both own
+    /// DeviceBufs). `limit` is what the cache occupies at `vram_capacity`.
+    /// Startup fills that cap from the RAM tier; a later KV admission shrink
+    /// leaves the gap to refill when a request routes a miss. `floor` is
+    /// `top_k` slots, the capacity [`ExpertProvider::release_vram_bytes`]
+    /// will not go under.
+    pub fn cache_pressure_bytes(&self) -> (usize, usize, usize) {
+        let slot = self.slot_vram_bytes().max(1);
+        let floor_slots = self.cfg.top_k.max(1).min(self.vram_capacity);
+        let held_slots = self.vram_cache.len() + self.free_slots.len();
+        (
+            held_slots.saturating_mul(slot),
+            self.vram_capacity.saturating_mul(slot),
+            floor_slots.saturating_mul(slot),
+        )
+    }
+
     /// Read one expert's gate/up/down NVFP4 blobs from .barellm — VERBATIM
     /// packed bytes, no dequantization (todo #74: the VRAM cache installs
     /// what the file holds; the fused forward dequantizes in registers).
@@ -824,6 +869,83 @@ impl BarellmExpertProvider {
             "░".repeat(empty),
             pct
         )
+    }
+
+    /// How many expert slots startup will upload: the plan cap, clipped to
+    /// the RAM tier. Zero when there is no tier or the plan sized no VRAM.
+    pub fn planned_vram_fill(&self) -> usize {
+        let tier_slots = self.tier.as_ref().map(|t| t.slots()).unwrap_or(0);
+        self.vram_capacity.min(tier_slots)
+    }
+
+    /// Upload the bid-major expert prefix into the VRAM cache before the
+    /// first request. Source is the RAM tier only (no second disk read).
+    /// Stops at [`Self::planned_vram_fill`], or earlier when a confirmed
+    /// OOM clamps the cache. `on_progress` is `(done, total, nvfp4_bytes)`.
+    /// Experts outside the prefix stay cold and enter through the LRU.
+    pub fn preload_planned(
+        &mut self,
+        on_progress: &mut dyn FnMut(usize, usize, u64),
+    ) -> Result<usize> {
+        let tier_slots = self.tier.as_ref().map(|t| t.slots()).unwrap_or(0);
+        let per = {
+            let elems = self.expert_ffn * self.cfg.n_embd;
+            (elems / 64) * 36
+        };
+        let bytes_of = |n: usize| (n as u64).saturating_mul((per.saturating_mul(3)) as u64);
+        let mut target = self.vram_capacity.min(tier_slots);
+        if target == 0 {
+            on_progress(0, 0, 0);
+            return Ok(0);
+        }
+        let trunk = self.cfg.trunk_layers;
+        const BATCH: usize = 64;
+        let mut filled = 0usize;
+        for bid in 0..trunk {
+            if filled >= target || self.vram_cache.len() >= self.vram_capacity {
+                break;
+            }
+            let resident = self
+                .tier
+                .as_ref()
+                .map(|t| t.resident_eids(bid))
+                .unwrap_or(0);
+            let mut eid = 0usize;
+            while eid < resident && filled < target && self.vram_cache.len() < self.vram_capacity
+            {
+                let n = (target - filled).min(BATCH).min(resident - eid);
+                if n == 0 {
+                    break;
+                }
+                let batch: Vec<usize> = (eid..eid + n).collect();
+                eid += n;
+                if let Err(e) = self.ensure_vram(bid, &batch) {
+                    let oom = matches!(
+                        &e,
+                        DecodeError::Cuda(c) if c.code == crate::device::CUDA_ERROR_OUT_OF_MEMORY
+                    );
+                    if !oom {
+                        return Err(e);
+                    }
+                    filled = self.vram_cache.len();
+                    on_progress(filled, filled, bytes_of(filled));
+                    return Ok(filled);
+                }
+                filled += n;
+                target = self.vram_capacity.min(tier_slots);
+                if self.vram_cache.len() < filled {
+                    filled = self.vram_cache.len();
+                    on_progress(filled, target.max(filled), bytes_of(filled));
+                    return Ok(filled);
+                }
+                on_progress(filled.min(target), target, bytes_of(filled.min(target)));
+                if self.vram_cache.len() >= self.vram_capacity {
+                    return Ok(self.vram_cache.len());
+                }
+            }
+        }
+        on_progress(filled, target, bytes_of(filled));
+        Ok(filled)
     }
 
     /// Ensure the batch of experts is VRAM-resident, fetching cold misses.
@@ -1624,6 +1746,56 @@ mod tests {
             other => panic!("expected Dev, got {other:?}"),
         }
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Startup fill uploads the bid-major prefix up to the plan cap and
+    /// does not read the file again (the tier bytes are already counted).
+    #[test]
+    fn preload_planned_fills_prefix_and_stops_at_capacity() {
+        if crate::Cuda::init().is_err() {
+            eprintln!("preload_planned test skipped (no CUDA device)");
+            return;
+        }
+        let n_experts = 4usize;
+        let n_ff = 64usize;
+        let n_embd = 128usize;
+        let per_bytes = ((n_ff * n_embd) / 64) * 36;
+        let path = std::env::temp_dir().join(format!(
+            "barellm_preload_planned_{}.barellm",
+            std::process::id()
+        ));
+        let (tensor_info, _) = write_tier_file(&path, n_experts, n_ff, n_embd);
+        let tier = RamExpertTier::load(
+            &mut File::open(&path).expect("open preload file"),
+            &tensor_info,
+            &io_test_cfg(n_experts, n_embd),
+            n_ff,
+            n_experts,
+        )
+        .expect("tier");
+        let tier_bytes = tier.bytes_read();
+        let mut provider = BarellmExpertProvider::new(
+            File::open(&path).expect("open preload file (provider)"),
+            tensor_info,
+            io_test_cfg(n_experts, n_embd),
+            2,
+            n_ff,
+            Some(tier),
+        );
+        assert_eq!(provider.planned_vram_fill(), 2);
+        let mut seen = Vec::new();
+        let filled = provider
+            .preload_planned(&mut |done, total, bytes| seen.push((done, total, bytes)))
+            .expect("preload");
+        assert_eq!(filled, 2);
+        assert!(provider.vram_cache.contains_key(&(0, 0)));
+        assert!(provider.vram_cache.contains_key(&(0, 1)));
+        assert!(!provider.vram_cache.contains_key(&(0, 2)));
+        assert!(!provider.vram_cache.contains_key(&(0, 3)));
+        assert_eq!(provider.io_expert_bytes(), tier_bytes, "no second disk read");
+        let last = seen.last().copied().expect("progress");
+        assert_eq!(last, (2, 2, (2 * 3 * per_bytes) as u64));
         let _ = std::fs::remove_file(&path);
     }
 }

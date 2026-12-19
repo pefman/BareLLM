@@ -1,182 +1,154 @@
 # AGENTS.md — BareLLM working protocol
 
-Conventions and hard rules for AI agents working in this repository.
-`AGENTS.local.md` (gitignored, per-machine) may add rules and grant narrow
-exceptions; read it if present. Nothing there relaxes the rules below except
-where it says so explicitly.
+Hard-won rules for AI agents. `AGENTS.local.md` (gitignored, per-machine) may
+add rules or grant narrow exceptions; read it if present. Nothing there relaxes
+the rules below except where it says so explicitly.
+
+Setup, CLI flags, env vars and model selection live in `README.md`; the file
+format spec is `docs/specs/BARELLM_FORMAT.md`.
 
 ## Project
 
 BareLLM: from-scratch Rust inference engine for `Qwen/Qwen4-35B-A3B`
-(Qwen4Exp MoE + VLM, ~57B params / ~3.5B active) on consumer Blackwell
-(dev: RTX 5080 16 GB; target: RTX 5090 32 GB).
+(Qwen4Exp MoE + VLM, ~57B params / ~3.5B active), Blackwell `sm_120` only
+(dev: RTX 5080 16 GB; target: RTX 5090 32 GB). `barellm-core` is the pure-Rust
+CPU reference/oracle; a plain `cargo build --release` is that CPU path.
 
 Ground truth, in precedence order:
 1. `docs/qwen4exp-tensors.tsv` — read from the real shards; **wins any dispute**.
 2. `docs/qwen4exp-gguf-verified.md`, `docs/qwen4exp-tokenizer-verified.md`.
-3. `qwen4-rust-engine-plan.md` (§9 "Verified Reference Formulas") — the
-   original hypothesis, pinned as the oracle for tests.
+3. `qwen4-rust-engine-plan.md` §9 "Verified Reference Formulas" — the original
+   hypothesis, pinned as the test oracle.
 
 ## Hard rules
 
 - **Verify from real source, never from memory.** Every formula, key string,
   block layout and tensor name is read from the reference (llama.cpp C,
-  `convert_hf_to_gguf` / gguf-py) before pinning goldens. Checkout lives at
-  `~/.unsloth/llama.cpp` (sessions snapshot to `/tmp/llref/`). Ported files
-  cite reference path + line number in a header comment
-  (`crates/barellm-gguf/src/reader.rs`) — keep that convention.
+  `convert_hf_to_gguf` / gguf-py at `~/.unsloth/llama.cpp`) before pinning
+  goldens. Ported files cite reference path + line number in a header comment
+  (`crates/barellm-gguf/src/reader.rs`).
 - **Ask before any heavy run.** This box shares one 16 GB GPU with the
   assistant's own model ("basalt") and the user's Strata stack.
 
   | Safe any time | Ask first | Never |
   |---|---|---|
   | `cargo test --workspace` | `barellm gen` / `serve` / `bench` | kill/touch Strata processes (`/home/pefman/git/Strata/engine/strata`, strata-vision) |
-  | `cargo build --release` (CPU-only) | `tools/bench_decode.sh` (no `--self-test`) | run anything in `tools/vast/` (user's basalt/Vast.ai infra) |
-  | `cargo check -p barellm-cli --features gpu` | `tools/serve_test.sh` — **has no dry-run mode at all** | edit Strata or basalt config |
-  | `tools/bench_decode.sh --self-test` | `barellm convert` (see below) | add fast-math / fp-contract / reassociation rustflags |
-  | `barellm tok …`, `barellm --help`, python analysis in `tools/` | anything else that loads the model into VRAM/RAM | hand-edit generated files |
+  | `cargo build --release` (CPU-only) | `tools/bench_decode.sh` (no `--self-test`) | run anything in `tools/vast/` |
+  | `cargo check -p barellm-cli --features gpu` | `tools/serve_test.sh` — **no dry-run mode at all** | add fast-math / fp-contract / reassociation rustflags |
+  | `tools/bench_decode.sh --self-test` | `barellm convert` (multi-hour IO) | hand-edit generated files |
+  | `barellm tok …`, `barellm --help`, python scripts in `tools/` | anything else that loads the model | edit Strata or basalt config |
 
-  `gen`/`serve`/`bench` are not smoke tests: the CPU path re-reads trunk
-  blocks from disk per token (IO-bound), the GPU path loads the model. `convert`
-  is a multi-hour IO job (44 GB NVFP4 in → ~68 GB `.barellm` out) that also
-  rewrites the default model in `~/.config/barellm/config.toml` — say so and
-  get a go-ahead before starting it.
-  User verbatim: *"we cannot launch th[e] llm here before i turn off the
-  basalt im running that is powering you. so you [will] have to ask me to
-  turn that off and what testing i should do."*
-  When a run is due: (1) agree the plan — binary, inputs, expected outputs —
-  before anything launches; (2) only then run exactly that.
-  The USB-stick target machine has no basalt constraint.
+  `gen`/`serve`/`bench` are not smoke tests: CPU path re-reads trunk blocks
+  per token, GPU path loads the model. `convert` reads 44 GB NVFP4 and writes
+  a ~68 GB `.barellm`, and overwrites the default model recorded in
+  `~/.config/barellm/config.toml`. When a run is due: agree the plan (binary,
+  inputs, expected outputs) first, then run exactly that. User verbatim:
+  *"we cannot launch th[e] llm here before i turn off the basalt im running
+  that is powering you. so you [will] have to ask me to turn that off and what
+  testing i should do."* The USB-stick target machine has no basalt constraint.
 - **Deterministic first**: f32 accumulate ascending-k, RNE f16/bf16 rounding,
   strict-`<` tie scans (lower index wins). Port C references verbatim.
   `.cargo/config.toml` pins exactly one rustflag (`-C target-cpu=native`);
   FP semantics must stay bit-identical.
 - **Never hand-edit generated files.** `crates/barellm-tok/src/unicode_data.rs`
   is generated by `python3 tools/gen_unicode_tables.py` from
-  `~/.unsloth/llama.cpp/src/unicode-data.cpp`. Change the script, not the output.
+  `~/.unsloth/llama.cpp/src/unicode-data.cpp`.
 
-## Definition of done
-
-Every change, before it is called finished or committed:
-
-1. `cargo build --release` — **zero warnings** (a warning is a failure).
-2. `cargo test --workspace` — 0 failed; the count is recorded in the commit body.
-3. Any change touching the GPU path: `cargo check -p barellm-cli --features gpu`.
-4. Commit message `<crate(s)>: <summary>` with gate evidence in the body
-   (`cargo test --workspace: N passed / 0 failed`, per-crate split, warning count).
-5. Durable lesson learned? Add it here, not in a chat log.
+## Gate (definition of done)
 
 There is no CI — these commands are the whole verification story.
 
-## Commands
-
-- `cargo test --workspace` — the gate. CPU-only, safe with basalt on, needs no
-  model files. Focus: `cargo test -p <crate> <name>`.
-- `cargo build --release` — CPU-only. `gen`/`serve` then silently fall back to
-  CPU; a GPU binary needs `-p barellm-cli --features gpu` (why
-  `bench_decode.sh` / `serve_test.sh` default to `BUILD=1`).
-- `cargo check -p barellm-cli --features gpu` — compile check for GPU work;
-  on-device gated tests still fall under the ask-first rule.
-- `./install.sh` — `cargo install --path --locked --force` for every `[[bin]]`
+- `cargo test --workspace` — CPU-only, safe with basalt on, needs no model.
+  Focus: `cargo test -p <crate> <name>`.
+- `cargo build --release -p barellm-cli --features gpu` — must be **zero
+  warnings**. Plain `cargo build --release` builds a CPU-only binary and
+  `gen`/`serve` silently fall back to CPU.
+- `cargo check -p barellm-cli --features gpu` — compile check for GPU-path
+  changes; on-device gated tests still fall under ask-first.
+- `./install.sh` — `cargo install --path --locked --force` for each `[[bin]]`
   crate, adding `--features gpu` where the manifest declares it.
+- Commit: `<crate(s)>: <summary>`; body records gate evidence
+  (`cargo test --workspace: N passed / 0 failed`, per-crate split, warning
+  count). Perf-affecting commits add a `Perf:` line, a JSON in
+  `bench-results/`, and a row in `docs/BENCHMARKS.md`.
 
 ## Testing
 
-- Cross-check every quant/codec port against a small independent Python port of
-  the reference C before pinning byte-for-byte goldens.
+- Cross-check every quant/codec port against a small independent Python port
+  of the reference C before pinning byte-for-byte goldens.
 - Goldens for deterministic helpers (splitmix64, det_f32s, NVFP4 blocks, Q4_K
-  blocks) must come from actually running the code — never written by hand.
+  blocks) come from actually running the code — never written by hand.
 - Tokenizer parity: `tools/tokenizer_crosscheck.py` needs a uv venv (Python
-  3.10, `tiktoken==0.14.0`, `regex`), run from a directory holding
-  `tiktoken.model` and `tokenizer_config.json`. It writes `fixture_edge.json`
-  into the CWD; the committed copy `tok checktok` reads is
-  `crates/barellm-tok/tests/fixtures/fixture_edge.json`.
+  3.10, `tiktoken==0.14.0`, `regex`), run from a dir holding `tiktoken.model`
+  and `tokenizer_config.json`; it writes `fixture_edge.json` into the CWD. The
+  committed copy is `crates/barellm-tok/tests/fixtures/fixture_edge.json`.
 
 ## Traps that have bitten us
 
 - **GGUF tensor offsets are data-region-relative**: absolute position = header
-  `data offset` + stored offset. Wrong here = silent garbage (tested in
-  `crates/barellm-gguf`).
-- **GGUF is legacy.** `.barellm` is the inference format; `gen`/`serve`/`bench`
-  reject anything else. GGUF survives for `tok` vocab reading, inspection, and
-  the `quantize*` commands.
+  `data offset` + stored offset. Wrong here = silent garbage.
+- **GGUF is legacy.** `.barellm` is the inference format (`gen`/`serve`/`bench`
+  reject anything else); GGUF survives for `tok` vocab, inspection and
+  `quantize*`.
 - **Trunk residency is planner-driven, never a blanket preload.** The model is
-  ~120 GB BF16 (~240 GB f32) and does not fit in RAM, so decode paths take a
-  `load_block` closure and keep only what residency rules allow
-  (`crates/barellm-cli/src/barellm_loader.rs: BarellmLoadedModel`). Streaming
-  one block per token is the CPU default and the planner's `Placement::Stream`
-  fallback; `Placement::Vram`/`::Ram` become `PreloadedBlocks` within the
-  plan's floor + headroom, `::Stream` stays `DiskBlocks`. Never preload outside
-  the plan; never "simplify" streaming back into a preload.
-  `BARELLM_TRUNK_PLACEMENT` (`auto|vram|ram|stream`, default `auto`) forces an
+  ~120 GB BF16 (~240 GB f32), so decode paths take a `load_block` closure and
+  keep only what the planner allows
+  (`crates/barellm-cli/src/barellm_loader.rs`: `BarellmLoadedModel`).
+  Streaming one block per token is the CPU default and the
+  `Placement::Stream` fallback; `Placement::Vram`/`::Ram` become
+  `PreloadedBlocks` within the plan's floor + headroom, `::Stream` stays
+  `DiskBlocks`. Never preload outside the plan; never "simplify" streaming
+  into a preload. `BARELLM_TRUNK_PLACEMENT` (`auto|vram|ram|stream`) forces an
   arm for A/B measurement.
-- **Dependency discipline**: deps are few and pinned in `Cargo.lock`; builds
-  work offline once cached. Don't add deps casually.
-  `[workspace.lints.cargo] unused_dependencies = "allow"` is intentional —
-  stubs declare deps ahead of wiring. Don't "clean up" declared-but-unused deps.
+- **Dependency discipline**: deps are few and pinned in `Cargo.lock`; don't
+  add casually. `[workspace.lints.cargo] unused_dependencies = "allow"` is
+  intentional (stubs declare deps ahead of wiring) — don't "clean it up".
 
-## CLI
+## CLI & API surface
 
-`barellm <cmd> --help` is the source of truth (usage consts in
-`crates/barellm-cli/src/main.rs`; note the top-level `HELP` string is stale —
-it still says `Usage: barellm <model.gguf>`). Summary:
+- `barellm <cmd> --help` is canonical, but the top-level `HELP` string in
+  `crates/barellm-cli/src/main.rs` is stale (still says `Usage: barellm
+  <model.gguf>`, "inference loop comes in a later phase"). Subcommands:
+  `convert`, `tok`, `gen`, `bench`, `serve`, `quantize*`.
+- `serve` exposes `/v1/chat/completions` (OpenAI chat), `/v1/completions`,
+  `/v1/responses`, `/v1/messages` (Anthropic), `/v1/models`, `/health`. README
+  lists only some — apply API fixes to all three wire surfaces
+  (`api/openai_chat.rs`, `api/openai_responses.rs`, `api/anthropic.rs`).
+- `convert <input_dir> [output.barellm]` — output defaults to
+  `./models/<model-name>.barellm` and is recorded as default model in
+  `$XDG_CONFIG_HOME/barellm/config.toml` (usually `~/.config/barellm/`).
 
-- `convert <input_dir> [output.barellm]` — NVFP4 HF safetensors → `.barellm`
-  with config, PLE constants and tokenizer embedded. Output defaults to
-  `./models/<model-name>.barellm` and becomes the default model for
-  `serve`/`gen`/`bench`. Input dir must hold `model.safetensors.index.json`.
-- `tok encode|decode|vocab|checktok <model>` — vocab from `.barellm`'s embedded
-  tokenizer or a GGUF KV section (the `tok` usage lines still say `.gguf`;
-  `.barellm` works).
-- `gen [model.barellm] <prompt> [--max-tokens N] [--seed N] [--temp T]
-  [--chat] [--context N]` — CPU decode with block streaming; `--chat` renders
-  the real Qwen4 template (single-shot).
-- `bench [model.barellm] [--output P] [--label L] [--context N] | --compare A B`
-  — records JSON; results land in `bench-results/` and `docs/BENCHMARKS.md`.
-- `serve [model.barellm] [--host H] [--port P] [--model ID] [--context N]` —
-  `/v1/chat/completions`, `/v1/completions`, `/v1/responses`,
-  `/v1/messages` (Anthropic), `/v1/models`, `/health`; SSE streaming, tool
-  calls, `reasoning_content`.
-- `quantize` / `quantize-trunk` — GGUF-era re-quantization (legacy).
+## Layout
 
-## Lessons (from the pi/OpenCode era)
+Entrypoint `crates/barellm-cli/src/main.rs`; HTTP in `server.rs` + `api/`;
+residency in `barellm_loader.rs`; reference ops/graphs/planner in
+`barellm-core`; GPU kernels/decode in `barellm-cuda`; `.barellm` writer/reader
+in `barellm-container`; GGUF legacy reader in `barellm-gguf`. Full map: README
+§Project layout.
+
+## Lessons (pi/OpenCode era)
 
 - A spec-following local model implements faithfully but does not catch a bad
   design — design quality lives in the spec you write.
 - Specs must forbid CUDA driver calls (`cudaMemGetInfo`, …), syncs and
-  allocations in hot paths (per-token, per-miss, per-slot), and must name
-  existing structures (e.g. `lru_heap`) instead of allowing linear scans.
-- Fix root causes (planner accounting), not runtime patches.
-- Never clear CUDA's sticky error broadly; clear one specific code at one
-  explicit recovery site.
-- Use only standard API enum values, and apply every API fix to all three
-  wire surfaces (openai_chat, openai_responses, anthropic).
-- No magic constants; derive sizes and floors from model config and measured
-  hardware.
+  allocations in hot paths (per-token, per-miss, per-slot), and name existing
+  structures (e.g. `lru_heap`) instead of allowing linear scans.
+- Fix root causes (planner accounting), not runtime patches. Never clear
+  CUDA's sticky error broadly; clear one specific code at one explicit site.
+- Use only standard API enum values; apply API fixes to all wire surfaces.
+- No magic constants; derive sizes/floors from model config + measured hardware.
 - Review the FULL diff line by line before merging; every benchmark regression
   is explained and fixed or explicitly accepted by the user; verify each new
   test actually exercises the claimed behavior.
-
-## Layout
-
-`crates/` — one crate per concern: `core` (dtype, tensors, deterministic ops,
-model config, decode graph, quant codecs), `cuda` (device/exec, NVRTC kernels,
-GPU decode, fused MoE, expert tiers, device KV), `container` (`.barellm`
-format), `loader` (format-agnostic weights), `gguf` (legacy reader + loaders),
-`tok` (BPE), `hf` (HF helpers), `testkit` (fixtures), `cli` (`barellm` binary,
-chat template, `api/` wire surfaces, `bench`).
-`docs/` verified ground truth + `specs/BARELLM_FORMAT.md` + `known-issues.md`.
-`tools/` bench/serve rigs (both launch real runs — see table), generators,
-cross-check scripts, `vast/` (never run).
-`bench-results/` recorded bench JSON. `logs/` local run logs (gitignored).
 
 ## Machine notes (dev box)
 
 - x86_64, user `pefman`, 28 cores, 64 GB RAM (much in use while basalt/Strata
   run). Hostname is `omarchy-4090` — ignore it, the GPU is an RTX 5080 16 GB.
-- System Python is 3.14; use `uv` for isolated venvs (3.10 where needed).
-- All model artifacts were deleted 2026-12-18 (user-directed): the 68 GB
-  `.barellm`, the GGUF shards, the MTP export, the IQ2_XXS data. The source is
-  retained at `models/nvfp4-official/` (~44 GB, gitignored), so any
-  gen/serve/bench needs a `convert` first. Speculative decode would need the
-  MTP head re-obtained.
+- System Python is 3.14; use `uv` for isolated 3.10 venvs.
+- Local model artifacts (gitignored, not in a fresh clone):
+  `models/nvfp4-official/` (~44 GB NVFP4 safetensors) and a converted
+  `models/*.barellm` (~64–68 GB; the last `convert` is recorded in
+  `~/.config/barellm/config.toml`). If the `.barellm` is absent, rebuild with
+  `barellm convert models/nvfp4-official/` (ask first — see table).
+  Speculative decode would need the deleted MTP head re-obtained.

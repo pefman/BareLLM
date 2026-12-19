@@ -271,6 +271,34 @@ impl KvCacheManager {
         ))
     }
 
+    /// Bytes of KV growth to admit for `cells` tokens.
+    ///
+    /// Device mode uses the live slot caps ([`Self::growth_required_bytes`]).
+    /// Idle mode has not synced yet — the first prefill will — so the
+    /// schedule is projected from `n_layers` and `bytes_per_cell` with
+    /// nothing resident. Host mode is sticky degrade: no device growth,
+    /// nothing to admit (`None`).
+    pub fn admission_growth_bytes(
+        &self,
+        cells: usize,
+        n_layers: usize,
+        bytes_per_cell: usize,
+    ) -> Option<usize> {
+        if matches!(self.mode, KvMode::Host) {
+            return None;
+        }
+        if let Some(required) = self.growth_required_bytes(cells) {
+            return Some(required);
+        }
+        let final_cap = kv_final_cap(0, cells);
+        Some(kv_growth_required_bytes(
+            n_layers,
+            0,
+            final_cap,
+            bytes_per_cell,
+        ))
+    }
+
     /// Per-token entry point (before the layer's first k/v append): sync the
     /// slot set to this model's shape. Initializes on the first call, drops
     /// and re-initializes on a shape change, and is a no-op while
@@ -786,8 +814,19 @@ impl KvCacheManager {
         let row_bytes = self.row_len * F32_BYTES;
         let filled = self.slots[layer].filled;
         let bytes = filled.saturating_mul(row_bytes);
-        let new_k = DeviceBuf::new(new_cap.saturating_mul(self.row_len))?;
-        let new_v = DeviceBuf::new(new_cap.saturating_mul(self.row_len))?;
+        let elems = new_cap.saturating_mul(self.row_len);
+        let new_k = DeviceBuf::new(elems)?;
+        // `new_v` failing leaves a sticky OOM. `new_k` drops on the return
+        // below; cudaFree is a no-op while that sticky error is set, so the
+        // K buffer would leak on every retry and the next malloc gets worse.
+        // Clear only a confirmed OOM while `new_k` is still live.
+        let new_v = match DeviceBuf::new(elems) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = crate::device::clear_cuda_oom(&e);
+                return Err(e);
+            }
+        };
         // A fresh slot (cell-0 reset) has no history to copy: `filled == 0`
         // is the invariant whenever the buffers are None.
         if bytes > 0 {
@@ -907,14 +946,21 @@ impl KvCacheManager {
         // cudaMalloc OOM → reclaim → retry, LOOPING while a reclaim round
         // actually frees bytes (the expert cache pays for KV growth in
         // rounds until the allocation succeeds or it hits its `top_k`
-        // floor and returns 0). A non-OOM error (e.g. a D2D copy failure)
-        // surfaces immediately without clearing the sticky error.
+        // floor and returns 0). Each round asks for a full `alloc_need`
+        // again: subtracting bytes already reported freed collapses the
+        // next request to 0 once the accounted total reaches `alloc_need`,
+        // and `release_vram_bytes(0)` ends the loop while cudaMalloc is
+        // still failing (scattered slots do not yield one contiguous
+        // block — the 8192-cell grow reclaimed 33,620,196 of 33,554,432
+        // and stopped with ~108 MiB "free"). A non-OOM error (e.g. a D2D
+        // copy failure) surfaces immediately without clearing the sticky
+        // error.
         let mut reclaimed_total = 0usize;
         loop {
             match self.grow_layer(layer, new_cap) {
                 Ok(()) => break,
                 Err(e) if crate::device::clear_cuda_oom(&e) => {
-                    let freed = reclaim_vram(alloc_need.saturating_sub(reclaimed_total));
+                    let freed = reclaim_vram(oom_retry_request(alloc_need));
                     reclaimed_total = reclaimed_total.saturating_add(freed);
                     if !oom_retry_continues(freed) {
                         let free_after = crate::weights::free_vram().unwrap_or(0);
@@ -1137,6 +1183,14 @@ pub(crate) fn kv_growth_required_bytes(
 /// expert cache sits at its `top_k` floor and another round cannot help.
 pub(crate) fn oom_retry_continues(last_freed: usize) -> bool {
     last_freed > 0
+}
+
+/// Bytes to ask the expert cache for after a confirmed cudaMalloc OOM.
+/// Always a full `alloc_need` (at least 1): the request must not shrink
+/// by bytes previous rounds already reported, or the loop stops after one
+/// round that met the byte count on paper while the allocation still failed.
+pub(crate) fn oom_retry_request(alloc_need: usize) -> usize {
+    alloc_need.max(1)
 }
 
 #[cfg(test)]
@@ -1619,7 +1673,8 @@ mod tests {
     /// caps → the pure-geometry numbers above.
     #[test]
     fn growth_required_bytes_reflects_live_slot_state() {
-        // An idle manager never synced: admission skips (host/no slots).
+        // growth_required_bytes is None until device slots exist.
+        // admission_growth_bytes projects that idle schedule instead.
         let idle = KvCacheManager::new();
         assert_eq!(idle.growth_required_bytes(12_268), None);
 
@@ -1643,6 +1698,29 @@ mod tests {
         assert_eq!(mgr.growth_required_bytes(12_268), Some(0));
     }
 
+    /// Idle projects the full peak (nothing resident yet). Host degrade
+    /// admits nothing. A live device cap matches [`growth_required_bytes`].
+    #[test]
+    fn admission_growth_bytes_projects_idle_and_skips_host() {
+        let idle = KvCacheManager::new();
+        assert_eq!(
+            idle.admission_growth_bytes(12_268, 10, 4096),
+            Some(738_197_504)
+        );
+        let mut host = KvCacheManager::new();
+        host.mode = KvMode::Host;
+        assert_eq!(host.admission_growth_bytes(12_268, 10, 4096), None);
+
+        let mut mgr = ring_manager(10);
+        for s in mgr.slots.iter_mut() {
+            s.cap = 1024;
+        }
+        assert_eq!(
+            mgr.admission_growth_bytes(12_268, 10, 4096),
+            Some(696_254_464)
+        );
+    }
+
     /// The OOM-retry loop continues while a reclaim round actually frees
     /// bytes; 0 freed (the expert cache sits at its `top_k` floor) ends it.
     #[test]
@@ -1650,5 +1728,22 @@ mod tests {
         assert!(oom_retry_continues(1));
         assert!(oom_retry_continues(16 * 1024 * 1024));
         assert!(!oom_retry_continues(0));
+    }
+
+    /// A round that already reported `alloc_need` bytes freed must not
+    /// collapse the next request to 0. The 8192-cell grow reclaimed
+    /// 33,620,196 of 33,554,432 needed and then stopped, while cudaMalloc
+    /// was still failing (scattered expert slots, +2 MiB driver-visible).
+    #[test]
+    fn oom_retry_request_stays_a_full_block_after_accounted_reclaim() {
+        let alloc_need = 33_554_432usize;
+        let reclaimed = 33_620_196usize;
+        assert!(reclaimed >= alloc_need);
+        assert_eq!(oom_retry_request(alloc_need), alloc_need);
+        assert_ne!(
+            oom_retry_request(alloc_need),
+            alloc_need.saturating_sub(reclaimed)
+        );
+        assert_eq!(oom_retry_request(0), 1);
     }
 }

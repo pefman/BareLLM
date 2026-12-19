@@ -297,6 +297,7 @@ fn run_bench(opts: &BenchOpts) -> i32 {
             &mut state,
             prompt_ids,
             &mut *ex,
+            &mut |_, _| {},
         )
         .map_err(|e| format!("prefill failed: {e}"))?;
         drop(ex);

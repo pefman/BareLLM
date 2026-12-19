@@ -7,6 +7,7 @@
 //! bench parsers still see the plain text.
 
 use std::ffi::c_char;
+use std::io::Write;
 
 /// Print `msg` to stderr, one local timestamp per line.
 pub fn status(msg: &str) {
@@ -21,6 +22,20 @@ pub fn status(msg: &str) {
         // Plain copy, flushed. The terminal line keeps its color.
         barellm_core::debug_log::file_line(line);
     }
+}
+
+/// Draw `line` over the current stderr row. No newline and no debug-log
+/// append: a per-token meter must not become a new timestamped line.
+pub fn redraw(line: &str) {
+    let stamp = local_stamp();
+    let rendered = render_status_line(&stamp, line, color_enabled());
+    eprint!("\r{rendered}\x1b[K");
+    let _ = std::io::stderr().flush();
+}
+
+/// Finish the current redrawn row so the next log line starts on its own.
+pub fn end_redraw() {
+    eprintln!();
 }
 
 /// ANSI on stderr. Off when `NO_COLOR` is set, or when stderr is not a

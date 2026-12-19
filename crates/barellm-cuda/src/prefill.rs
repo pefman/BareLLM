@@ -5,8 +5,9 @@
 //!   (hc_mix, GDN projections, QSA projections, router, shared expert).
 //! - Register-resident multi-token GDN recurrence (gdn_prefill_step).
 //! - Batched Flash-Decoding QSA attention with causal + indexer selection mask.
-//! - MoE grouped by unique expert: gather tokens per expert, 8-token-tiled
-//!   NVFP4 GEMM (matmul_packed_nvfp4), scatter-add weighted outputs.
+//! - MoE grouped by unique expert: one gather, three grouped NVFP4 GEMMs,
+//!   one SwiGLU and one expert-id-ordered scatter when every expert is packed
+//!   at the same shape. Mixed shapes keep the per-expert launch loop.
 //! - Final head hc_mix + lm_head on the last token only.
 
 use std::collections::BTreeMap;
@@ -17,11 +18,11 @@ use barellm_core::model::graph::DecodeState;
 use barellm_core::model::loader::{BlockWeights, ModelConfig, PleConfig, PleRowSource, TopWeights};
 use barellm_core::ops::moe::router_topk;
 use barellm_core::ops::ple::ple_hash_rows;
-use barellm_core::ops::qsa::{build_sel_mask, indexer_scores, pool_new_keys};
+use barellm_core::ops::qsa::{build_sel_mask, pool_new_keys};
 use barellm_core::ops::rope::mrope_angles;
 
 use crate::composites::{HcMixKernels, HcMlpGpu, HcWorkspace, StreamHold, WeightSrc, gpu_hc_combine_dev, gpu_hc_mix_dev};
-use crate::cublas::PrefillKernels;
+use crate::cublas::{Nvfp4Group, PrefillKernels};
 use crate::decode::{DecodeError, DecodeGpu, ExpertProvider, MoEReady, Result, decode_token_gpu};
 use crate::device::{CudaError, DeviceBuf, ExecCtx};
 use crate::kernels::ARCH_BLACKWELL_5080;
@@ -145,6 +146,155 @@ fn gpu_hc_mix_prefill(
     Ok(())
 }
 
+/// One gather, three grouped NVFP4 GEMMs, one SwiGLU, one deterministic
+/// scatter. Every expert in `batch` is packed with the same `n_ff` / `n_embd`.
+/// Token rows are concatenated so `sum(m_e) =` the routed pairs in this batch.
+/// Scatter slots are filled in expert-id order (the batch is already sorted),
+/// which is the f32 add order of the old per-expert atomicAdd loop.
+fn prefill_moe_grouped(
+    pf: &PrefillKernels,
+    stream: crate::sys::CUDAStream,
+    batch: &[(usize, Vec<i32>, Vec<f32>)],
+    dev_experts: &[Option<ExpertDev>],
+    d_gather: &DeviceBuf<f32>,
+    d_gate_e: &DeviceBuf<f32>,
+    d_up_e: &DeviceBuf<f32>,
+    d_down_e: &DeviceBuf<f32>,
+    d_tok_idxs: &DeviceBuf<i32>,
+    d_groups: &DeviceBuf<Nvfp4Group>,
+    d_slot_rows: &DeviceBuf<i32>,
+    d_slot_w: &DeviceBuf<f32>,
+    mixed: CUdeviceptr,
+    d_block: CUdeviceptr,
+    dim: usize,
+    d_ff: usize,
+    nt: usize,
+    top_k: usize,
+    bd: u32,
+) -> Result<()> {
+    let total_rows: usize = batch.iter().map(|(_, idxs, _)| idxs.len()).sum();
+    if total_rows == 0 {
+        return Ok(());
+    }
+    let mut flat_idxs: Vec<i32> = Vec::with_capacity(total_rows);
+    let mut groups_gate: Vec<Nvfp4Group> = Vec::with_capacity(batch.len());
+    let mut groups_up: Vec<Nvfp4Group> = Vec::with_capacity(batch.len());
+    let mut groups_down: Vec<Nvfp4Group> = Vec::with_capacity(batch.len());
+    let mut slot_rows = vec![-1i32; nt * top_k];
+    let mut slot_w = vec![0.0f32; nt * top_k];
+    let mut filled = vec![0usize; nt];
+    let mut row0: usize = 0;
+    let mut max_n = 0i32;
+    for (eid, tok_idxs, tok_w) in batch {
+        let m_e = tok_idxs.len();
+        let Some(ExpertDev::Packed { gate, up, down, n_ff, n_embd }) = dev_experts[*eid] else {
+            return Err(DecodeError::Other(format!("prefill: expert {eid} not packed")));
+        };
+        if n_ff != d_ff || n_embd != dim {
+            return Err(DecodeError::Other(format!("prefill: expert {eid} shape {n_ff}x{n_embd}")));
+        }
+        flat_idxs.extend_from_slice(tok_idxs);
+        let g = |bits: CUdeviceptr| Nvfp4Group { bits: bits as u64, row0: row0 as i32, n_tok: m_e as i32 };
+        groups_gate.push(g(gate));
+        groups_up.push(g(up));
+        groups_down.push(g(down));
+        max_n = max_n.max(m_e as i32);
+        for (j, &t) in tok_idxs.iter().enumerate() {
+            let t = t as usize;
+            if t >= nt || filled[t] >= top_k {
+                return Err(DecodeError::Other(format!("prefill: token slot overflow t={t}")));
+            }
+            let s = filled[t];
+            slot_rows[t * top_k + s] = row0 as i32 + j as i32;
+            slot_w[t * top_k + s] = tok_w[j];
+            filled[t] += 1;
+        }
+        row0 += m_e;
+    }
+    let n = groups_gate.len();
+    let mut all_groups = Vec::with_capacity(n * 3);
+    all_groups.extend_from_slice(&groups_gate);
+    all_groups.extend_from_slice(&groups_up);
+    all_groups.extend_from_slice(&groups_down);
+    upload_prefix(d_tok_idxs, &flat_idxs).map_err(cuda_err)?;
+    upload_prefix(d_groups, &all_groups).map_err(cuda_err)?;
+    upload_prefix(d_slot_rows, &slot_rows).map_err(cuda_err)?;
+    upload_prefix(d_slot_w, &slot_w).map_err(cuda_err)?;
+
+    let gate_ptr = d_groups.as_ptr();
+    let up_ptr = gate_ptr + n * std::mem::size_of::<Nvfp4Group>();
+    let down_ptr = gate_ptr + 2 * n * std::mem::size_of::<Nvfp4Group>();
+
+    {
+        let total = total_rows * dim;
+        let mut asrc = mixed;
+        let mut aidx = d_tok_idxs.as_ptr();
+        let mut adst = d_gather.as_ptr();
+        let mut ad = dim as i32;
+        let mut ant = nt as i32;
+        let mut ame = total_rows as i32;
+        let args: [*mut c_void; 6] = [
+            &mut asrc as *mut CUdeviceptr as *mut _,
+            &mut aidx as *mut CUdeviceptr as *mut _,
+            &mut adst as *mut CUdeviceptr as *mut _,
+            &mut ad as *mut i32 as *mut _,
+            &mut ant as *mut i32 as *mut _,
+            &mut ame as *mut i32 as *mut _,
+        ];
+        let gx = ((total as u32) + bd - 1) / bd;
+        pf.gather_tokens.launch((gx, 1, 1), (bd, 1, 1), &args, stream).map_err(cuda_err)?;
+    }
+    pf.launch_matmul_grouped(
+        gate_ptr, d_gather.as_ptr(), d_gate_e.as_ptr(),
+        d_ff as i32, dim as i32, n as i32, max_n, total_rows as i32, stream,
+    ).map_err(cuda_err)?;
+    pf.launch_matmul_grouped(
+        up_ptr, d_gather.as_ptr(), d_up_e.as_ptr(),
+        d_ff as i32, dim as i32, n as i32, max_n, total_rows as i32, stream,
+    ).map_err(cuda_err)?;
+    {
+        let total = total_rows * d_ff;
+        let mut ag = d_gate_e.as_ptr();
+        let mut au = d_up_e.as_ptr();
+        let mut ao = d_gate_e.as_ptr();
+        let mut an = total as i32;
+        let args: [*mut c_void; 4] = [
+            &mut ag as *mut CUdeviceptr as *mut _,
+            &mut au as *mut CUdeviceptr as *mut _,
+            &mut ao as *mut CUdeviceptr as *mut _,
+            &mut an as *mut i32 as *mut _,
+        ];
+        let gx = ((total as u32) + bd - 1) / bd;
+        pf.swiglu_vec.launch((gx, 1, 1), (bd, 1, 1), &args, stream).map_err(cuda_err)?;
+    }
+    pf.launch_matmul_grouped(
+        down_ptr, d_gate_e.as_ptr(), d_down_e.as_ptr(),
+        dim as i32, d_ff as i32, n as i32, max_n, total_rows as i32, stream,
+    ).map_err(cuda_err)?;
+    {
+        let total = dim * nt;
+        let mut asrc = d_down_e.as_ptr();
+        let mut arows = d_slot_rows.as_ptr();
+        let mut aw = d_slot_w.as_ptr();
+        let mut adst = d_block;
+        let mut ad = dim as i32;
+        let mut ant = nt as i32;
+        let mut asl = top_k as i32;
+        let args: [*mut c_void; 7] = [
+            &mut asrc as *mut CUdeviceptr as *mut _,
+            &mut arows as *mut CUdeviceptr as *mut _,
+            &mut aw as *mut CUdeviceptr as *mut _,
+            &mut adst as *mut CUdeviceptr as *mut _,
+            &mut ad as *mut i32 as *mut _,
+            &mut ant as *mut i32 as *mut _,
+            &mut asl as *mut i32 as *mut _,
+        ];
+        let gx = ((total as u32) + bd - 1) / bd;
+        pf.scatter_add_token_slots.launch((gx, 1, 1), (bd, 1, 1), &args, stream).map_err(cuda_err)?;
+    }
+    Ok(())
+}
+
 /// Batched prompt prefill on GPU. Advances `state` through all `tokens` and
 /// returns the next-token logits `[vocab_size]` for the final token.
 #[allow(clippy::too_many_arguments)]
@@ -158,6 +308,7 @@ pub fn prefill_tokens_gpu<EP, F>(
     state: &mut DecodeState,
     tokens: &[u32],
     experts: &mut EP,
+    on_progress: &mut dyn FnMut(usize, usize),
 ) -> Result<Vec<f32>>
 where
     EP: ExpertProvider,
@@ -166,10 +317,16 @@ where
     if tokens.is_empty() {
         return Err(DecodeError::Other("prefill_tokens_gpu: empty prompt".into()));
     }
+    // `done` is how many prompt tokens this call has committed. The caller
+    // draws one prefill bar from these ticks (per token on the fallback
+    // path, per chunk on the batched path).
+    let n_tok = tokens.len();
+    let mut report = |done: usize| on_progress(done, n_tok);
     if tokens.len() == 1 || !gpu.want_vram || std::env::var_os("BARELLM_NO_BATCH_PREFILL").is_some() {
         let mut logits = Vec::new();
-        for &tok in tokens {
+        for (i, &tok) in tokens.iter().enumerate() {
             logits = decode_token_gpu(gpu, cfg, ple_cfg, top, &mut load_block, ple_rows, state, tok, experts)?;
+            report(i + 1);
         }
         return Ok(logits);
     }
@@ -178,8 +335,9 @@ where
     gpu.weights.borrow_mut().sync_model(cfg, top, gpu.want_vram);
     if gpu.weights.borrow().top().is_none() {
         let mut logits = Vec::new();
-        for &tok in tokens {
+        for (i, &tok) in tokens.iter().enumerate() {
             logits = decode_token_gpu(gpu, cfg, ple_cfg, top, &mut load_block, ple_rows, state, tok, experts)?;
+            report(i + 1);
         }
         return Ok(logits);
     }
@@ -223,8 +381,9 @@ where
     if !gpu.kv.borrow().device_mode() {
         drop(pf_borrow);
         let mut logits = Vec::new();
-        for &tok in tokens {
+        for (i, &tok) in tokens.iter().enumerate() {
             logits = decode_token_gpu(gpu, cfg, ple_cfg, top, &mut load_block, ple_rows, state, tok, experts)?;
+            report(i + 1);
         }
         return Ok(logits);
     }
@@ -277,15 +436,27 @@ where
     let d_q_ang: DeviceBuf<f32> = DeviceBuf::new(max_nt * q_half).map_err(cuda_err)?;
     let max_kv_total = state.position + tokens.len();
     let d_sel: DeviceBuf<f32> = DeviceBuf::new(max_nt * max_kv_total).map_err(cuda_err)?;
+    let d_kpool: DeviceBuf<f32> = DeviceBuf::new((max_kv_total * idx_dim).max(1)).map_err(cuda_err)?;
+    let d_n_pool_at: DeviceBuf<i32> = DeviceBuf::new(max_nt.max(1)).map_err(cuda_err)?;
+    let d_idx_w: DeviceBuf<f32> = DeviceBuf::new(n_idx_h.max(1)).map_err(cuda_err)?;
+    let idx_weights_host = vec![1.0f32 / (idx_dim as f32).sqrt(); n_idx_h];
+    if n_idx_h > 0 {
+        upload_prefix(&d_idx_w, &idx_weights_host).map_err(cuda_err)?;
+    }
 
-    // MoE scratch
+    // MoE scratch. Gather/gate/up/down hold every routed pair in the chunk
+    // (max_nt * top_k rows), not one expert.
+    let routed_rows = max_nt * cfg.top_k;
     let d_router: DeviceBuf<f32> = DeviceBuf::new(cfg.n_experts * max_nt).map_err(cuda_err)?;
-    let d_gather: DeviceBuf<f32> = DeviceBuf::new(max_nt * dim).map_err(cuda_err)?;
-    let d_gate_e: DeviceBuf<f32> = DeviceBuf::new(max_nt * d_ff).map_err(cuda_err)?;
-    let d_up_e: DeviceBuf<f32> = DeviceBuf::new(max_nt * d_ff).map_err(cuda_err)?;
-    let d_down_e: DeviceBuf<f32> = DeviceBuf::new(max_nt * dim).map_err(cuda_err)?;
-    let d_tok_idxs: DeviceBuf<i32> = DeviceBuf::new(max_nt * cfg.top_k).map_err(cuda_err)?;
-    let d_tok_w: DeviceBuf<f32> = DeviceBuf::new(max_nt * cfg.top_k).map_err(cuda_err)?;
+    let d_gather: DeviceBuf<f32> = DeviceBuf::new(routed_rows * dim).map_err(cuda_err)?;
+    let d_gate_e: DeviceBuf<f32> = DeviceBuf::new(routed_rows * d_ff).map_err(cuda_err)?;
+    let d_up_e: DeviceBuf<f32> = DeviceBuf::new(routed_rows * d_ff).map_err(cuda_err)?;
+    let d_down_e: DeviceBuf<f32> = DeviceBuf::new(routed_rows * dim).map_err(cuda_err)?;
+    let d_tok_idxs: DeviceBuf<i32> = DeviceBuf::new(routed_rows).map_err(cuda_err)?;
+    let d_tok_w: DeviceBuf<f32> = DeviceBuf::new(routed_rows).map_err(cuda_err)?;
+    let d_groups: DeviceBuf<Nvfp4Group> = DeviceBuf::new(EXPERT_BATCH_CAP * 3).map_err(cuda_err)?;
+    let d_slot_rows: DeviceBuf<i32> = DeviceBuf::new(routed_rows).map_err(cuda_err)?;
+    let d_slot_w: DeviceBuf<f32> = DeviceBuf::new(routed_rows).map_err(cuda_err)?;
     let d_sh_score: DeviceBuf<f32> = DeviceBuf::new(max_nt).map_err(cuda_err)?;
     let d_sh_gate: DeviceBuf<f32> = DeviceBuf::new(d_ff * max_nt).map_err(cuda_err)?;
     let d_sh_up: DeviceBuf<f32> = DeviceBuf::new(d_ff * max_nt).map_err(cuda_err)?;
@@ -297,6 +468,7 @@ where
     let (mut t_gdn, mut t_qsa, mut t_moe_ready, mut t_moe_kern, mut n_ex_calls, mut n_tok_ex) =
         (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0usize, 0usize);
     let mut last_nt = 0usize;
+    let mut done = 0usize;
     for chunk in tokens.chunks(PREFILL_CHUNK) {
         let nt = chunk.len();
         last_nt = nt;
@@ -547,18 +719,20 @@ where
                     &mut |bytes| experts.release_vram_bytes(bytes),
                 ).ok_or_else(|| DecodeError::Other("prefill: KV batch append failed".into()))?;
 
-                // Download k_raw & q_idx_rot to update host indexer pools & build causal sel_mat
+                // k_raw still comes back for the host pool append. q stays in
+                // d_q_idx_rot; scores are one device launch over each token's
+                // pool prefix, then the host builds the strict-< mask.
                 let mut k_raw_host = vec![0.0f32; idx_dim * nt];
-                let mut q_idx_host = vec![0.0f32; nt * n_idx_h * idx_dim];
                 gpu.exec.d2h_sync_ptr(d_k_raw.as_ptr(), idx_dim * nt * 4, &mut k_raw_host).map_err(cuda_err)?;
-                gpu.exec.d2h_sync_ptr(d_q_idx_rot.as_ptr(), nt * n_idx_h * idx_dim * 4, &mut q_idx_host).map_err(cuda_err)?;
 
                 let n_kv = t0 + nt;
                 let kpool = cfg.compress_ratios[bid] as usize;
                 let n_top_pool_cap = cfg.indexer_top_k / kpool;
-                let idx_weights = vec![1.0f32 / (idx_dim as f32).sqrt(); n_idx_h];
                 let mut sel_mat = vec![f32::NEG_INFINITY; nt * n_kv];
                 let mut k_raw_j = vec![0.0f32; idx_dim];
+                let mut n_pool_at = vec![0i32; nt];
+                let tail_stride = kpool - 1;
+                let mut tail_all = vec![0i32; nt * tail_stride];
                 for j in 0..nt {
                     let pos = t0 + j;
                     for d in 0..idx_dim {
@@ -579,27 +753,38 @@ where
                         }
                         state.qsa[fa_idx].n_pool += 1;
                     }
-                    let n_pool = state.qsa[fa_idx].n_pool;
-                    let mut score = vec![0.0f32; n_pool];
-                    let mask_zero = vec![0.0f32; n_pool];
-                    let q_j = &q_idx_host[j * n_idx_h * idx_dim .. (j + 1) * n_idx_h * idx_dim];
-                    if n_pool > 0 {
-                        let kpool_slice = &state.qsa[fa_idx].kpool[..n_pool * idx_dim];
-                        indexer_scores(&mut score, q_j, kpool_slice, &idx_weights, &mask_zero, idx_dim, n_idx_h);
-                    }
+                    n_pool_at[j] = state.qsa[fa_idx].n_pool as i32;
                     let n_tail = (pos + 1) % kpool;
                     let sentinel = (pos + 1) as i32;
-                    let mut tail_idxs = vec![sentinel; kpool - 1];
-                    for k in 0..(kpool - 1) {
-                        if k < n_tail { tail_idxs[k] = (pos - k) as i32; }
+                    for k in 0..tail_stride {
+                        tail_all[j * tail_stride + k] = if k < n_tail { (pos - k) as i32 } else { sentinel };
                     }
-                    let n_top_pool = std::cmp::min(n_pool, n_top_pool_cap);
+                }
+                let n_pool_final = state.qsa[fa_idx].n_pool;
+                let mut scores = vec![0.0f32; nt * n_pool_final];
+                if n_pool_final > 0 {
+                    upload_prefix(&d_kpool, &state.qsa[fa_idx].kpool[..n_pool_final * idx_dim]).map_err(cuda_err)?;
+                    upload_prefix(&d_n_pool_at, &n_pool_at).map_err(cuda_err)?;
+                    pf.launch_indexer_scores(
+                        d_q_idx_rot.as_ptr(), d_kpool.as_ptr(), d_idx_w.as_ptr(), d_n_pool_at.as_ptr(),
+                        d_sel.as_ptr(), nt as i32, n_pool_final as i32, n_idx_h as i32, idx_dim as i32, stream,
+                    ).map_err(cuda_err)?;
+                    gpu.exec.d2h_sync_ptr(d_sel.as_ptr(), scores.len() * 4, &mut scores).map_err(cuda_err)?;
+                }
+                for j in 0..nt {
+                    let pos = t0 + j;
+                    let np = n_pool_at[j] as usize;
+                    let score: &[f32] = if np == 0 {
+                        &[]
+                    } else {
+                        &scores[j * n_pool_final..j * n_pool_final + np]
+                    };
+                    let pools = &state.qsa[fa_idx].pool_idxs[..np * kpool];
+                    let tail = &tail_all[j * tail_stride..(j + 1) * tail_stride];
+                    let n_top_pool = std::cmp::min(np, n_top_pool_cap);
                     let mut sel_row = vec![0.0f32; pos + 1];
-                    build_sel_mask(
-                        &mut sel_row, &score, &state.qsa[fa_idx].pool_idxs, &tail_idxs,
-                        n_top_pool, kpool, pos + 1,
-                    );
-                    sel_mat[j * n_kv .. j * n_kv + pos + 1].copy_from_slice(&sel_row);
+                    build_sel_mask(&mut sel_row, score, pools, tail, n_top_pool, kpool, pos + 1);
+                    sel_mat[j * n_kv..j * n_kv + pos + 1].copy_from_slice(&sel_row);
                 }
                 upload_prefix(&d_sel, &sel_mat).map_err(cuda_err)?;
 
@@ -689,7 +874,25 @@ where
                 let t0_mk = std::time::Instant::now();
                 match ready {
                     MoEReady::Dev(dev_experts) => {
-                        // Pack all tok_idxs & tok_w for this batch into ONE upload (0 per-expert syncs!)
+                        let uniform = batch.iter().all(|(eid, _, _)| {
+                            matches!(
+                                dev_experts.get(*eid).and_then(|e| e.as_ref()),
+                                Some(ExpertDev::Packed { n_ff, n_embd, .. })
+                                    if *n_ff == d_ff && *n_embd == dim
+                            )
+                        });
+                        if uniform {
+                            experts.wait_ready_on(stream)?;
+                            prefill_moe_grouped(
+                                pf, stream, batch, &dev_experts,
+                                &d_gather, &d_gate_e, &d_up_e, &d_down_e, &d_tok_idxs, &d_groups,
+                                &d_slot_rows, &d_slot_w, ws.mixed, d_block.as_ptr(),
+                                dim, d_ff, nt, cfg.top_k, bd,
+                            )?;
+                            n_ex_calls += batch.len();
+                            n_tok_ex += batch.iter().map(|(_, idxs, _)| idxs.len()).sum::<usize>();
+                        } else {
+                        // Mixed shapes: one launch per expert. Same arithmetic.
                         let mut flat_idxs: Vec<i32> = Vec::with_capacity(nt * cfg.top_k);
                         let mut flat_w: Vec<f32> = Vec::with_capacity(nt * cfg.top_k);
                         let mut offs: Vec<usize> = Vec::with_capacity(batch.len());
@@ -784,6 +987,7 @@ where
                                 pf.scatter_add_weighted.launch((gx, 1, 1), (bd, 1, 1), &args, stream).map_err(cuda_err)?;
                             }
                         }
+                        }
                         if prof { unsafe { let _ = crate::sys::cudaStreamSynchronize(stream); } t_moe_kern += t0_mk.elapsed().as_secs_f64() * 1000.0; }
                     }
                     MoEReady::Host(_) => {
@@ -832,6 +1036,8 @@ where
 
         state.position += nt;
         gpu.advance_gdn_dev_pos(state.position);
+        done += nt;
+        report(done);
     }
 
     // ---- Final head mix + lm_head on the LAST token only ----

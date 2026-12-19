@@ -83,6 +83,10 @@ progress points after the first `warmup` tokens. Verdict: "ok" iff rc==0,
 tokens>0, the io-accounting line parsed, and tss was computed; else "fail"
 (Phase 0 measures — thresholds are ruled in the epic ledger, not here).
 Exit 0 on ok, 1 on fail.
+
+Decode samples are the `[progress]` record. A live meter joins those
+records with CR on one row; a finished phase and the io line use
+newlines. Prefill rows omit `[progress]` and must not count.
 """
 import json
 import re
@@ -100,10 +104,8 @@ progress = []
 io = None
 with open(log_path, "r", errors="replace") as f:
     for line in f:
-        m = prog_re.search(line)
-        if m:
+        for m in prog_re.finditer(line):
             progress.append((int(m.group(1)), float(m.group(4))))
-            continue
         m = io_re.search(line)
         if m:
             io = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
@@ -218,13 +220,34 @@ check(v["tss_steady"] is None, f"case3 tss not null: {v['tss_steady']}")
 rc, v = run_parser(ok_log, "short", 1)
 check(rc == 1 and v["verdict"] == "fail", f"case4 verdict not fail: {v}")
 
+# Case 5 (ok): the same 64 samples joined by CR, the way a live decode
+# meter writes one row. A prefill row without `[progress]` must not
+# change the token count or the steady rate.
+cr_log = f"{work}/fixture_cr.stderr"
+t = 0.0
+parts = []
+for i in range(1, 65):
+    t += 1.0 if i <= warmup else 0.5
+    r = i / t
+    parts.append(f"[progress] {i}/64 tokens ({r} tok/s, {t:.3f}s elapsed)")
+with open(cr_log, "w") as f:
+    f.write(
+        "prefill |bar| 999/1000 tokens (1000.00 tok/s, 1.000s elapsed)\n"
+        + "\r".join(parts)
+        + "\nio-accounting: trunk=123456 experts=789 ple=65536\n"
+    )
+rc, v = run_parser(cr_log, "short", 0)
+check(rc == 0 and v["verdict"] == "ok", f"case5 verdict not ok (rc={rc}): {v}")
+check(v["tss_steady"] == 2.0, f"case5 tss {v['tss_steady']} != 2.0")
+check(v["tokens"] == 64, f"case5 tokens {v['tokens']} != 64")
+
 if fails:
     print("SELF-TEST FAIL")
     for f in fails:
         print("  -", f)
     sys.exit(1)
 print("SELF-TEST PASS: parser + fixture formats pinned "
-      "(4 cases: ok / no-io / short-run / nonzero-rc)")
+      "(5 cases: ok / no-io / short-run / nonzero-rc / cr-meter)")
 PYEOF
 }
 

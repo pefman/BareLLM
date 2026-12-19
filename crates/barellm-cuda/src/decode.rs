@@ -42,7 +42,7 @@ use barellm_core::model::loader::{BlockWeights, ModelConfig, PleConfig, PleRowSo
 use barellm_core::ops::{
     moe::router_topk,
     ple::ple_hash_rows,
-    qsa::{build_sel_mask, indexer_scores, pool_new_keys, split_wq_heads},
+    qsa::{build_sel_mask, pool_new_keys, split_wq_heads},
     rope::mrope_angles,
 };
 use std::cell::RefCell;
@@ -84,6 +84,25 @@ pub type Result<T> = std::result::Result<T, DecodeError>;
 
 fn cuda_err(e: crate::device::CudaError) -> DecodeError {
     DecodeError::Cuda(e)
+}
+
+/// One-token indexer scores on the device. The host still builds the
+/// selection mask (`build_sel_mask`, strict-`<`, lower pool index wins).
+fn indexer_scores_gpu(
+    gpu: &DecodeGpu,
+    q: &[f32],
+    kpool: &[f32],
+    n_heads: usize,
+    idx_dim: usize,
+) -> Result<Vec<f32>> {
+    let mut slot = gpu.prefill.borrow_mut();
+    if slot.is_none() {
+        *slot = Some(crate::cublas::PrefillKernels::new(
+            crate::kernels::ARCH_BLACKWELL_5080,
+            gpu.exec.stream_handle(),
+        )?);
+    }
+    Ok(slot.as_ref().unwrap().indexer_scores_host_q(&gpu.exec, q, kpool, n_heads, idx_dim)?)
 }
 
 /// One trunk block's MoE routed expert weights, as borrowed slices (mirrors
@@ -1034,13 +1053,12 @@ where
                         state.qsa[fa_idx].n_pool += 1;
                     }
                     let n_pool = state.qsa[fa_idx].n_pool;
-                    let mut score = vec![0.0; n_pool];
-                    let mask_zero = vec![0.0; n_pool];
-                    let idx_weights = vec![1.0f32 / (idx_dim as f32).sqrt(); n_idx_h];
                     let kpool_slice = &state.qsa[fa_idx].kpool[..n_pool * idx_dim];
-                    if n_pool > 0 {
-                        indexer_scores(&mut score, &q_idx, kpool_slice, &idx_weights, &mask_zero, idx_dim, n_idx_h);
-                    }
+                    let score = if n_pool > 0 {
+                        indexer_scores_gpu(gpu, &q_idx, kpool_slice, n_idx_h, idx_dim)?
+                    } else {
+                        Vec::new()
+                    };
                     let n_tail = (t + 1) % kpool;
                     let sentinel = (t + 1) as i32;
                     let mut tail_idxs = vec![sentinel; kpool - 1];
@@ -1722,15 +1740,12 @@ fn qsa_block_gpu(
         &gpu.exec,
     )?;
 
-    let mut score = vec![0.0; n_pool];
-    let mask_zero = vec![0.0; n_pool];
-    let weights = vec![1.0f32 / (idx_dim as f32).sqrt(); n_idx_h];
     let kpool_slice = &state.qsa[fa_idx].kpool[..n_pool * idx_dim];
-    if n_pool > 0 {
-        indexer_scores(
-            &mut score, &q_idx, kpool_slice, &weights, &mask_zero, idx_dim, n_idx_h,
-        );
-    }
+    let score = if n_pool > 0 {
+        indexer_scores_gpu(gpu, &q_idx, kpool_slice, n_idx_h, idx_dim)?
+    } else {
+        Vec::new()
+    };
 
     // ---- Tail cells + selection mask (host, identical to CPU) ----
     let n_tail = (t + 1) % kpool;

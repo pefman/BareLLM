@@ -258,6 +258,9 @@ impl<T> Drop for DeviceBuf<T> {
     fn drop(&mut self) {
         if self.ptr != 0 {
             // Best-effort free; a failed free during teardown is not actionable.
+            // Callers that drop a buffer while a sticky OOM is set must clear
+            // that one code first (see `KvCacheManager::grow_layer`): cudaFree
+            // returns the sticky error and does not release the pointer.
             unsafe { cudaFree(self.ptr) };
         }
     }

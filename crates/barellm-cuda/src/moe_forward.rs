@@ -1046,6 +1046,39 @@ pub fn moe_forward_gpu_dev_into(
         }
         slots.push(SlotWeights { gate, up, down, n_ff, format });
     }
+    // Qwen4 decode shape: 8 packed experts, n_embd<=2048 and n_ff<=512, both
+    // multiples of 64. moe8 writes the full routed sum (`out[row] = total`),
+    // the same replace moe_forward_fused does. Host slices and any other
+    // shape stay on the fused matvec path. moe_forward_gpu_dev is unchanged
+    // so the parity test still has the old kernels as the reference.
+    if let Some((dx_ptr, ne)) = x_dev {
+        if slots.len() == 8
+            && ne == n_embd
+            && ne <= 2048
+            && ne % 64 == 0
+            && slots.iter().all(|s| {
+                s.format == SlotFormat::Packed
+                    && s.n_ff == slots[0].n_ff
+                    && s.n_ff <= 512
+                    && s.n_ff % 64 == 0
+            })
+        {
+            let mut params = crate::moe8_fused::Moe8Params {
+                gate: [0; 8],
+                up: [0; 8],
+                down: [0; 8],
+                w: [0.0; 8],
+            };
+            for i in 0..8 {
+                params.gate[i] = slots[i].gate as u64;
+                params.up[i] = slots[i].up as u64;
+                params.down[i] = slots[i].down as u64;
+                params.w[i] = weights.get(i).copied().unwrap_or(0.0);
+            }
+            kern.moe8_fused.launch(params, dx_ptr, d_out, ne, slots[0].n_ff, ctx)?;
+            return Ok(StreamHold { scratch: Vec::new(), pinned: Vec::new() });
+        }
+    }
     let (_, hold) = moe_forward_fused(
         kern, n_embd, x, x_dev.map(|(p, _)| p), &slots, weights, ctx, Vec::new(), Vec::new(),
         Some(d_out), "moe_forward_gpu_dev_into",
