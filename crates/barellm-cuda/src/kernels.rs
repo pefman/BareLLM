@@ -487,14 +487,24 @@ extern "C" __global__ void rms_norm_col3d(
     int j = blockIdx.x;            // column index in [0, hc*nt)
     int cols = hc * nt;            // stride between d layers
     int h = j / nt;                // head for this column
+    __shared__ float warp_sums[32];
     __shared__ float inv_sh;
-    // Thread 0: ascending-d sum of squares (matches CPU serial loop).
+    float local_sum = 0.0f;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+        float v = x[(size_t)d * cols + j];
+        local_sum += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        local_sum += __shfl_down_sync(0xffffffff, local_sum, off);
+    }
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    if (lane == 0) warp_sums[warp] = local_sum;
+    __syncthreads();
     if (threadIdx.x == 0) {
+        int nwarps = (blockDim.x + 31) >> 5;
         float sum = 0.0f;
-        for (int d = 0; d < dim; ++d) {
-            float v = x[(size_t)d * cols + j];
-            sum += v * v;
-        }
+        for (int w = 0; w < nwarps; ++w) sum += warp_sums[w];
         inv_sh = 1.0f / sqrtf((sum / (float)dim) + eps);
     }
     __syncthreads();
@@ -1215,26 +1225,77 @@ extern "C" __global__ void gdn_decode_step(
     int iq1 = h % num_q_heads;
     int ik1 = h % num_k_heads;
     int s_base = h * hd2;
-    int j = threadIdx.x;
-
-    // 1. decay: whole-matrix scalar multiply exp(g[h]).
     float eg = expf(g[h]);
+    float bh = beta[h];
+    float scale = 1.0f / sqrtf((float)hd);
+
+    // Fast coalesced single-pass register-resident path for hd == 128 (Qwen4):
+    // 1 coalesced read + 1 coalesced write of state per head, zero extra syncs.
+    if (hd == 128 && (blockDim.x & 31) == 0 && blockDim.x >= 32) {
+        __shared__ float k_sh[128];
+        __shared__ float q_sh[128];
+        for (int i = threadIdx.x; i < 128; i += blockDim.x) {
+            k_sh[i] = k[ik1 * 128 + i];
+            q_sh[i] = q[iq1 * 128 + i];
+        }
+        __syncthreads();
+        int lane = threadIdx.x & 31;
+        int warp = threadIdx.x >> 5;
+        int nwarps = blockDim.x >> 5;
+        float k0 = k_sh[lane], k1 = k_sh[lane + 32], k2 = k_sh[lane + 64], k3 = k_sh[lane + 96];
+        float q0 = q_sh[lane], q1 = q_sh[lane + 32], q2 = q_sh[lane + 64], q3 = q_sh[lane + 96];
+        for (int j = warp; j < 128; j += nwarps) {
+            float* row = state + s_base + j * 128;
+            float r0 = row[lane]      * eg;
+            float r1 = row[lane + 32] * eg;
+            float r2 = row[lane + 64] * eg;
+            float r3 = row[lane + 96] * eg;
+
+            float dk = r0 * k0 + r1 * k1 + r2 * k2 + r3 * k3;
+            for (int off = 16; off > 0; off >>= 1) {
+                dk += __shfl_down_sync(0xffffffff, dk, off);
+            }
+            float dj = 0.0f;
+            if (lane == 0) {
+                dj = (v[h * 128 + j] - dk) * bh;
+            }
+            dj = __shfl_sync(0xffffffff, dj, 0);
+
+            r0 += k0 * dj;
+            r1 += k1 * dj;
+            r2 += k2 * dj;
+            r3 += k3 * dj;
+            row[lane]      = r0;
+            row[lane + 32] = r1;
+            row[lane + 64] = r2;
+            row[lane + 96] = r3;
+
+            float dq = r0 * q0 + r1 * q1 + r2 * q2 + r3 * q3;
+            for (int off = 16; off > 0; off >>= 1) {
+                dq += __shfl_down_sync(0xffffffff, dq, off);
+            }
+            if (lane == 0) {
+                out_attn[h * 128 + j] = dq * scale;
+            }
+        }
+        return;
+    }
+
+    int j = threadIdx.x;
     for (int s = threadIdx.x; s < hd2; s += blockDim.x) state[s_base + s] *= eg;
     __syncthreads();
 
-    __shared__ float delta_sh[256]; // head_dim <= 256 in this model (hd=128).
+    __shared__ float delta_sh[256];
     if (j < hd) {
-        // 2. delta[j] = (v[j] - dot(row_j, k)) * beta
         float sum = 0.0f;
         for (int i = 0; i < hd; ++i) {
             sum += state[s_base + j * hd + i] * k[ik1 * hd + i];
         }
-        delta_sh[j] = (v[h * hd + j] - sum) * beta[h];
+        delta_sh[j] = (v[h * hd + j] - sum) * bh;
     }
     __syncthreads();
 
     if (j < hd) {
-        // 3. row_j += k * delta[j] (in-place outer product).
         float dj = delta_sh[j];
         for (int i = 0; i < hd; ++i) {
             state[s_base + j * hd + i] += k[ik1 * hd + i] * dj;
@@ -1243,8 +1304,6 @@ extern "C" __global__ void gdn_decode_step(
     __syncthreads();
 
     if (j < hd) {
-        // 4. readout from the UPDATED state, j ascending.
-        float scale = 1.0f / sqrtf((float)hd);
         float sum = 0.0f;
         for (int i = 0; i < hd; ++i) {
             sum += state[s_base + j * hd + i] * q[iq1 * hd + i];
