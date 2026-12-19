@@ -180,6 +180,42 @@ pub fn generation_room(
     Ok(max_tokens.min(context_tokens - prompt_tokens))
 }
 
+/// The KV-admission decision for one request (pure — unit-tested without a
+/// GPU; serve OOM fix F1/F2, plan §9). `required` is the new VRAM the
+/// lockstep ring-growth schedule needs (`KvCacheManager::
+/// growth_required_bytes`); the headroom follows the `ensure_layer_cap`
+/// precedent (half the allocation). A mid-stream KV OOM is an unfinishable
+/// SSE stream — clients retry the whole prefill — so the decision is made
+/// BEFORE the 200 headers go out.
+#[derive(Debug)]
+pub(crate) enum KvAdmission {
+    Admit,
+    /// Evict `bytes` of expert cache up front, then admit (F2): the
+    /// projected growth is paid for before chunk 0 instead of racing
+    /// per-step reclaims.
+    EvictAndAdmit(usize),
+    /// Cannot cover even after evicting everything reclaimable (the expert
+    /// cache sits at its `top_k` floor); `need`/`available` go into the
+    /// 500 body so the failure is legible.
+    Deny { need: usize, available: usize },
+}
+
+pub(crate) fn kv_admission(free: usize, reclaimable: usize, required: usize) -> KvAdmission {
+    if required == 0 {
+        return KvAdmission::Admit;
+    }
+    let need = required.saturating_add(required / 2);
+    let available = free.saturating_add(reclaimable);
+    if available >= need {
+        return KvAdmission::Admit;
+    }
+    let shortfall = need - available;
+    if reclaimable == 0 || shortfall > reclaimable {
+        return KvAdmission::Deny { need, available };
+    }
+    KvAdmission::EvictAndAdmit(shortfall)
+}
+
 /// One startup line. `effective` is the window decode will enforce (after
 /// the model ceiling and, on GPU, the memory plan). `requested` is the flag
 /// value, or [`DEFAULT_CONTEXT_TOKENS`] when the flag was omitted.
@@ -939,6 +975,54 @@ pub(crate) fn want_residency(knob: Option<&str>, placement: Placement) -> bool {
 
 #[cfg(feature = "gpu")]
 impl GpuCtx {
+    /// KV admission for one request (serve OOM fix F1/F2, plan §9): compute
+    /// the VRAM the lockstep ring-growth schedule needs for
+    /// `prompt_tokens + max_new_tokens` and either admit, evict the expert
+    /// cache up front, or fail with the numbers — BEFORE any 200 headers go
+    /// out. A mid-stream KV OOM is an unfinishable SSE stream; clients
+    /// (OpenCode) retry the whole prefill, so the failure must be legible
+    /// at request time instead. `Err` carries the human-readable numbers
+    /// for the 500 body.
+    pub(crate) fn admit_kv_request(
+        &self,
+        prompt_tokens: usize,
+        max_new_tokens: usize,
+    ) -> std::result::Result<(), String> {
+        let cells = prompt_tokens.saturating_add(max_new_tokens);
+        let required = match self.gpu.kv.borrow().growth_required_bytes(cells) {
+            // Idle/host mode: no device KV growth to admit.
+            None => return Ok(()),
+            Some(r) => r,
+        };
+        if required == 0 {
+            return Ok(());
+        }
+        let free = barellm_cuda::weights::free_vram().unwrap_or(0);
+        let reclaimable = self.experts.borrow().reclaimable_vram_bytes();
+        match kv_admission(free, reclaimable, required) {
+            KvAdmission::Admit => Ok(()),
+            KvAdmission::EvictAndAdmit(bytes) => {
+                // `release_vram_bytes` is an `ExpertProvider` trait method
+                // (the provider overrides the default no-op); scoped import
+                // keeps the non-gpu build free of an unused import.
+                use barellm_cuda::ExpertProvider;
+                let freed = self.experts.borrow_mut().release_vram_bytes(bytes);
+                eprintln!(
+                    "barellm: kv admission: evicted {freed} B of expert cache for \
+                     the projected {required} B of KV growth ({prompt_tokens} prompt \
+                     + {max_new_tokens} new tokens; free VRAM was {free} B)"
+                );
+                Ok(())
+            }
+            KvAdmission::Deny { need, available } => Err(format!(
+                "KV admission: {prompt_tokens} prompt + {max_new_tokens} new tokens \
+                 need ~{required} B of KV growth ({need} B with headroom) but only \
+                 {available} B are available (free {free} B + reclaimable expert \
+                 cache {reclaimable} B) — shorten the prompt or free GPU memory"
+            )),
+        }
+    }
+
     /// Build the GPU decode context: planner-sized expert slots
     /// ([`size_run`] — `budget::plan` with the M10 two-pass override, or an
     /// explicit `--expert-cache` VRAM override), the three-level expert
@@ -1375,6 +1459,19 @@ impl Engine {
         }
         if let Err(e) = generation_room(prompt_ids.len(), 0, self.context_tokens) {
             return Err(ApiError::Config(e));
+        }
+        // KV admission (serve OOM fix F1, plan §9): still pre-headers on
+        // every wire surface — a request whose ring-growth schedule cannot
+        // be paid for fails here as a legible 500 instead of dying
+        // mid-stream after the SSE 200 went out.
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = &self.gpu {
+            let room =
+                generation_room(prompt_ids.len(), req.max_tokens, self.context_tokens)
+                    .unwrap_or(0);
+            if let Err(msg) = gpu.admit_kv_request(prompt_ids.len(), room) {
+                return Err(ApiError::Decode(msg));
+            }
         }
         Ok(prompt_ids)
     }
@@ -2607,6 +2704,64 @@ mod tests {
             );
 
             let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    // -- KV admission (serve OOM fix, plan §9 F1/F2) ---------------------------
+
+    /// Plenty of free VRAM (or free + reclaimable covering required + the
+    /// half-of-required headroom) admits without eviction; zero growth is
+    /// always admissible.
+    #[test]
+    fn kv_admission_admits_when_room_covers_need_with_margin() {
+        let req = 696_254_464;
+        assert!(matches!(
+            kv_admission(2_000_000_000, 0, req),
+            KvAdmission::Admit
+        ));
+        // Boundary: free + reclaimable == required + required/2 exactly.
+        assert!(matches!(
+            kv_admission(req, req / 2, req),
+            KvAdmission::Admit
+        ));
+        assert!(matches!(
+            kv_admission(0, 0, 0),
+            KvAdmission::Admit
+        ));
+    }
+
+    /// Short on free VRAM but the expert cache can pay: evict exactly the
+    /// shortfall up front (F2) instead of racing per-step reclaims.
+    #[test]
+    fn kv_admission_evicts_up_front_when_reclaim_can_cover() {
+        let req = 696_254_464;
+        let need = req + req / 2;
+        // The 12k-prompt case: 94.5 MiB free, a fat expert cache.
+        match kv_admission(94_561_600, 800_000_000, req) {
+            KvAdmission::EvictAndAdmit(bytes) => {
+                assert_eq!(bytes, need - (94_561_600 + 800_000_000));
+            }
+            other => panic!("expected EvictAndAdmit, got {other:?}"),
+        }
+    }
+
+    /// Nothing reclaimable (expert cache at its `top_k` floor), or evicting
+    /// it all still falls short: deny with the numbers for the 500 body.
+    #[test]
+    fn kv_admission_denies_when_reclaim_cannot_cover() {
+        let req = 696_254_464;
+        assert!(matches!(
+            kv_admission(94_561_600, 0, req),
+            KvAdmission::Deny { .. }
+        ));
+        match kv_admission(0, 100, 1000) {
+            KvAdmission::Deny {
+                need, available
+            } => {
+                assert_eq!(need, 1500);
+                assert_eq!(available, 100);
+            }
+            other => panic!("expected Deny, got {other:?}"),
         }
     }
 }

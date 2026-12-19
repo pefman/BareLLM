@@ -521,6 +521,20 @@ impl BarellmExpertProvider {
         3 * (elems / 2 + elems / 16 + 4).max(1)
     }
 
+    /// VRAM the provider could hand back right now via
+    /// [`ExpertProvider::release_vram_bytes`] — non-destructive (KV-
+    /// admission check, serve OOM fix F1): the slots above the `top_k`
+    /// floor (live cache entries + recycled free slots, which hold live
+    /// DeviceBufs), at slot granularity.
+    pub fn reclaimable_vram_bytes(&self) -> usize {
+        let floor = self.cfg.top_k.max(1);
+        self.vram_cache
+            .len()
+            .saturating_add(self.free_slots.len())
+            .saturating_sub(floor)
+            .saturating_mul(self.slot_vram_bytes())
+    }
+
     /// Read one expert's gate/up/down NVFP4 blobs from .barellm — VERBATIM
     /// packed bytes, no dequantization (todo #74: the VRAM cache installs
     /// what the file holds; the fused forward dequantizes in registers).

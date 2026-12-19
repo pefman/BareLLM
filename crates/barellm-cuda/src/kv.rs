@@ -246,6 +246,31 @@ impl KvCacheManager {
         matches!(self.mode, KvMode::Device)
     }
 
+    /// VRAM bytes that must be allocatable for the lockstep ring schedule
+    /// to grow to cover `cells` tokens (KV admission — serve OOM fix F1,
+    /// plan §9). Pure geometry via [`kv_final_cap`] /
+    /// [`kv_growth_required_bytes`]; `None` when device mode is not
+    /// engaged (idle/host — no VRAM growth to admit). Reads slot 0's cap:
+    /// layers grow in lockstep (one append per token per layer), so every
+    /// slot carries the same cap.
+    pub fn growth_required_bytes(&self, cells: usize) -> Option<usize> {
+        if !matches!(self.mode, KvMode::Device) || self.slots.is_empty() {
+            return None;
+        }
+        let cap = self.slots[0].cap;
+        if cap >= cells {
+            return Some(0);
+        }
+        let final_cap = kv_final_cap(cap, cells);
+        let bytes_per_cell = self.row_len.saturating_mul(F32_BYTES).saturating_mul(2);
+        Some(kv_growth_required_bytes(
+            self.slots.len(),
+            cap,
+            final_cap,
+            bytes_per_cell,
+        ))
+    }
+
     /// Per-token entry point (before the layer's first k/v append): sync the
     /// slot set to this model's shape. Initializes on the first call, drops
     /// and re-initializes on a shape change, and is a no-op while
@@ -804,8 +829,9 @@ impl KvCacheManager {
     /// allocation itself (`alloc_need / 2` — no magic constant). When the
     /// alloc gate fails, the provider's VRAM cache is asked for exactly the
     /// missing delta (`reclaim_vram`) and the query re-run; a failed
-    /// `grow_layer` is retried once (after a reclaim) ONLY on a confirmed
-    /// cudaMalloc OOM — any other error surfaces immediately. Err carries a
+    /// `grow_layer` is retried in a loop — reclaim → retry — ONLY on a
+    /// confirmed cudaMalloc OOM, continuing while each reclaim round frees
+    /// bytes (any other error surfaces immediately). Err carries a
     /// human-readable reason (the caller logs it and returns None).
     fn ensure_layer_cap(
         &mut self,
@@ -855,8 +881,9 @@ impl KvCacheManager {
             // must not trigger a pointless eviction round).
             let want_free = need_with_margin.saturating_mul(4) / 3;
             let missing = want_free.saturating_sub(free_now);
+            let mut reclaimed = 0usize;
             if missing > 0 {
-                reclaim_vram(missing);
+                reclaimed = reclaim_vram(missing);
             }
             // Re-query after the reclaim so the failure path below can
             // report the post-reclaim free VRAM (the growth retry is gated
@@ -871,32 +898,39 @@ impl KvCacheManager {
                 return Err(format!(
                     "KV growth denied for layer {layer}: {need} cells need \
                      {alloc_need} B (gate wants {need_with_margin} B) but only \
-                     {free_now} B are free after reclaim (budget {} B)",
+                     {free_now} B are free after reclaim (reclaimed {reclaimed} \
+                     B; budget {} B)",
                     self.budget_bytes
                 ));
             }
         }
-        if let Err(e) = self.grow_layer(layer, new_cap) {
-            // Only a CONFIRMED OOM gets the reclaim + single retry; a
-            // non-OOM error (e.g. a D2D copy failure) surfaces without
-            // clearing the sticky error or retrying.
-            if !crate::device::clear_cuda_oom(&e) {
-                return Err(format!(
-                    "grow_layer({layer}, {new_cap}) failed: {e} \
-                     (free VRAM: {free_now} B, need {alloc_need} B)"
-                ));
-            }
-            // cudaMalloc OOM: reclaim one alloc's worth and retry once.
-            reclaim_vram(alloc_need);
-            if let Err(e2) = self.grow_layer(layer, new_cap) {
-                // Clear the sticky error so the retry's failure does not
-                // poison the next kernel check, then surface.
-                let _ = crate::device::clear_cuda_oom(&e2);
-                return Err(format!(
-                    "grow_layer({layer}, {new_cap}) failed after OOM reclaim: \
-                     {e2} (free VRAM before reclaim: {free_now} B, need \
-                     {alloc_need} B)"
-                ));
+        // cudaMalloc OOM → reclaim → retry, LOOPING while a reclaim round
+        // actually frees bytes (the expert cache pays for KV growth in
+        // rounds until the allocation succeeds or it hits its `top_k`
+        // floor and returns 0). A non-OOM error (e.g. a D2D copy failure)
+        // surfaces immediately without clearing the sticky error.
+        let mut reclaimed_total = 0usize;
+        loop {
+            match self.grow_layer(layer, new_cap) {
+                Ok(()) => break,
+                Err(e) if crate::device::clear_cuda_oom(&e) => {
+                    let freed = reclaim_vram(alloc_need.saturating_sub(reclaimed_total));
+                    reclaimed_total = reclaimed_total.saturating_add(freed);
+                    if !oom_retry_continues(freed) {
+                        let free_after = crate::weights::free_vram().unwrap_or(0);
+                        return Err(format!(
+                            "grow_layer({layer}, {new_cap}) failed: {e} \
+                             (OOM; reclaimed {reclaimed_total} B of the {alloc_need} B \
+                             needed; free VRAM {free_after} B now, {free_now} B at gate)"
+                        ));
+                    }
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "grow_layer({layer}, {new_cap}) failed: {e} \
+                         (free VRAM: {free_now} B, need {alloc_need} B)"
+                    ));
+                }
             }
         }
         Ok(())
@@ -1039,6 +1073,70 @@ fn grow_ok(new_total: usize, budget: usize, free_now: usize) -> bool {
 /// expert cache / weights / activations / fragmentation.
 fn grow_delta_ok(new_total: usize, alloc_need: usize, budget: usize, free_now: usize) -> bool {
     new_total <= budget && alloc_need <= free_now.saturating_mul(3) / 4
+}
+
+// -- KV growth admission geometry (serve OOM fix, plan §9 F1–F3) ----------------
+//
+// A long prompt grows the lockstep ring schedule far past the planner's
+// KV reserve (`budget.rs` reserves `KV_INITIAL_CELLS` cells; the 12,268-token
+// OpenCode system prompt needs cap 16,384 = 640 MiB across 10 layers). The
+// API layer admits a request BEFORE the SSE 200 headers go out using the
+// pure schedule math below; the per-step gates in `ensure_layer_cap` stay as
+// the runtime backstop.
+
+/// The per-layer cap the doubling growth schedule starting from
+/// `start_cap` reaches to cover `cells` (pure — the same re-arm-at-
+/// [`INITIAL_CELLS`] rule [`KvCacheManager::ensure_layer_cap`] grows by).
+pub(crate) fn kv_final_cap(start_cap: usize, cells: usize) -> usize {
+    let mut cap = if start_cap == 0 {
+        INITIAL_CELLS
+    } else {
+        start_cap
+    };
+    while cap < cells {
+        cap = cap.saturating_mul(2);
+    }
+    cap
+}
+
+/// Lockstep growth peak (pure): every layer ends at `final_cap` cells; the
+/// layer growing last holds old+new (1.5×) while the others are already at
+/// the new cap — `(n_layers + 1) × final_cap × bytes_per_cell` leaves one
+/// full layer of headroom over the true `(n + 0.5) ×` peak.
+pub(crate) fn kv_growth_peak_bytes(
+    n_layers: usize,
+    final_cap: usize,
+    bytes_per_cell: usize,
+) -> usize {
+    (n_layers + 1)
+        .saturating_mul(final_cap)
+        .saturating_mul(bytes_per_cell)
+}
+
+/// New bytes the allocator must find for the schedule (pure): growth peak
+/// minus the already-resident `n_layers × start_cap × bytes_per_cell`;
+/// 0 when `final_cap <= start_cap` (no growth at all).
+pub(crate) fn kv_growth_required_bytes(
+    n_layers: usize,
+    start_cap: usize,
+    final_cap: usize,
+    bytes_per_cell: usize,
+) -> usize {
+    if final_cap <= start_cap {
+        return 0;
+    }
+    let peak = kv_growth_peak_bytes(n_layers, final_cap, bytes_per_cell);
+    let resident = n_layers
+        .saturating_mul(start_cap)
+        .saturating_mul(bytes_per_cell);
+    peak.saturating_sub(resident)
+}
+
+/// The OOM-retry loop in [`KvCacheManager::ensure_layer_cap`] continues
+/// while a reclaim round actually frees bytes (pure): 0 freed means the
+/// expert cache sits at its `top_k` floor and another round cannot help.
+pub(crate) fn oom_retry_continues(last_freed: usize) -> bool {
+    last_freed > 0
 }
 
 #[cfg(test)]
@@ -1469,5 +1567,88 @@ mod tests {
         mgr.download_history(&mut states);
         assert!(states[0].k_cache.is_empty());
         assert!(states[0].v_cache.is_empty());
+    }
+
+    // -- KV growth admission geometry (serve OOM fix, plan §9 F1–F3) ----------
+
+    /// The doubling schedule that covers `cells` starting from `start_cap`
+    /// (a 0 cap re-arms at [`INITIAL_CELLS`] — the same rule
+    /// `ensure_layer_cap` grows by).
+    #[test]
+    fn kv_final_cap_doubles_to_cover_cells() {
+        assert_eq!(kv_final_cap(0, 1), INITIAL_CELLS);
+        assert_eq!(kv_final_cap(1024, 1024), 1024);
+        assert_eq!(kv_final_cap(1024, 1025), 2048);
+        assert_eq!(kv_final_cap(1024, 4096), 4096);
+        // The 12,268-token serve prompt: 1024 → … → 16384.
+        assert_eq!(kv_final_cap(1024, 12_268), 16_384);
+        assert_eq!(kv_final_cap(16_384, 16_384), 16_384);
+        assert_eq!(kv_final_cap(16_384, 16_385), 32_768);
+        assert_eq!(kv_final_cap(2048, 12_268), 16_384);
+    }
+
+    /// Lockstep growth peak: every layer ends at `final_cap` cells; the
+    /// layer growing last holds old+new (1.5×) while the others are
+    /// already at the new cap — the `(n+1) × final_cap × B` bound leaves
+    /// one full layer of headroom over the true `(n+0.5) ×` peak.
+    #[test]
+    fn kv_growth_peak_includes_one_transient_layer() {
+        assert_eq!(kv_growth_peak_bytes(10, 16_384, 4096), 738_197_504);
+        assert_eq!(kv_growth_peak_bytes(1, 1024, 4096), 8_388_608);
+        assert_eq!(kv_growth_peak_bytes(0, 0, 4096), 0);
+    }
+
+    /// New bytes the allocator must find = growth peak − already-resident
+    /// (`n × start_cap × B`); 0 when the schedule needs no growth at all.
+    #[test]
+    fn kv_growth_required_is_peak_minus_resident() {
+        // 10 layers at cap 1024 growing to 16384 @ 4096 B/cell:
+        // 738,197,504 − 10×1024×4096 (41,943,040) = 696,254,464.
+        assert_eq!(
+            kv_growth_required_bytes(10, 1024, 16_384, 4096),
+            696_254_464
+        );
+        // No growth (final == start): nothing new is needed.
+        assert_eq!(kv_growth_required_bytes(10, 16_384, 16_384, 4096), 0);
+        // Fresh schedule from cap 0: nothing resident, full peak required.
+        assert_eq!(kv_growth_required_bytes(10, 0, 1024, 4096), 46_137_344);
+    }
+
+    /// The manager-side admission input, driven through the CUDA-free
+    /// `ring_manager`: idle → None (skip), device-mode slots at various
+    /// caps → the pure-geometry numbers above.
+    #[test]
+    fn growth_required_bytes_reflects_live_slot_state() {
+        // An idle manager never synced: admission skips (host/no slots).
+        let idle = KvCacheManager::new();
+        assert_eq!(idle.growth_required_bytes(12_268), None);
+
+        let mut mgr = ring_manager(10);
+        // Fresh device slots (cap 0): the schedule re-arms at INITIAL_CELLS
+        // and nothing is resident yet.
+        for s in mgr.slots.iter_mut() {
+            s.cap = 0;
+        }
+        assert_eq!(mgr.growth_required_bytes(12_268), Some(738_197_504));
+        // After one request: cap 1024 resident in every slot.
+        for s in mgr.slots.iter_mut() {
+            s.cap = 1024;
+        }
+        assert_eq!(mgr.growth_required_bytes(12_268), Some(696_254_464));
+        // Capacity already covers the request: no growth.
+        assert_eq!(mgr.growth_required_bytes(1024), Some(0));
+        for s in mgr.slots.iter_mut() {
+            s.cap = 16_384;
+        }
+        assert_eq!(mgr.growth_required_bytes(12_268), Some(0));
+    }
+
+    /// The OOM-retry loop continues while a reclaim round actually frees
+    /// bytes; 0 freed (the expert cache sits at its `top_k` floor) ends it.
+    #[test]
+    fn oom_retry_continues_while_reclaim_frees_bytes() {
+        assert!(oom_retry_continues(1));
+        assert!(oom_retry_continues(16 * 1024 * 1024));
+        assert!(!oom_retry_continues(0));
     }
 }

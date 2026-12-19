@@ -602,9 +602,11 @@ fn resident_bytes(cfg: &ModelConfig, top: &TopWeights) -> usize {
 
 /// Free device VRAM bytes, or `None` if the query fails (no device / driver
 /// error). `Cuda::init` is idempotent and cheap; the decode path has already
-/// brought the runtime up by the time this runs. `pub(crate)` because the KV
-/// cache manager (todo #35) sizes its growth budget from the same query.
-pub(crate) fn free_vram() -> Option<usize> {
+/// brought the runtime up by the time this runs. `pub` because the KV cache
+/// manager (todo #35) sizes its growth budget from the same query AND the
+/// API layer's KV-admission check (serve OOM fix F1) compares it against
+/// the projected ring growth before the SSE 200 headers go out.
+pub fn free_vram() -> Option<usize> {
     Cuda::init()
         .and_then(|c| c.mem_info())
         .ok()
