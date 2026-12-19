@@ -64,3 +64,4 @@ Local-only ~22-33s benchmark suite (warmup + `short_relativity` 58p/64d + `short
 | `f254ade` (`--long`) | Stage 7b w/ 2048-tok `prefill_2k` (283.97/s prefill, 42.96/s decode, 18.32s wall) | 43.56 | 271.59 | 197.2 | 23.29 | 96.3% | 0.18 | `bench-results/f254ade-stage-7b-long2k.json` |
 | `fcc369e` | KV reuse + dynamic expert VRAM reclaim + serve 400/SSE fix | 41.20 | 210.68 | 230.4 | 25.23 | 96.1% | 0.35 | `bench-results/fcc369e-kv-serve-fix.json` |
 | \`a399085\` | Review fix: planner KV VRAM reserve, zero-query hot path, O(k log N) reclaim, targeted OOM clear, 3-API error parity | 42.34 | 207.67 | 243.3 | 25.22 | 95.8% | 0.20 | \`bench-results/a399085-kv-review-fix.json\` |
+| \`b18c277\` | Conversation prefix KV + GDN state reuse (6-turn TTFT 148.6s -> 41.0s at 17.4k tok) | 45.49 | 251.41 | 222.7 | 21.50 | 96.0% | 0.21 | \`bench-results/b18c277-prefix-cache.json\` |
