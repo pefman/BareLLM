@@ -57,3 +57,4 @@ Local-only ~22-33s benchmark suite (warmup + `short_relativity` 58p/64d + `short
 | `reserve-1024mb` | 65,536 | 1,024 MiB | lfu-lru | ON | OOM | OOM (>16 GB) | - | - | - | - |
 | `no-graphs-lru` | 65,536 | 1,536 MiB | lru | OFF | 4,807 | 36.38 tok/s | 41.21 tok/s | 34.92 tok/s | 96.2% | 12.3 (4.0 ms) |
 | `ctx-4096-lru` | 4,096 | 1,536 MiB | lru | ON | 4,807 | 37.22 tok/s | 42.08 tok/s | 33.48 tok/s | 96.2% | 12.3 (3.9 ms) |
+| `713afb3` | Stage 5: batched cuBLAS BF16 Tensor-Core prefill + grouped NVFP4 MoE + GPU PLE | **39.96** (24.63 ms med) | **80.12** (194.1 warm / 72.7 long) | **298.8 ms** (-77.7%) | 96.3% (12.0/tok, 3.0 ms) | `bench-results/713afb3-stage-5-batched-prefill.json` |
