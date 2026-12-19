@@ -503,24 +503,100 @@ pub(crate) fn run_decode<D: Decoder>(
     temp: f32,
     seed: u64,
     stop: &[String],
-    mut emit: impl FnMut(&str),
+    emit: impl FnMut(&str),
 ) -> std::result::Result<DecodeOutcome, String> {
+    run_decode_with_prefix(
+        decoder,
+        prompt_ids,
+        vocab,
+        state,
+        max_tokens,
+        context_tokens,
+        temp,
+        seed,
+        stop,
+        emit,
+        // No prefix reuse and no split: prefill the whole prompt from token
+        // 0, snapshot the prompt-end at the prompt end.
+        0,
+        0,
+        None,
+        |_, _| {},
+    )
+    .map(|(outcome, _, _)| outcome)
+}
+
+/// [`run_decode`] plus conversation prefix reuse: prefill resumes at
+/// `prefix_len` (a cache-hit prefix is already resident in `state` + KV),
+/// `on_prompt_done` observes the post-prefill logits (the serve path
+/// checkpoints there), and the run returns `(outcome, fed_tokens,
+/// last_logits)` — `fed_tokens` is every token fed to the decoder (reused
+/// prefix + new prefill + generated), exactly what the prefix cache needs
+/// to index its checkpoints.
+///
+/// `checkpoint_pos` is the clean structural boundary (the end of the
+/// rendered conversation history) the prefill may split at: when it falls
+/// strictly inside the new suffix, the prefill runs in two batches — up to
+/// the boundary, `on_prompt_done` snapshots the prompt-end THERE, then the
+/// short generation-prompt tail is prefilled — so the cached checkpoint
+/// never sits past a token the BPE merged across the boundary.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_decode_with_prefix<D: Decoder>(
+    decoder: &mut D,
+    prompt_ids: &[i32],
+    vocab: &Vocab,
+    state: &mut barellm_core::model::graph::DecodeState,
+    max_tokens: usize,
+    context_tokens: usize,
+    temp: f32,
+    seed: u64,
+    stop: &[String],
+    mut emit: impl FnMut(&str),
+    prefix_len: usize,
+    checkpoint_pos: usize,
+    initial_logits: Option<Vec<f32>>,
+    mut on_prompt_done: impl FnMut(&mut barellm_core::model::graph::DecodeState, &[f32]),
+) -> std::result::Result<(DecodeOutcome, Vec<u32>, Vec<f32>), String> {
     use std::io::Write;
     // The window is prompt + generated. A prompt past it never enters the
     // KV. A prompt that fills it generates nothing.
     let max_tokens = generation_room(prompt_ids.len(), max_tokens, context_tokens)?;
-    // Prefill: feed all valid prompt tokens in one batched prefill call
-    // (falls back to sequential decode for CPU or 1-token prompts).
-    let mut pf_tokens: Vec<u32> = prompt_ids
-        .iter()
-        .take(prompt_ids.len().saturating_sub(1))
-        .filter(|&&id| id >= 0)
-        .map(|&id| id as u32)
-        .collect();
-    pf_tokens.push(prompt_ids[prompt_ids.len() - 1].max(0) as u32);
-    let mut last_logits = decoder
-        .prefill(state, &pf_tokens)
-        .map_err(|e| format!("prefill failed: {e}"))?;
+    // Normalize the prompt to the u32 stream the decoder consumes.
+    let pf_tokens = crate::prefix_cache::prompt_to_u32(prompt_ids);
+    // Prefill: the cached prefix is already resident in `state` + KV rings
+    // — feed only the new suffix in one batched prefill call (falls back to
+    // sequential decode for CPU or 1-token prompts). An exact-prompt-end
+    // hit carries its logits instead of prefilling.
+    //
+    // When `checkpoint_pos` lands strictly inside the new suffix, the
+    // prefill splits there: the BPE can merge the generation prompt's
+    // trailing token with the next turn's opening token across the history
+    // boundary, so the prompt-end checkpoint is snapshotted at the clean
+    // boundary instead of the merged prompt end — otherwise the next turn's
+    // prefix match misses by exactly that token.
+    let mut last_logits;
+    if prefix_len == pf_tokens.len() {
+        last_logits = initial_logits
+            .ok_or_else(|| "prefix cache hit at exact prompt end missing logits".to_string())?;
+        // Prompt done: the serve path snapshots a StateCheckpoint right here.
+        on_prompt_done(state, &last_logits);
+    } else if checkpoint_pos > prefix_len && checkpoint_pos < pf_tokens.len() {
+        // History up to the clean boundary first...
+        let mid_logits = decoder
+            .prefill(state, &pf_tokens[prefix_len..checkpoint_pos])
+            .map_err(|e| format!("prefill failed: {e}"))?;
+        // ...snapshot the prompt-end AT the boundary...
+        on_prompt_done(state, &mid_logits);
+        // ...then the short generation-prompt tail.
+        last_logits = decoder
+            .prefill(state, &pf_tokens[checkpoint_pos..])
+            .map_err(|e| format!("prefill failed: {e}"))?;
+    } else {
+        last_logits = decoder
+            .prefill(state, &pf_tokens[prefix_len..])
+            .map_err(|e| format!("prefill failed: {e}"))?;
+        on_prompt_done(state, &last_logits);
+    }
 
     let mut rng = if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed };
 
@@ -534,6 +610,10 @@ pub(crate) fn run_decode<D: Decoder>(
     let mut raw = String::new();
     let mut emitted = 0usize;
     let mut hit_stop = false;
+
+    // Every token fed to the decoder: reused prefix + new prefill +
+    // generated. The prefix cache indexes checkpoints by this stream.
+    let mut fed_tokens = pf_tokens;
 
     for _ in 0..max_tokens {
         let next = sample_next(&last_logits, temp, &mut rng);
@@ -558,6 +638,7 @@ pub(crate) fn run_decode<D: Decoder>(
         last_logits = decoder
             .decode(state, next)
             .map_err(|e| format!("decode failed: {e}"))?;
+        fed_tokens.push(next);
 
         // Progress reporter (todo #64): ONE line per token — the bench
         // harness computes per-token deltas from these, and the old 10 s
@@ -606,11 +687,15 @@ pub(crate) fn run_decode<D: Decoder>(
         }
     }
     let _ = std::io::stdout().flush();
-    Ok(DecodeOutcome {
-        text: raw,
-        tokens: tokens_generated,
-        hit_stop,
-    })
+    Ok((
+        DecodeOutcome {
+            text: raw,
+            tokens: tokens_generated,
+            hit_stop,
+        },
+        fed_tokens,
+        last_logits,
+    ))
 }
 
 /// Card memory from `nvidia-smi`, in GiB: `(used, total)`.
@@ -685,6 +770,10 @@ pub struct GpuCtx {
     /// arm is decided at construction; the source owns its model handle
     /// (Arc), never a borrow of the context.
     pub(crate) blocks: Box<dyn crate::barellm_loader::BlockSource>,
+    /// Conversation prefix KV + GDN state cache (`serve` reuse across
+    /// requests); `None` when disabled (`BARELLM_NO_PREFIX_CACHE` at
+    /// construction, or the runtime toggle).
+    pub(crate) prefix_cache: std::cell::RefCell<Option<crate::prefix_cache::PrefixCache>>,
 }
 
 /// VRAM held back for the non-expert decode state — per-token block
@@ -1100,6 +1189,13 @@ impl GpuCtx {
             vram_experts,
             context_tokens: plan_out.max_context_tokens as usize,
             blocks,
+            prefix_cache: std::cell::RefCell::new(
+                if std::env::var_os("BARELLM_NO_PREFIX_CACHE").is_some() {
+                    None
+                } else {
+                    Some(crate::prefix_cache::PrefixCache::new())
+                },
+            ),
         })
     }
 }
@@ -1147,6 +1243,23 @@ impl Engine {
             #[cfg(feature = "gpu")]
             gpu: None,
         }
+    }
+
+    /// Toggle the conversation prefix cache (GPU path; no-op on CPU).
+    /// `BARELLM_NO_PREFIX_CACHE` still wins — a re-enable under the knob
+    /// keeps the cache off.
+    pub fn set_prefix_cache_enabled(&self, enabled: bool) {
+        #[cfg(feature = "gpu")]
+        if let Some(ctx) = self.gpu.as_ref() {
+            *ctx.prefix_cache.borrow_mut() =
+                if enabled && std::env::var_os("BARELLM_NO_PREFIX_CACHE").is_none() {
+                    Some(crate::prefix_cache::PrefixCache::new())
+                } else {
+                    None
+                };
+        }
+        #[cfg(not(feature = "gpu"))]
+        let _ = enabled;
     }
 
     /// Auto-detect GPU (gen precedent): on any failure (no CUDA, floor
@@ -1266,6 +1379,33 @@ impl Engine {
         Ok(prompt_ids)
     }
 
+    /// Token length of the rendered conversation history WITHOUT the
+    /// generation prompt — the clean structural boundary the prefix cache
+    /// snapshots `prompt_end` at. The BPE can merge the generation prompt's
+    /// trailing token with the next turn's opening token, so the full prompt
+    /// runs one token past the reusable history; snapshotting at that merged
+    /// end makes the next turn's prefix match miss by exactly the merge.
+    /// Raw-prompt (completions) requests have no chat chrome, so the whole
+    /// prompt IS the history. Falls back to `pf_len` (no split) when the
+    /// render fails or the history does not split the prompt.
+    #[cfg(feature = "gpu")]
+    fn history_prefix_len(&self, req: &ApiRequest, pf_len: usize) -> usize {
+        if req.raw_prompt {
+            return pf_len;
+        }
+        match render(&req.messages, req.tools.as_deref(), false, req.enable_thinking) {
+            Ok(hist) => {
+                let h_len = crate::prefix_cache::prompt_to_u32(&self.vocab.encode(&hist)).len();
+                if h_len > 0 && h_len < pf_len {
+                    h_len
+                } else {
+                    pf_len
+                }
+            }
+            Err(_) => pf_len,
+        }
+    }
+
     /// Run the shared decode loop for one request against either backend
     /// (`gpu.is_some()` -> GPU mirror, else CPU reference), streaming each
     /// piece to `emit`. Same sampling/seed/stop semantics as `gen` — this
@@ -1332,7 +1472,88 @@ impl Engine {
                 ple_rows: &ple_rows,
                 experts: &ctx.experts,
             };
-            let outcome = run_decode(
+
+            // Conversation prefix reuse: this request's prompt may start
+            // with a prefix an earlier request already prefilled — its KV
+            // rings + GDN state live in `ctx.prefix_cache`. On a hit the
+            // checkpoint is restored into `state` + KV and only the new
+            // suffix is prefilled.
+            let pf_tokens = crate::prefix_cache::prompt_to_u32(prompt_ids);
+            let cache_enabled = ctx.prefix_cache.borrow().is_some();
+            let mut prefix_len = 0usize;
+            let mut initial_logits: Option<Vec<f32>> = None;
+            if cache_enabled {
+                let hit = {
+                    let guard = ctx.prefix_cache.borrow();
+                    guard
+                        .as_ref()
+                        .and_then(|c| c.best_match(&pf_tokens))
+                        .map(|(ckpt, pos)| {
+                            (
+                                pos,
+                                ckpt.state.clone(),
+                                ckpt.kv_rings.clone(),
+                                (pos == pf_tokens.len()).then(|| ckpt.last_logits.clone()),
+                            )
+                        })
+                };
+                if let Some((pos, ckpt_state, ckpt_rings, ckpt_logits)) = hit {
+                    let truncated = ctx.gpu.kv.borrow_mut().truncate_to(pos, &ckpt_rings);
+                    let synced =
+                        truncated && ctx.gpu.force_sync_gdn_dev(&ckpt_state.gdn, pos).is_ok();
+                    if synced {
+                        state = ckpt_state;
+                        prefix_len = pos;
+                        initial_logits = ckpt_logits;
+                        crate::status_log::status(&format!(
+                            "barellm serve: prefix cache hit: reused {pos}/{} prompt tokens (prefill {} new)",
+                            pf_tokens.len(),
+                            pf_tokens.len().saturating_sub(pos),
+                        ));
+                    } else {
+                        if let Some(c) = ctx.prefix_cache.borrow_mut().as_mut() {
+                            c.clear();
+                        }
+                        crate::status_log::status(&format!(
+                            "barellm serve: prefix cache miss (restore fallback): prefill {} tokens",
+                            pf_tokens.len(),
+                        ));
+                    }
+                } else {
+                    crate::status_log::status(&format!(
+                        "barellm serve: prefix cache miss: prefill {} tokens",
+                        pf_tokens.len(),
+                    ));
+                }
+            }
+
+            // Prompt-end snapshot: taken inside the decode callback right
+            // after prefill (only when the cache is live) so the next
+            // request can reuse this prompt's KV + GDN state.
+            let mut prompt_end_ckpt: Option<crate::prefix_cache::StateCheckpoint> = None;
+            let on_prompt_done =
+                |st: &mut barellm_core::model::graph::DecodeState, logits: &[f32]| {
+                    if !cache_enabled {
+                        return;
+                    }
+                    if ctx.gpu.download_gdn_dev(&mut st.gdn).unwrap_or(false) {
+                        if let Some(kv_rings) = ctx.gpu.kv.borrow().snapshot_rings() {
+                            prompt_end_ckpt = Some(crate::prefix_cache::StateCheckpoint {
+                                pos: st.position,
+                                state: st.clone(),
+                                kv_rings,
+                                last_logits: logits.to_vec(),
+                            });
+                        }
+                    }
+                };
+
+            // Clean resume boundary for the prompt-end snapshot: the
+            // rendered history ends here; the generation prompt (which the
+            // BPE may merge across the boundary) is the short tail after it.
+            let checkpoint_pos = self.history_prefix_len(req, pf_tokens.len());
+
+            let outcome = run_decode_with_prefix(
                 &mut decoder,
                 prompt_ids,
                 &self.vocab,
@@ -1343,15 +1564,48 @@ impl Engine {
                 req.seed,
                 &req.stop,
                 emit,
+                prefix_len,
+                checkpoint_pos,
+                initial_logits,
+                on_prompt_done,
             );
-            if outcome.is_ok() {
-                emit_io_accounting(&IoStats {
-                    trunk_bytes: model.io_trunk_bytes() - io_trunk_before,
-                    expert_bytes: ctx.experts.borrow().io_expert_bytes() - io_expert_before,
-                    ple_bytes: ple_rows.io_ple_bytes() - io_ple_before,
-                });
+            match outcome {
+                Ok((outcome, fed_tokens, last_logits)) => {
+                    if cache_enabled {
+                        // Generation-end snapshot: only worth caching when
+                        // the run generated past the prompt (otherwise the
+                        // prompt-end checkpoint already covers the state).
+                        let mut gen_end_ckpt = None;
+                        if state.position > pf_tokens.len() {
+                            if ctx.gpu.download_gdn_dev(&mut state.gdn).unwrap_or(false) {
+                                if let Some(kv_rings) = ctx.gpu.kv.borrow().snapshot_rings() {
+                                    gen_end_ckpt = Some(crate::prefix_cache::StateCheckpoint {
+                                        pos: state.position,
+                                        state: state.clone(),
+                                        kv_rings,
+                                        last_logits,
+                                    });
+                                }
+                            }
+                        }
+                        if let Some(c) = ctx.prefix_cache.borrow_mut().as_mut() {
+                            c.update(fed_tokens, prompt_end_ckpt, gen_end_ckpt);
+                        }
+                    }
+                    emit_io_accounting(&IoStats {
+                        trunk_bytes: model.io_trunk_bytes() - io_trunk_before,
+                        expert_bytes: ctx.experts.borrow().io_expert_bytes() - io_expert_before,
+                        ple_bytes: ple_rows.io_ple_bytes() - io_ple_before,
+                    });
+                    return Ok(outcome);
+                }
+                Err(e) => {
+                    if let Some(c) = ctx.prefix_cache.borrow_mut().as_mut() {
+                        c.clear();
+                    }
+                    return Err(ApiError::Decode(e));
+                }
             }
-            return outcome.map_err(ApiError::Decode);
         }
 
         // CPU path: route-then-fetch experts with a host-LRU cache sized

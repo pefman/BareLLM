@@ -41,7 +41,7 @@ pub mod weights;
 
 pub use barellm_expert_provider::{BarellmExpertProvider, RamExpertTier};
 pub use decode::{BlockExperts, DecodeError, DecodeGpu, ExpertProvider, MoEReady, decode_token_gpu};
-pub use kv::{KvAppend, KvCacheManager};
+pub use kv::{KvAppend, KvCacheManager, KvRingSnapshot};
 pub use device::{Cuda, CudaError, DeviceBuf, ExecCtx, Stream};
 pub use kernels::{Kernel, ARCH_BLACKWELL_5080};
 pub use moe_forward::{

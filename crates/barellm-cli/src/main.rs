@@ -18,6 +18,7 @@ mod chat_template;
 mod convert;
 mod json;
 mod model_store;
+mod prefix_cache;
 mod quantize;
 mod quantize_trunk;
 mod server;
@@ -933,6 +934,7 @@ Options:
   --context N     context window in tokens (default 65536). Capped by the
                   model's context length, and by host RAM on the GPU path.
                   Advertised as context_length on GET /v1/models.
+  --no-prefix-cache    Disable conversation prefix KV/state reuse (also via BARELLM_NO_PREFIX_CACHE=1)
 
 Endpoints (OpenAI-compatible):
   GET  /health
@@ -966,6 +968,7 @@ fn serve_cmd(args: &[String]) -> i32 {
     let mut port: u16 = 8080;
     let mut model_id: Option<String> = None;
     let mut context_request: u64 = api::core::DEFAULT_CONTEXT_TOKENS;
+    let mut no_prefix_cache = false;
 
     let mut i = 0;
     while i < rest.len() {
@@ -986,6 +989,7 @@ fn serve_cmd(args: &[String]) -> i32 {
                 Some(n) => { context_request = n; i += 2; }
                 None => { eprintln!("barellm serve: --context needs a positive number of tokens"); return 1; }
             },
+            "--no-prefix-cache" => { no_prefix_cache = true; i += 1; }
             "-h" | "--help" => { print!("{SERVE_USAGE}"); return 0; }
             other if other.starts_with("--") => {
                 eprintln!("barellm serve: unknown option '{other}'");
@@ -1054,6 +1058,9 @@ fn serve_cmd(args: &[String]) -> i32 {
         None,
         configured,
     ));
+    if no_prefix_cache {
+        engine.set_prefix_cache_enabled(false);
+    }
 
     loading.store(false, std::sync::atomic::Ordering::Release);
     crate::status_log::status(&format!("barellm serve: model '{}'", engine.model_id));

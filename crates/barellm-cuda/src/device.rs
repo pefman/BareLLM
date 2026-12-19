@@ -737,6 +737,17 @@ impl ExecCtx {
         self.pinned.borrow_mut().give(p);
     }
 
+    /// Block until every op enqueued on the exec stream has completed —
+    /// a checkpoint-boundary drain (e.g. the GDN state download needs all
+    /// pending device GDN updates to have landed before its D2H reads).
+    /// NOT the per-op sync point: every `gpu_*` op ends with its one
+    /// `d2h_sync` (the NULL-stream drain); this is the rare explicit
+    /// barrier at request/checkpoint edges. Not counted in the launch
+    /// stats (it is not a D2H copy — see the counter section above).
+    pub fn sync(&self) -> Result<(), CudaError> {
+        self.stream.synchronize()
+    }
+
     /// Enqueue an asynchronous H2D copy of `pinned.len()` bytes from the
     /// pinned staging buffer into `dst`, on the exec stream. The copy is
     /// ordered after everything earlier on the stream (other uploads) and

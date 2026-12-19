@@ -13,3 +13,4 @@ AGENTS.local.md
 tools/local_coder.sh
 # Local runtime logs (tail -f logs/barellm.log)
 logs/
+tools/opencode-local.json

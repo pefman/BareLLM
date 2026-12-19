@@ -82,6 +82,10 @@ impl std::error::Error for DecodeError {}
 
 pub type Result<T> = std::result::Result<T, DecodeError>;
 
+fn cuda_err(e: crate::device::CudaError) -> DecodeError {
+    DecodeError::Cuda(e)
+}
+
 /// One trunk block's MoE routed expert weights, as borrowed slices (mirrors
 /// how the CPU graph chunks `gate_exps`/`up_exps`/`down_exps`). The decode
 /// driver obtains these from an [`ExpertProvider`] per block; in the
@@ -2275,5 +2279,82 @@ impl DecodeGpu {
         if let Some(dev) = self.gdn_dev.borrow_mut().as_mut() {
             dev.next_pos = new_pos;
         }
+    }
+
+    /// Download the device-resident GDN `ssm_state` + `conv_hist` into the
+    /// host `gdn` slice (conversation-prefix reuse, Part 1). Called ONLY
+    /// at checkpoint boundaries — NEVER per token (the whole point of
+    /// Stage 2b.2 is that these recurrent states stay in VRAM across
+    /// decode steps; a per-token download would undo the residency win).
+    ///
+    /// Returns `Ok(false)` (nothing downloaded) when no device state is
+    /// resident or any layer shape mismatches `gdn`; `Ok(true)` when
+    /// every layer's state has been copied back. Syncs the exec stream
+    /// FIRST so all pending device GDN updates have completed before the
+    /// D2H reads (the per-op `d2h_sync` drains between ops, but a
+    /// checkpoint edge is not guaranteed to sit right after one).
+    pub fn download_gdn_dev(
+        &self,
+        gdn: &mut [barellm_core::model::graph::GdnLayerState],
+    ) -> Result<bool> {
+        let slot = self.gdn_dev.borrow();
+        let dev = match slot.as_ref() {
+            Some(dev)
+                if dev.ssm_states.len() == gdn.len()
+                    && (0..gdn.len()).all(|i| {
+                        dev.ssm_states[i].len() == gdn[i].ssm_state.len()
+                            && dev.conv_hists[i].len() == gdn[i].conv_hist.len()
+                    }) =>
+            {
+                dev
+            }
+            _ => return Ok(false),
+        };
+        // Drain the exec stream: every enqueued GDN kernel update must
+        // have landed in the device states before the D2H copies read
+        // them.
+        self.exec.sync().map_err(cuda_err)?;
+        for (i, layer) in gdn.iter_mut().enumerate() {
+            dev.ssm_states[i]
+                .download(&mut layer.ssm_state)
+                .map_err(cuda_err)?;
+            dev.conv_hists[i]
+                .download(&mut layer.conv_hist)
+                .map_err(cuda_err)?;
+        }
+        Ok(true)
+    }
+
+    /// Explicitly upload the host `gdn` into the device-resident GDN
+    /// state (conversation-prefix reuse, Part 1): allocates via
+    /// [`GdnDevState::alloc_from_host`] when nothing is resident or the
+    /// layer shapes differ, else syncs in place via
+    /// [`GdnDevState::sync_from_host`]. Used at checkpoint restore — the
+    /// restored GDN state must be LIVE on the GPU at `pos` before the
+    /// next prefill or decode step reads it.
+    pub fn force_sync_gdn_dev(
+        &self,
+        gdn: &[barellm_core::model::graph::GdnLayerState],
+        pos: usize,
+    ) -> Result<()> {
+        let mut slot = self.gdn_dev.borrow_mut();
+        let shapes_match = match slot.as_ref() {
+            Some(dev) => {
+                dev.ssm_states.len() == gdn.len()
+                    && (0..gdn.len()).all(|i| {
+                        dev.ssm_states[i].len() == gdn[i].ssm_state.len()
+                            && dev.conv_hists[i].len() == gdn[i].conv_hist.len()
+                    })
+            }
+            None => false,
+        };
+        if shapes_match {
+            slot.as_mut()
+                .expect("shapes_match implies Some")
+                .sync_from_host(gdn, pos)?;
+        } else {
+            *slot = Some(GdnDevState::alloc_from_host(gdn, pos)?);
+        }
+        Ok(())
     }
 }

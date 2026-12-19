@@ -185,6 +185,27 @@ pub enum KvAppend {
     Degrade,
 }
 
+/// Host-side snapshot of ONE QSA layer's bounded indexer ring
+/// (conversation-prefix reuse, Part 1): the ring contents + the ring's
+/// coverage counter and geometry. Taken at a checkpoint boundary
+/// ([`KvCacheManager::snapshot_rings`]) and restored by
+/// [`KvCacheManager::truncate_to`] when a prefix is reused — the ring is
+/// the only per-layer indexer state the GPU path keeps outside the graph
+/// caches, so snapshotting it is what makes the device-side prefix
+/// resumable at an arbitrary cell count.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KvRingSnapshot {
+    /// Ring contents: `kpool * idx_dim` floats, cell `c` at element offset
+    /// `(c % kpool) * idx_dim` (the live ring layout — see [`LayerSlot`]).
+    pub ring: Vec<f32>,
+    /// Indexer cells appended when the snapshot was taken.
+    pub ring_cells: usize,
+    /// This layer's indexer pool depth (ring row count).
+    pub kpool: usize,
+    /// This layer's indexer key row width.
+    pub idx_dim: usize,
+}
+
 /// The decode mirror's KV cache manager (todo #35): one per
 /// [`DecodeGpu`](crate::decode::DecodeGpu) (behind a `RefCell`, like
 /// [`ResidencyState`](crate::weights::ResidencyState) — decode takes
@@ -455,6 +476,59 @@ impl KvCacheManager {
         let mut gathered = vec![0.0; kpool.saturating_mul(idx_dim)];
         gathered.copy_from_slice(&slot.ring[..kpool * idx_dim]);
         gathered
+    }
+
+    /// Snapshot every slot's indexer ring at the current checkpoint
+    /// boundary (conversation-prefix reuse, Part 1). `None` when the
+    /// manager is not in device mode (idle / degraded host) or has no
+    /// slots — there is nothing device-side to snapshot; the caller keeps
+    /// the graph's own host state as the source of truth.
+    pub fn snapshot_rings(&self) -> Option<Vec<KvRingSnapshot>> {
+        if !self.device_mode() || self.slots.is_empty() {
+            return None;
+        }
+        Some(
+            self.slots
+                .iter()
+                .map(|s| KvRingSnapshot {
+                    ring: s.ring.clone(),
+                    ring_cells: s.ring_cells,
+                    kpool: s.kpool,
+                    idx_dim: s.idx_dim,
+                })
+                .collect(),
+        )
+    }
+
+    /// Truncate the device-resident prefix to `cells` and restore each
+    /// slot's ring from `rings` (conversation-prefix reuse, Part 1).
+    /// All-or-nothing: every slot must pass [`can_truncate_slot`] (live
+    /// k/v buffers, capacity and `filled` coverage all ≥ `cells`) AND the
+    /// ring count must match the slot count — any failure returns
+    /// `false` WITHOUT mutating anything (the prefix stays exactly as it
+    /// was, so the caller can fall back to re-decoding). On success each
+    /// slot's `filled` becomes `cells` and its ring/geometry are replaced
+    /// by the snapshot's.
+    pub fn truncate_to(&mut self, cells: usize, rings: &[KvRingSnapshot]) -> bool {
+        if !self.device_mode() || self.slots.len() != rings.len() || self.slots.is_empty() {
+            return false;
+        }
+        // Verify EVERY slot first — a rejection mid-way must not mutate
+        // anything (the whole prefix truncation is one transaction).
+        for slot in &self.slots {
+            let has_buffers = slot.k.is_some() && slot.v.is_some();
+            if !can_truncate_slot(has_buffers, slot.cap, slot.filled, cells) {
+                return false;
+            }
+        }
+        for (slot, snap) in self.slots.iter_mut().zip(rings.iter()) {
+            slot.filled = cells;
+            slot.ring = snap.ring.clone();
+            slot.ring_cells = snap.ring_cells;
+            slot.kpool = snap.kpool;
+            slot.idx_dim = snap.idx_dim;
+        }
+        true
     }
 
     /// Try to append this token's k/v rows device-side (the per-token entry
@@ -931,6 +1005,17 @@ pub(crate) fn reset_slot_state(filled: &mut usize, cap: &mut usize, has_buffers:
     }
 }
 
+/// Prefix-truncation eligibility for one slot (pure — unit-tested without
+/// a GPU): may this slot be truncated to `cells`? True iff the slot has
+/// live k/v device buffers, its capacity covers the target, and its
+/// appended history covers the target (`filled >= cells` — a slot that
+/// only holds `filled` cells cannot be truncated TO `cells` without
+/// inventing rows). Used by [`KvCacheManager::truncate_to`] as the
+/// per-slot check of the all-or-nothing truncation.
+pub(crate) fn can_truncate_slot(has_buffers: bool, cap: usize, filled: usize, target: usize) -> bool {
+    has_buffers && cap >= target && filled >= target
+}
+
 /// The growth gate (pure — unit-tested without a GPU): may the cache grow to
 /// `new_total` bytes? Two checks (T2.4 conservatism precedent):
 /// (a) `new_total <= budget` = the init-time budget (a quarter of the free
@@ -1237,6 +1322,103 @@ mod tests {
         mgr.reset_slot_for_new_request(0);
         assert_eq!(mgr.slots[0].filled, 0);
         assert_eq!(mgr.slots[0].cap, 0);
+    }
+
+    /// Prefix-truncation eligibility: the pure [`can_truncate_slot`]
+    /// helper's truth table, every boundary inclusive/exclusive case
+    /// pinned (conversation-prefix reuse, Part 1).
+    #[test]
+    fn can_truncate_slot_checks_buffers_cap_and_filled() {
+        // All three conditions hold: truncate allowed.
+        assert!(can_truncate_slot(true, 16, 10, 4));
+        // Exact match on every quantity (target == filled == cap).
+        assert!(can_truncate_slot(true, 4, 4, 4));
+        // target < filled <= cap: still allowed (the prefix is longer
+        // than the target — truncating drops the tail rows).
+        assert!(can_truncate_slot(true, 8, 8, 5));
+        assert!(can_truncate_slot(true, 8, 5, 5));
+        // target == 0: trivially covered with live buffers (and required
+        // without them — a zero-cell prefix has nothing to read).
+        assert!(can_truncate_slot(true, 16, 10, 0));
+        assert!(!can_truncate_slot(false, 16, 10, 0));
+        // Missing buffers: never truncatable (no device rows to keep).
+        assert!(!can_truncate_slot(false, 16, 16, 4));
+        // cap < target: the buffers do not reach the target.
+        assert!(!can_truncate_slot(true, 4, 4, 8));
+        // filled < target: the history does not reach the target.
+        assert!(!can_truncate_slot(true, 16, 3, 4));
+    }
+
+    /// [`KvCacheManager::snapshot_rings`] is `None` outside device mode
+    /// (idle / sticky host degrade) and when there are no slots; in
+    /// device mode it returns one snapshot per slot with the ring's
+    /// contents, coverage counter, and geometry.
+    #[test]
+    fn snapshot_rings_returns_none_when_not_device_mode() {
+        // Idle (never synced): None.
+        let mgr = KvCacheManager::new();
+        assert!(!mgr.device_mode());
+        assert!(mgr.snapshot_rings().is_none());
+        // Host (sticky degrade): None even with slots present.
+        let mut mgr = ring_manager(1);
+        mgr.mode = KvMode::Host;
+        assert!(mgr.snapshot_rings().is_none());
+        // Device mode but no slots: None.
+        let mgr = ring_manager(0);
+        assert!(mgr.device_mode());
+        assert!(mgr.snapshot_rings().is_none());
+        // Device mode with slots: Some, one snapshot per slot.
+        let mut mgr = ring_manager(2);
+        mgr.index_append(0, 0, &vec![1.0, 2.0], 2, 4);
+        mgr.index_append(1, 0, &vec![3.0, 4.0], 2, 8);
+        let snaps = mgr.snapshot_rings().expect("device mode snapshots rings");
+        assert_eq!(snaps.len(), 2);
+        assert_eq!(snaps[0].ring_cells, 1);
+        assert_eq!(snaps[0].kpool, 4);
+        assert_eq!(snaps[0].idx_dim, 2);
+        assert_eq!(snaps[0].ring.len(), 4 * 2);
+        assert_eq!(&snaps[0].ring[..2], &[1.0, 2.0]);
+        assert_eq!(snaps[1].ring_cells, 1);
+        assert_eq!(snaps[1].kpool, 8);
+        assert_eq!(snaps[1].idx_dim, 2);
+        assert_eq!(&snaps[1].ring[..2], &[3.0, 4.0]);
+    }
+
+    /// [`KvCacheManager::truncate_to`] rejects non-device modes, a
+    /// ring/slot count mismatch, empty slots, and any slot that fails
+    /// [`can_truncate_slot`] — WITHOUT mutating anything on rejection.
+    #[test]
+    fn truncate_to_returns_false_on_length_mismatch_or_non_device() {
+        let rings = vec![KvRingSnapshot {
+            ring: vec![0.0; 8],
+            ring_cells: 2,
+            kpool: 4,
+            idx_dim: 2,
+        }];
+        // Idle: false (one ring, no slots).
+        let mut mgr = KvCacheManager::new();
+        assert!(!mgr.truncate_to(2, &rings));
+        // Host (sticky degrade): false even with a matching slot count.
+        let mut mgr = ring_manager(1);
+        mgr.mode = KvMode::Host;
+        assert!(!mgr.truncate_to(2, &rings));
+        // Device mode, ring count != slot count: false, nothing mutated.
+        let mut mgr = ring_manager(2);
+        mgr.slots[0].filled = 8;
+        mgr.slots[1].filled = 8;
+        assert!(!mgr.truncate_to(4, &rings));
+        assert_eq!(mgr.slots[0].filled, 8, "rejected truncate must not mutate");
+        assert_eq!(mgr.slots[1].filled, 8, "rejected truncate must not mutate");
+        // Device mode, no slots: false even with an empty ring slice.
+        let mut mgr = ring_manager(0);
+        assert!(!mgr.truncate_to(4, &[]));
+        // Device mode, bufferless slot (hand-built manager): the
+        // can_truncate_slot buffers check fails → false, nothing mutated.
+        let mut mgr = ring_manager(1);
+        mgr.slots[0].filled = 8;
+        mgr.slots[0].cap = 8;
+        assert!(!mgr.truncate_to(4, &rings));
+        assert_eq!(mgr.slots[0].filled, 8, "rejected truncate must not mutate");
     }
 
     /// Sizing math: the verified shape's initial allocation and per-token
