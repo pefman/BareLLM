@@ -69,12 +69,14 @@ use crate::sys::CUdeviceptr;
 /// [`ExpertDev`](crate::moe_forward::ExpertDev)).
 #[derive(Debug, Clone, Copy)]
 pub struct ResolvedMat {
-    /// Device pointer to `rows * cols` contiguous f32.
+    /// Device pointer to `rows * cols` contiguous f32 or BF16 (u16).
     pub ptr: CUdeviceptr,
     /// Row count.
     pub rows: usize,
     /// Column count.
     pub cols: usize,
+    /// True when resident weights are stored as BF16 (`u16`), false for f32.
+    pub bf16: bool,
 }
 
 /// Copyable bundle of the resident top weights (todo #32): what
@@ -168,6 +170,55 @@ impl Mat {
             ptr: self.buf.as_ptr(),
             rows: self.rows,
             cols: self.cols,
+            bf16: false,
+        }
+    }
+}
+
+/// Round f32 to BF16 (IEEE round-to-nearest-even). Exact round-trip for any
+/// weight originally stored as BF16 in `.barellm`.
+#[inline]
+pub(crate) fn f32_to_bf16_rne(v: f32) -> u16 {
+    let bits = v.to_bits();
+    if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
+        return ((bits >> 16) | 0x0040) as u16;
+    }
+    let lsb = (bits >> 16) & 1;
+    let bias = 0x7FFF + lsb;
+    (bits.wrapping_add(bias) >> 16) as u16
+}
+
+/// One uploaded BF16 weight matrix (2 bytes/elem in VRAM — halves trunk & LM
+/// head VRAM and memory bandwidth on Blackwell).
+struct MatBf16 {
+    buf: DeviceBuf<u16>,
+    rows: usize,
+    cols: usize,
+}
+
+impl MatBf16 {
+    fn upload(name: &str, src: &[f32], rows: usize, cols: usize) -> Result<MatBf16, CudaError> {
+        let want = rows
+            .checked_mul(cols)
+            .ok_or_else(|| shape_err(name, "row×col overflow"))?;
+        if src.len() != want {
+            return Err(shape_err(
+                name,
+                &format!("length {} != {}×{}", src.len(), rows, cols),
+            ));
+        }
+        let bf16: Vec<u16> = src.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        let buf = DeviceBuf::new(bf16.len())?;
+        buf.upload(&bf16)?;
+        Ok(MatBf16 { buf, rows, cols })
+    }
+
+    fn resolved(&self) -> ResolvedMat {
+        ResolvedMat {
+            ptr: self.buf.as_ptr(),
+            rows: self.rows,
+            cols: self.cols,
+            bf16: true,
         }
     }
 }
@@ -182,11 +233,11 @@ fn shape_err(name: &str, detail: &str) -> CudaError {
 
 /// The model's top weights, resident in VRAM (uploaded once per model).
 pub struct ResidentTop {
-    /// `output.weight` `[vocab_size × n_embd]` — the logits matvec.
-    output: Mat,
-    /// `output_hc_up.weight` `[hc_dim × hc_lr]`.
+    /// `output.weight` `[vocab_size × n_embd]` — BF16 logits matvec.
+    output: MatBf16,
+    /// `output_hc_up.weight` `[hc_dim × hc_lr]` (f32 matmul).
     out_hc_up: Mat,
-    /// `output_hc_down.weight` `[hc_lr × hc_dim]`.
+    /// `output_hc_down.weight` `[hc_lr × hc_dim]` (f32 matmul).
     out_hc_down: Mat,
 }
 
@@ -196,7 +247,7 @@ impl ResidentTop {
         let hc_dim = cfg.hc_dim();
         let lr = cfg.hc_lowrank;
         Ok(ResidentTop {
-            output: Mat::upload("output", &top.output, top.vocab_size, dim)?,
+            output: MatBf16::upload("output", &top.output, top.vocab_size, dim)?,
             out_hc_up: Mat::upload("output_hc_up", &top.out_hc_up, hc_dim, lr)?,
             out_hc_down: Mat::upload("output_hc_down", &top.out_hc_down, lr, hc_dim)?,
         })
@@ -223,23 +274,24 @@ pub struct ResidentBlock {
     hc_attn_down_inject: Mat,
     hc_ffn_up: Mat,
     hc_ffn_down_inject: Mat,
-    // Router.
-    ffn_gate_inp: Mat,
-    // GDN (linear-layer) extras.
-    attn_qkv_gate: Option<Mat>,
-    ssm_beta_alpha: Option<Mat>,
-    ssm_out: Option<Mat>,
-    // QSA (full-attention) extras.
-    attn_q: Option<Mat>,
-    attn_k: Option<Mat>,
-    attn_v: Option<Mat>,
-    attn_output: Option<Mat>,
-    index_q: Option<Mat>,
-    index_k: Option<Mat>,
-    sh_gate: Option<Mat>,
-    sh_up: Option<Mat>,
-    sh_down: Option<Mat>,
-    ffn_gate_shexp: Option<Mat>,
+    // Router (BF16).
+    ffn_gate_inp: MatBf16,
+    // GDN (linear-layer) extras (BF16).
+    attn_qkv_gate: Option<MatBf16>,
+    ssm_beta_alpha: Option<MatBf16>,
+    ssm_out: Option<MatBf16>,
+    // QSA (full-attention) extras (BF16).
+    attn_q: Option<MatBf16>,
+    attn_k: Option<MatBf16>,
+    attn_v: Option<MatBf16>,
+    attn_output: Option<MatBf16>,
+    index_q: Option<MatBf16>,
+    index_k: Option<MatBf16>,
+    // Shared expert (BF16; present on all 40 Qwen4 layers).
+    sh_gate: Option<MatBf16>,
+    sh_up: Option<MatBf16>,
+    sh_down: Option<MatBf16>,
+    ffn_gate_shexp: Option<MatBf16>,
 }
 
 impl ResidentBlock {
@@ -273,7 +325,7 @@ impl ResidentBlock {
                 lr + hc,
                 hc_dim,
             )?,
-            ffn_gate_inp: Mat::upload("ffn_gate_inp", &blk.ffn_gate_inp, cfg.n_experts, dim)?,
+            ffn_gate_inp: MatBf16::upload("ffn_gate_inp", &blk.ffn_gate_inp, cfg.n_experts, dim)?,
             attn_qkv_gate: None,
             ssm_beta_alpha: None,
             ssm_out: None,
@@ -297,10 +349,10 @@ impl ResidentBlock {
             && !blk.ffn_gate_inp_shexp.is_empty()
         {
             let n_ff = blk.sh_gate.len() / dim;
-            b.sh_gate = Some(Mat::upload("sh_gate", &blk.sh_gate, n_ff, dim)?);
-            b.sh_up = Some(Mat::upload("sh_up", &blk.sh_up, n_ff, dim)?);
-            b.sh_down = Some(Mat::upload("sh_down", &blk.sh_down, dim, n_ff)?);
-            b.ffn_gate_shexp = Some(Mat::upload(
+            b.sh_gate = Some(MatBf16::upload("sh_gate", &blk.sh_gate, n_ff, dim)?);
+            b.sh_up = Some(MatBf16::upload("sh_up", &blk.sh_up, n_ff, dim)?);
+            b.sh_down = Some(MatBf16::upload("sh_down", &blk.sh_down, dim, n_ff)?);
+            b.ffn_gate_shexp = Some(MatBf16::upload(
                 "ffn_gate_inp_shexp",
                 &blk.ffn_gate_inp_shexp,
                 1,
@@ -310,56 +362,56 @@ impl ResidentBlock {
         // Family extras are mutually exclusive per block (the same predicates
         // the decode loop dispatches on).
         if cfg.layer_is_linear(bid) {
-            b.attn_qkv_gate = Some(Mat::upload(
+            b.attn_qkv_gate = Some(MatBf16::upload(
                 "attn_qkv_gate",
                 required("attn_qkv_gate", &blk.attn_qkv_gate)?,
                 GDN_CONV_DIM + GDN_VALUE_DIM,
                 dim,
             )?);
-            b.ssm_beta_alpha = Some(Mat::upload(
+            b.ssm_beta_alpha = Some(MatBf16::upload(
                 "ssm_beta_alpha",
                 required("ssm_beta_alpha", &blk.ssm_beta_alpha)?,
                 2 * cfg.ssm_dt_rank,
                 dim,
             )?);
-            b.ssm_out = Some(Mat::upload(
+            b.ssm_out = Some(MatBf16::upload(
                 "ssm_out",
                 required("ssm_out", &blk.ssm_out)?,
                 dim,
                 cfg.ssm_inner,
             )?);
         } else if cfg.layer_is_full_attention(bid) {
-            b.attn_q = Some(Mat::upload(
+            b.attn_q = Some(MatBf16::upload(
                 "attn_q",
                 required("attn_q", &blk.attn_q)?,
                 cfg.n_head * 2 * cfg.key_length,
                 dim,
             )?);
-            b.attn_k = Some(Mat::upload(
+            b.attn_k = Some(MatBf16::upload(
                 "attn_k",
                 required("attn_k", &blk.attn_k)?,
                 cfg.n_head_kv * cfg.key_length,
                 dim,
             )?);
-            b.attn_v = Some(Mat::upload(
+            b.attn_v = Some(MatBf16::upload(
                 "attn_v",
                 required("attn_v", &blk.attn_v)?,
                 cfg.n_head_kv * cfg.key_length,
                 dim,
             )?);
-            b.attn_output = Some(Mat::upload(
+            b.attn_output = Some(MatBf16::upload(
                 "attn_output",
                 required("attn_output", &blk.attn_output)?,
                 dim,
                 cfg.n_head * cfg.key_length,
             )?);
-            b.index_q = Some(Mat::upload(
+            b.index_q = Some(MatBf16::upload(
                 "index_q",
                 required("index_q", &blk.index_q)?,
                 cfg.indexer_heads * cfg.indexer_key_dim,
                 dim,
             )?);
-            b.index_k = Some(Mat::upload(
+            b.index_k = Some(MatBf16::upload(
                 "index_k",
                 required("index_k", &blk.index_k)?,
                 cfg.indexer_key_dim,
@@ -693,8 +745,8 @@ mod tests {
     fn resident_bytes_matches_hand_computation() {
         let cfg = verified_cfg();
         let top = top_stub(2, 2048, 16, 16);
-        let blocks_expected: usize = 30 * 183_246_848 + 10 * 162_799_616;
-        assert_eq!(resident_bytes(&cfg, &top), blocks_expected + 16_512);
+        let blocks_expected: usize = 30 * 108_531_712 + 10 * 98_308_096;
+        assert_eq!(resident_bytes(&cfg, &top), blocks_expected + 8_320);
     }
 
     /// The sizing math tracks the model shape: doubling the trunk count
@@ -715,7 +767,7 @@ mod tests {
         cfg2.compress_ratios.resize(cfg2.block_count, 0);
         assert_eq!(
             resident_bytes(&cfg2, &top),
-            base + (30 * 183_246_848 + 10 * 162_799_616),
+            base + (30 * 108_531_712 + 10 * 98_308_096),
             "doubling the trunk must add one more trunk's worth of block bytes"
         );
     }

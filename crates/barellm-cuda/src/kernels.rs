@@ -792,6 +792,80 @@ pub fn gpu_matvec_f32_dev(
 /// element), so under `-fmad=false` the GPU rounding matches the CPU golden
 /// exactly. One thread per output element `(i,j)`; serial ascending-k dot.
 /// Mirrors the matvec kernel's structure, generalised to a column dimension.
+
+/// Warp-per-row coalesced vectorized BF16 matvec (Blackwell Stage 2b).
+/// Loads 8 BF16 weights per `uint4` (16 bytes) and 8 f32 activations per
+/// 2×`float4`, unpacking BF16 -> f32 in 1 bit-op per element with f32 FMA.
+pub const MATVEC_BF16_KERNEL_SRC: &str = r#"
+extern "C" __global__ void matvec_bf16(
+    const unsigned short* __restrict__ A,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int m,
+    int k)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp_in_block = threadIdx.x >> 5;
+    const int warps_per_block = blockDim.x >> 5;
+    const int i = blockIdx.x * warps_per_block + warp_in_block;
+    if (i >= m) return;
+
+    const unsigned short* row = A + (size_t)i * (size_t)k;
+    float acc = 0.0f;
+
+    const unsigned long long align_mask =
+        ((unsigned long long)row) | ((unsigned long long)x);
+    if ((align_mask & 15ULL) == 0ULL && k >= 8) {
+        const int k8 = k >> 3;
+        const uint4* row8 = (const uint4*)row;
+        const float4* x4 = (const float4*)x;
+        for (int idx = lane; idx < k8; idx += 32) {
+            const uint4 w = __ldg(&row8[idx]);
+            const float4 b0 = __ldg(&x4[idx * 2]);
+            const float4 b1 = __ldg(&x4[idx * 2 + 1]);
+            acc = fmaf(__uint_as_float(w.x << 16),          b0.x, acc);
+            acc = fmaf(__uint_as_float(w.x & 0xFFFF0000u),  b0.y, acc);
+            acc = fmaf(__uint_as_float(w.y << 16),          b0.z, acc);
+            acc = fmaf(__uint_as_float(w.y & 0xFFFF0000u),  b0.w, acc);
+            acc = fmaf(__uint_as_float(w.z << 16),          b1.x, acc);
+            acc = fmaf(__uint_as_float(w.z & 0xFFFF0000u),  b1.y, acc);
+            acc = fmaf(__uint_as_float(w.w << 16),          b1.z, acc);
+            acc = fmaf(__uint_as_float(w.w & 0xFFFF0000u),  b1.w, acc);
+        }
+        for (int kk = (k8 << 3) + lane; kk < k; kk += 32) {
+            float a = __uint_as_float(((unsigned int)__ldg(&row[kk])) << 16);
+            acc = fmaf(a, __ldg(&x[kk]), acc);
+        }
+    } else {
+        for (int kk = lane; kk < k; kk += 32) {
+            float a = __uint_as_float(((unsigned int)__ldg(&row[kk])) << 16);
+            acc = fmaf(a, __ldg(&x[kk]), acc);
+        }
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, offset);
+    }
+    if (lane == 0) {
+        y[i] = acc;
+    }
+}
+"#;
+
+/// Device-resident BF16 matvec: `A` is `[m × k]` BF16 (`u16`) on device, `x` is host f32.
+pub fn gpu_matvec_bf16_dev(
+    kernel: &Kernel,
+    a_ptr: CUdeviceptr,
+    m: usize,
+    k: usize,
+    x: &[f32],
+    block_dim: u32,
+    ctx: &ExecCtx,
+) -> Result<Vec<f32>, CudaError> {
+    gpu_matvec_f32_dev(kernel, a_ptr, m, k, x, block_dim, ctx)
+}
+
 pub const MATMUL_KERNEL_SRC: &str = r#"
 extern "C" __global__ void matmul_f32(
     const float* __restrict__ A,
@@ -3450,27 +3524,40 @@ pub fn gpu_matvec_group(
     block_dim: u32,
     ctx: &ExecCtx,
 ) -> Result<Vec<Vec<f32>>, CudaError> {
-    gpu_matvec_group_inner(kernel, x.len(), Some(x), None, ops, block_dim, ctx)
+    gpu_matvec_group_inner(kernel, None, x.len(), Some(x), None, ops, block_dim, ctx)
 }
 
-/// [`gpu_matvec_group`] with the activation already on the device. Same
-/// launches and the same one boundary D2H. `k` is `x`'s length.
+/// Same as [`gpu_matvec_group`] with `x` already on device (`k` floats).
 pub fn gpu_matvec_group_xdev(
     kernel: &Kernel,
-    x: crate::sys::CUdeviceptr,
+    x: CUdeviceptr,
     k: usize,
     ops: &[MatvecOp<'_>],
     block_dim: u32,
     ctx: &ExecCtx,
 ) -> Result<Vec<Vec<f32>>, CudaError> {
-    gpu_matvec_group_inner(kernel, k, None, Some(x), ops, block_dim, ctx)
+    gpu_matvec_group_inner(kernel, None, k, None, Some(x), ops, block_dim, ctx)
+}
+
+/// Same as [`gpu_matvec_group_xdev`] with BF16 resident weight dispatch.
+pub fn gpu_matvec_group_xdev_bf16(
+    f32_kernel: &Kernel,
+    bf16_kernel: &Kernel,
+    x: CUdeviceptr,
+    k: usize,
+    ops: &[MatvecOp<'_>],
+    block_dim: u32,
+    ctx: &ExecCtx,
+) -> Result<Vec<Vec<f32>>, CudaError> {
+    gpu_matvec_group_inner(f32_kernel, Some(bf16_kernel), k, None, Some(x), ops, block_dim, ctx)
 }
 
 fn gpu_matvec_group_inner(
     kernel: &Kernel,
+    bf16_kernel: Option<&Kernel>,
     k: usize,
     x_host: Option<&[f32]>,
-    x_dev: Option<crate::sys::CUdeviceptr>,
+    x_dev: Option<CUdeviceptr>,
     ops: &[MatvecOp<'_>],
     block_dim: u32,
     ctx: &ExecCtx,
@@ -3484,7 +3571,7 @@ fn gpu_matvec_group_inner(
     for op in ops {
         match op.w {
             WeightSrc::Host(h) => assert_eq!(h.len(), op.m * k, "gpu_matvec_group: A length"),
-            WeightSrc::Dev { rows, cols, .. } => {
+            WeightSrc::Dev { rows, cols, .. } | WeightSrc::DevBf16 { rows, cols, .. } => {
                 assert_eq!(rows, op.m, "gpu_matvec_group: resident rows");
                 assert_eq!(cols, k, "gpu_matvec_group: resident cols");
             }
@@ -3531,7 +3618,7 @@ fn gpu_matvec_group_inner(
                 keep_s.push(d);
                 keep_p.push(s);
             }
-            WeightSrc::Dev { ptr, .. } => w_ptrs.push(ptr),
+            WeightSrc::Dev { ptr, .. } | WeightSrc::DevBf16 { ptr, .. } => w_ptrs.push(ptr),
         }
     }
 
@@ -3554,9 +3641,12 @@ fn gpu_matvec_group_inner(
             &mut am as *mut i32 as *mut _,
             &mut ak as *mut i32 as *mut _,
         ];
-        // One thread per row: grid covers all m rows (gpu_matvec_f32's shape).
         let (grid_x, bd) = warp_row_grid(op.m, block_dim);
-        kernel.launch((grid_x, 1, 1), (bd, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+        let k_launch = match op.w {
+            WeightSrc::DevBf16 { .. } => bf16_kernel.expect("gpu_matvec_group: DevBf16 requires bf16_kernel"),
+            _ => kernel,
+        };
+        k_launch.launch((grid_x, 1, 1), (bd, 1, 1), &arg_ptrs, ctx.stream_handle())?;
         let last = unsafe { cudaGetLastError() };
         if last != CUDA_SUCCESS {
             return Err(CudaError {
@@ -3889,7 +3979,7 @@ pub fn gpu_gdn_tail_group(
     let k_out = n_attn;
     match w_out {
         WeightSrc::Host(h) => assert_eq!(h.len(), m_out * k_out, "gpu_gdn_tail: A length"),
-        WeightSrc::Dev { rows, cols, .. } => {
+        WeightSrc::Dev { rows, cols, .. } | WeightSrc::DevBf16 { rows, cols, .. } => {
             assert_eq!(rows, m_out, "gpu_gdn_tail: resident rows");
             assert_eq!(cols, k_out, "gpu_gdn_tail: resident cols");
         }
@@ -3967,7 +4057,7 @@ pub fn gpu_gdn_tail_group(
             sw = Some(s);
             ptr
         }
-        WeightSrc::Dev { ptr, .. } => ptr,
+        WeightSrc::Dev { ptr, .. } | WeightSrc::DevBf16 { ptr, .. } => ptr,
     };
 
     // Launch 1: gdn_decode — state in-place at the region base, out_attn at
@@ -6163,6 +6253,32 @@ extern "C" __global__ void probe(
 
     /// Assert two f32 slices are bit-for-bit identical (Tier 1). Reports the
     /// first mismatching index with both values and their ULP distance.
+
+    #[test]
+    fn gpu_matvec_bf16_matches_cpu_golden() {
+        if crate::Cuda::init().is_err() {
+            return;
+        }
+        let kern = match Kernel::load(MATVEC_BF16_KERNEL_SRC, "matvec_bf16", ARCH_BLACKWELL_5080) {
+            Ok(k) => k,
+            Err(_) => return,
+        };
+        let ctx = ExecCtx::new().expect("ExecCtx");
+        for &(m, k_dim) in &[(64usize, 2048usize), (17, 131), (256, 512)] {
+            let a_raw = lcg_range(m * k_dim, 0.5, 0xbf16_0001 + m as u64);
+            let a_bf16: Vec<u16> = a_raw.iter().map(|&v| crate::weights::f32_to_bf16_rne(v)).collect();
+            let a_f32: Vec<f32> = a_bf16.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
+            let x = lcg_range(k_dim, 0.5, 0xbf16_0002 + k_dim as u64);
+            let mut cpu_out = vec![0.0f32; m];
+            matvec_f32(&a_f32, m, k_dim, &x, &mut cpu_out);
+            let da = crate::device::DeviceBuf::<u16>::new(a_bf16.len()).expect("dev bf16");
+            da.upload(&a_bf16).expect("upload bf16");
+            let gpu_out = gpu_matvec_bf16_dev(&kern, da.as_ptr(), m, k_dim, &x, 256, &ctx)
+                .expect("gpu matvec_bf16");
+            assert_close(&gpu_out, &cpu_out, 1e-4, 1e-5, "matvec_bf16");
+        }
+    }
+
     fn assert_bit_exact(gpu: &[f32], cpu: &[f32], ctx: &str) {
         assert_eq!(gpu.len(), cpu.len(), "{ctx}: length mismatch");
         for (i, (&g, &c)) in gpu.iter().zip(cpu.iter()).enumerate() {

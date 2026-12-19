@@ -546,26 +546,27 @@ pub fn resident_vram_bytes(cfg: &ModelConfig, top: &TopWeights) -> u64 {
     let hc = cfg.hc_count;
     let lr = cfg.hc_lowrank;
     let mut bytes = 0usize;
-    // Top: logits output + head-mix up/down.
-    bytes += top.output.len() * 4;
+    // Top: logits output (BF16 = 2 B/elem) + head-mix up/down (f32 = 4 B/elem).
+    bytes += top.output.len() * 2;
     bytes += top.out_hc_up.len() * 4;
     bytes += top.out_hc_down.len() * 4;
-    // Per block: both hc mixes (up ×2, down_inject ×2) + router + shared
-    // expert (gate, up, down, score).
-    let shared = (cfg.n_ff_shared * dim * 3 + dim) * 4;
-    let common = (hc_dim * lr * 2 + (lr + hc) * hc_dim * 2 + cfg.n_experts * dim) * 4 + shared;
-    // GDN extras: qkv+z gate, beta+alpha, output projection.
+    // Per block: hc mixes (f32 = 4 B/elem) + router & shared expert (BF16 = 2 B/elem).
+    let shared = (cfg.n_ff_shared * dim * 3 + dim) * 2;
+    let common = (hc_dim * lr * 2 + (lr + hc) * hc_dim * 2) * 4
+        + (cfg.n_experts * dim) * 2
+        + shared;
+    // GDN extras (BF16 = 2 B/elem): qkv+z gate, beta+alpha, output projection.
     let gdn = ((GDN_CONV_DIM + GDN_VALUE_DIM) * dim
         + 2 * cfg.ssm_dt_rank * dim
         + dim * cfg.ssm_inner)
-        * 4;
-    // QSA extras: q, k, v, output, indexer q, indexer k.
+        * 2;
+    // QSA extras (BF16 = 2 B/elem): q, k, v, output, indexer q, indexer k.
     let qsa = ((cfg.n_head * 2 * cfg.key_length) * dim
         + 2 * (cfg.n_head_kv * cfg.key_length) * dim
         + dim * (cfg.n_head * cfg.key_length)
         + (cfg.indexer_heads * cfg.indexer_key_dim) * dim
         + cfg.indexer_key_dim * dim)
-        * 4;
+        * 2;
     for bid in 0..cfg.trunk_layers {
         bytes += common;
         if cfg.layer_is_linear(bid) {
@@ -1201,7 +1202,7 @@ Buffers:          100000 kB\n";
         let top = top_stub(2, 2048, 16, 16);
         // Blocks 7,125,401,600 (the pre-shared-expert 6,621,757,440 plus
         // 40 × 12,591,104 of shared gate/up/down/score) + stub top 16,512.
-        assert_eq!(resident_vram_bytes(&cfg, &top), 7_125_418_112);
+        assert_eq!(resident_vram_bytes(&cfg, &top), 4_239_040_640);
     }
 
     fn qwen_cfg() -> ModelConfig {

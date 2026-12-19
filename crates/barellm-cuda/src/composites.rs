@@ -35,9 +35,18 @@ use crate::sys::{cudaGetLastError, CUdeviceptr, CUDA_SUCCESS};
 pub enum WeightSrc<'a> {
     /// Host slice; the wrapper allocates + uploads it per call.
     Host(&'a [f32]),
-    /// Device-resident matrix (`rows × cols` row-major); read in place.
+    /// Device-resident f32 matrix (`rows × cols` row-major); read in place.
     Dev {
         /// Device pointer to `rows * cols` contiguous f32.
+        ptr: CUdeviceptr,
+        /// Row count.
+        rows: usize,
+        /// Column count.
+        cols: usize,
+    },
+    /// Device-resident BF16 matrix (`rows × cols` row-major u16); read in place.
+    DevBf16 {
+        /// Device pointer to `rows * cols` contiguous BF16 (u16).
         ptr: CUdeviceptr,
         /// Row count.
         rows: usize,
@@ -229,7 +238,7 @@ pub(crate) fn stage_f32(
 
 fn weight_ptr(ctx: &ExecCtx, w: WeightSrc<'_>, hold: &mut StreamHold) -> Result<CUdeviceptr, CudaError> {
     match w {
-        WeightSrc::Dev { ptr, .. } => Ok(ptr),
+        WeightSrc::Dev { ptr, .. } | WeightSrc::DevBf16 { ptr, .. } => Ok(ptr),
         WeightSrc::Host(h) => stage_f32(ctx, h, hold),
     }
 }
@@ -338,7 +347,7 @@ pub fn gpu_hc_mix_dev(
     let hc_dim = dim * hc;
     let hc_lr = match mlp.w_up {
         WeightSrc::Host(h) => h.len() / hc_dim,
-        WeightSrc::Dev { cols, .. } => cols,
+        WeightSrc::Dev { cols, .. } | WeightSrc::DevBf16 { cols, .. } => cols,
     };
     assert!(hc_lr > 0, "gpu_hc_mix_dev: hc_lr must be > 0");
     let mut hold = StreamHold::new();
@@ -524,7 +533,7 @@ pub fn gpu_hc_mix(
     // resident shape captured at upload time (todo #32).
     let hc_lr = match mlp.w_up {
         WeightSrc::Host(h) => h.len() / hc_dim,
-        WeightSrc::Dev { cols, .. } => cols,
+        WeightSrc::Dev { cols, .. } | WeightSrc::DevBf16 { cols, .. } => cols,
     };
     assert!(hc_lr > 0, "gpu_hc_mix: hc_lr must be > 0");
 

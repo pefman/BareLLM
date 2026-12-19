@@ -175,6 +175,7 @@ struct SlotWeights {
 pub struct MoeKernels {
     /// Compiled `matvec_f32` (from [`MATVEC_KERNEL_SRC`](crate::kernels::MATVEC_KERNEL_SRC)).
     pub matvec: Kernel,
+    pub matvec_bf16: Kernel,
     /// Compiled `matvec_packed_nvfp4` (from
     /// [`MATVEC_PACKED_NVFP4_KERNEL_SRC`](crate::kernels::MATVEC_PACKED_NVFP4_KERNEL_SRC)):
     /// the in-register-dequant matvec over NVFP4-packed weights (todo #73/
@@ -198,6 +199,7 @@ impl MoeKernels {
     /// (`arch` is e.g. [`ARCH_BLACKWELL_5080`](crate::kernels::ARCH_BLACKWELL_5080)).
     pub fn new(arch: &str, block_dim: u32) -> Result<Self, CudaError> {
         let matvec = Kernel::load(crate::kernels::MATVEC_KERNEL_SRC, "matvec_f32", arch)?;
+        let matvec_bf16 = Kernel::load(crate::kernels::MATVEC_BF16_KERNEL_SRC, "matvec_bf16", arch)?;
         let matvec_packed = Kernel::load(
             crate::kernels::MATVEC_PACKED_NVFP4_KERNEL_SRC,
             "matvec_packed_nvfp4",
@@ -212,6 +214,7 @@ impl MoeKernels {
         let accum = Kernel::load(crate::kernels::MOE_ACCUM_KERNEL_SRC, "moe_accumulate", arch)?;
         Ok(Self {
             matvec,
+            matvec_bf16,
             matvec_packed,
             matvec_packed_batch,
             swiglu,
@@ -1054,12 +1057,13 @@ pub fn shared_expert_ffn_gpu_dev(
     let dacc = ctx.scratch(ne4 + nf4)?;
     let dacc_ptr = dacc.ptr();
 
-    launch_matvec(&kern.matvec, score, 1, n_embd, x_ptr, ddot_ptr, bd, ctx, op)?;
+    let mv = &kern.matvec_bf16;
+    launch_matvec(mv, score, 1, n_embd, x_ptr, ddot_ptr, bd, ctx, op)?;
     launch_sigmoid(sigmoid, ddot_ptr, dacc_ptr + ne4, 1, bd, ctx, op)?;
-    launch_matvec(&kern.matvec, gate, n_ff, n_embd, x_ptr, dg_ptr, bd, ctx, op)?;
-    launch_matvec(&kern.matvec, up, n_ff, n_embd, x_ptr, du_ptr, bd, ctx, op)?;
+    launch_matvec(mv, gate, n_ff, n_embd, x_ptr, dg_ptr, bd, ctx, op)?;
+    launch_matvec(mv, up, n_ff, n_embd, x_ptr, du_ptr, bd, ctx, op)?;
     launch_swiglu(&kern.swiglu, dg_ptr, du_ptr, dh_ptr, n_ff, bd, ctx, op)?;
-    launch_matvec(&kern.matvec, down, n_embd, n_ff, dh_ptr, dacc_ptr, bd, ctx, op)?;
+    launch_matvec(mv, down, n_embd, n_ff, dh_ptr, dacc_ptr, bd, ctx, op)?;
 
     let mut v = vec![0.0f32; n_embd + 1];
     ctx.d2h_sync(&dacc, &mut v)?;

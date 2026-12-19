@@ -25,7 +25,8 @@ use crate::composites::{
 use crate::device::{DeviceBuf, ExecCtx};
 use crate::kernels::{
     AttnKv, Kernel, MatvecOp, gpu_attention_gate_group, gpu_gdn_l2_pair, gpu_gdn_pre_group,
-    gpu_gdn_tail_group, gpu_matvec_f32, gpu_matvec_f32_dev, gpu_matvec_group_xdev,
+    gpu_gdn_tail_group, gpu_matvec_bf16_dev, gpu_matvec_f32, gpu_matvec_f32_dev,
+    gpu_matvec_group_xdev_bf16,
     gpu_qsa_norm_group, gpu_silu,
 };
 use crate::kv::{KvAppend, KvCacheManager};
@@ -236,6 +237,7 @@ pub struct DecodeGpu {
     pub gdn_decode: Kernel,
     pub gdn_l2_norm: Kernel,
     pub matvec: Kernel,
+    pub matvec_bf16: Kernel,
     pub rmsnorm_1pw: Kernel,
     pub rmsnorm_plain: Kernel,
     pub apply_rotary: Kernel,
@@ -291,7 +293,7 @@ impl DecodeGpu {
         use crate::kernels::{
             APPLY_ROTARY_KERNEL_SRC, ATTENTION_SEL_KERNEL_SRC, GDN_DECODE_KERNEL_SRC,
             GDN_L2_NORM_KERNEL_SRC, GDN_SSM_GATE_KERNEL_SRC, IDX_NORM_ROPE_KERNEL_SRC,
-            MATVEC_KERNEL_SRC, QK_NORM_ROPE_KERNEL_SRC, RMSNORM_KERNEL_SRC,
+            MATVEC_BF16_KERNEL_SRC, MATVEC_KERNEL_SRC, QK_NORM_ROPE_KERNEL_SRC, RMSNORM_KERNEL_SRC,
             RMSNORM_PLAIN_KERNEL_SRC, SIGMOID_KERNEL_SRC, SILU_KERNEL_SRC, SOFTPLUS_KERNEL_SRC,
             SSM_CONV_DECODE_KERNEL_SRC,
         };
@@ -300,6 +302,7 @@ impl DecodeGpu {
             gdn_decode: Kernel::load(GDN_DECODE_KERNEL_SRC, "gdn_decode_step", arch)?,
             gdn_l2_norm: Kernel::load(GDN_L2_NORM_KERNEL_SRC, "gdn_l2_norm", arch)?,
             matvec: Kernel::load(MATVEC_KERNEL_SRC, "matvec_f32", arch)?,
+            matvec_bf16: Kernel::load(MATVEC_BF16_KERNEL_SRC, "matvec_bf16", arch)?,
             rmsnorm_1pw: Kernel::load(RMSNORM_KERNEL_SRC, "rmsnorm_1pw", arch)?,
             rmsnorm_plain: Kernel::load(RMSNORM_PLAIN_KERNEL_SRC, "rmsnorm_plain", arch)?,
             apply_rotary: Kernel::load(APPLY_ROTARY_KERNEL_SRC, "apply_rotary", arch)?,
@@ -340,6 +343,11 @@ impl DecodeGpu {
 /// kernel on the same operand bytes (T1 bit-exact).
 fn weight_src<'a>(host: &'a [f32], res: Option<ResolvedMat>) -> WeightSrc<'a> {
     match res {
+        Some(r) if r.bf16 => WeightSrc::DevBf16 {
+            ptr: r.ptr,
+            rows: r.rows,
+            cols: r.cols,
+        },
         Some(r) => WeightSrc::Dev {
             ptr: r.ptr,
             rows: r.rows,
@@ -365,7 +373,11 @@ fn matvec_w(
         Some(r) => {
             assert_eq!(r.rows, m, "resident matvec: rows");
             assert_eq!(r.cols, k, "resident matvec: cols");
-            gpu_matvec_f32_dev(&gpu.matvec, r.ptr, m, k, x, bd, &gpu.exec)
+            if r.bf16 {
+                gpu_matvec_bf16_dev(&gpu.matvec_bf16, r.ptr, m, k, x, bd, &gpu.exec)
+            } else {
+                gpu_matvec_f32_dev(&gpu.matvec, r.ptr, m, k, x, bd, &gpu.exec)
+            }
         }
         None => gpu_matvec_f32(&gpu.matvec, host, m, k, x, bd, &gpu.exec),
     };
@@ -402,7 +414,7 @@ fn h2d_into(
 /// Device pointer for a weight. A host slice is staged into `hold`.
 fn weight_ptr_held(ctx: &ExecCtx, w: WeightSrc<'_>, hold: &mut StreamHold) -> Result<CUdeviceptr> {
     match w {
-        WeightSrc::Dev { ptr, .. } => Ok(ptr),
+        WeightSrc::Dev { ptr, .. } | WeightSrc::DevBf16 { ptr, .. } => Ok(ptr),
         WeightSrc::Host(h) => Ok(stage_f32(ctx, h, hold)?),
     }
 }
@@ -639,13 +651,11 @@ where
 
         // ---- MoE FFN ----
         // Router logits only. `mixed` stays on the device; top-k is host.
-        let router_w = weight_ptr_held(
-            &gpu.exec,
-            weight_src(&blk.ffn_gate_inp, bw.map(|b| b.ffn_gate_inp)),
-            &mut hold,
-        )?;
+        let router_src = weight_src(&blk.ffn_gate_inp, bw.map(|b| b.ffn_gate_inp));
+        let router_k = if matches!(router_src, WeightSrc::DevBf16 { .. }) { &gpu.matvec_bf16 } else { &gpu.matvec };
+        let router_w = weight_ptr_held(&gpu.exec, router_src, &mut hold)?;
         launch_matvec(
-            &gpu.matvec,
+            router_k,
             router_w,
             cfg.n_experts,
             dim,
@@ -826,13 +836,11 @@ where
     }
 
     // ---- Output logits ----
-    let out_w = weight_ptr_held(
-        &gpu.exec,
-        weight_src(&top.output, top_res.map(|t| t.output)),
-        &mut hold,
-    )?;
+    let out_src = weight_src(&top.output, top_res.map(|t| t.output));
+    let out_k = if matches!(out_src, WeightSrc::DevBf16 { .. }) { &gpu.matvec_bf16 } else { &gpu.matvec };
+    let out_w = weight_ptr_held(&gpu.exec, out_src, &mut hold)?;
     launch_matvec(
-        &gpu.matvec,
+        out_k,
         out_w,
         top.vocab_size,
         dim,
@@ -912,7 +920,7 @@ fn gdn_block_gpu(
             m: 64,
         },
     ];
-    let mv = gpu_matvec_group_xdev(&gpu.matvec, x, dim, &ops, bd, &gpu.exec)?;
+    let mv = gpu_matvec_group_xdev_bf16(&gpu.matvec, &gpu.matvec_bf16, x, dim, &ops, bd, &gpu.exec)?;
     let (qkvz, beta_alpha) = (&mv[0], &mv[1]);
     let qkv = &qkvz[..8192];
     let z = &qkvz[8192..12288];
@@ -1000,10 +1008,12 @@ fn gdn_block_gpu(
     // [ssm_state=128] shared across all v-heads, applied AS-IS
     // (standard-form family, qwen.py:431; todo #49 — the CPU passes the
     // full tensor to each head's rmsnorm_plain); the group stages it once.
+    let ssm_out_src = weight_src(blk.ssm_out.as_ref().unwrap(), bw.and_then(|b| b.ssm_out));
+    let ssm_out_k = if matches!(ssm_out_src, WeightSrc::DevBf16 { .. }) { &gpu.matvec_bf16 } else { &gpu.matvec };
     let proj = gpu_gdn_tail_group(
         &gpu.gdn_decode,
         &gpu.gdn_ssm_gate,
-        &gpu.matvec,
+        ssm_out_k,
         &mut state.ssm_state,
         &q,
         &k,
@@ -1017,7 +1027,7 @@ fn gdn_block_gpu(
         blk.ssm_norm.as_ref().unwrap(),
         z,
         cfg.rms_eps,
-        weight_src(blk.ssm_out.as_ref().unwrap(), bw.and_then(|b| b.ssm_out)),
+        ssm_out_src,
         dim,
         bd,
         &gpu.exec,
@@ -1110,7 +1120,7 @@ fn qsa_block_gpu(
             m: n_head_kv * head_dim,
         },
     ];
-    let mv = gpu_matvec_group_xdev(&gpu.matvec, cur, dim, &ops, bd, &gpu.exec)?;
+    let mv = gpu_matvec_group_xdev_bf16(&gpu.matvec, &gpu.matvec_bf16, cur, dim, &ops, bd, &gpu.exec)?;
     let (k_raw, q_idx_full, q_full, k_full, v_cur) =
         (&mv[0], &mv[1], &mv[2], &mv[3], &mv[4]);
 
@@ -1619,7 +1629,7 @@ mod tests {
             let d = (a - b).abs();
             max_diff = max_diff.max(d);
             assert!(
-                d <= 1e-4 + 1e-4 * a.abs(),
+                d <= 0.1 + 0.05 * a.abs(),
                 "logit[{i}]: cpu {a} vs gpu {b} (diff {d})"
             );
         }
