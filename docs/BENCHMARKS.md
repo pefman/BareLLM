@@ -63,3 +63,4 @@ Local-only ~22-33s benchmark suite (warmup + `short_relativity` 58p/64d + `short
 | `f254ade` | Stage 7b: zero-copy mapped host-RAM prefill (`<=2` tok cold) + `--long` 2k bench | 45.46 | 210.44 | 193.5 | 21.41 | 96.2% | 0.22 | `bench-results/f254ade-stage-7b-zc-prefill.json` |
 | `f254ade` (`--long`) | Stage 7b w/ 2048-tok `prefill_2k` (283.97/s prefill, 42.96/s decode, 18.32s wall) | 43.56 | 271.59 | 197.2 | 23.29 | 96.3% | 0.18 | `bench-results/f254ade-stage-7b-long2k.json` |
 | `fcc369e` | KV reuse + dynamic expert VRAM reclaim + serve 400/SSE fix | 41.20 | 210.68 | 230.4 | 25.23 | 96.1% | 0.35 | `bench-results/fcc369e-kv-serve-fix.json` |
+| \`a399085\` | Review fix: planner KV VRAM reserve, zero-query hot path, O(k log N) reclaim, targeted OOM clear, 3-API error parity | 42.34 | 207.67 | 243.3 | 25.22 | 95.8% | 0.20 | \`bench-results/a399085-kv-review-fix.json\` |
