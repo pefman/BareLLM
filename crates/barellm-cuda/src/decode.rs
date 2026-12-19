@@ -24,7 +24,7 @@ use crate::composites::{
 };
 use crate::device::{DeviceBuf, ExecCtx};
 use crate::kernels::{
-    AttnKv, Kernel, MatvecOp, gpu_attention_gate_group, gpu_gdn_l2_pair, gpu_gdn_pre_group_dev,
+    AttnKv, GdnDevWork, Kernel, MatvecOp, gpu_attention_gate_group, gpu_gdn_block_resident, gpu_gdn_l2_pair, gpu_gdn_pre_group_dev,
     gpu_gdn_tail_group_dev, gpu_matvec_bf16_dev, gpu_matvec_f32, gpu_matvec_f32_dev,
     gpu_matvec_group_xdev_bf16,
     gpu_qsa_norm_group, gpu_silu,
@@ -157,6 +157,16 @@ struct DevActs {
     router_y: DeviceBuf<f32>,
     /// Output logits, `[vocab]`.
     logits_y: DeviceBuf<f32>,
+    // GDN zero-sync device scratch (Stage 3a.1, 160 KiB total).
+    gdn_qkvz: DeviceBuf<f32>,
+    gdn_beta_alpha: DeviceBuf<f32>,
+    gdn_beta: DeviceBuf<f32>,
+    gdn_g: DeviceBuf<f32>,
+    gdn_qkv_conv: DeviceBuf<f32>,
+    gdn_qkv_silu: DeviceBuf<f32>,
+    gdn_qk_norm: DeviceBuf<f32>,
+    gdn_out: DeviceBuf<f32>,
+    gdn_gated: DeviceBuf<f32>,
 }
 
 /// Copied device pointers. The `DeviceBuf`s stay inside [`DecodeGpu::acts`].
@@ -172,6 +182,7 @@ struct ActView {
     logits_y: CUdeviceptr,
     logits_bytes: usize,
     ws: HcWorkspace,
+    gdn_work: GdnDevWork,
 }
 
 impl DevActs {
@@ -194,6 +205,15 @@ impl DevActs {
             sig: DeviceBuf::new(hc)?,
             router_y: DeviceBuf::new(cfg.n_experts)?,
             logits_y: DeviceBuf::new(vocab)?,
+            gdn_qkvz: DeviceBuf::new(12288)?,
+            gdn_beta_alpha: DeviceBuf::new(64)?,
+            gdn_beta: DeviceBuf::new(32)?,
+            gdn_g: DeviceBuf::new(32)?,
+            gdn_qkv_conv: DeviceBuf::new(8192)?,
+            gdn_qkv_silu: DeviceBuf::new(8192)?,
+            gdn_qk_norm: DeviceBuf::new(4096)?,
+            gdn_out: DeviceBuf::new(4096)?,
+            gdn_gated: DeviceBuf::new(4096)?,
         })
     }
 
@@ -226,6 +246,17 @@ impl DevActs {
                 gated: self.gated.as_ptr(),
                 mixed: self.mixed.as_ptr(),
                 inject: self.inject.as_ptr(),
+            },
+            gdn_work: GdnDevWork {
+                qkvz: self.gdn_qkvz.as_ptr(),
+                beta_alpha: self.gdn_beta_alpha.as_ptr(),
+                beta: self.gdn_beta.as_ptr(),
+                g: self.gdn_g.as_ptr(),
+                qkv_conv: self.gdn_qkv_conv.as_ptr(),
+                qkv_silu: self.gdn_qkv_silu.as_ptr(),
+                qk_norm: self.gdn_qk_norm.as_ptr(),
+                gdn_out: self.gdn_out.as_ptr(),
+                gated: self.gdn_gated.as_ptr(),
             },
         }
     }
@@ -276,6 +307,7 @@ impl GdnDevState {
 pub struct DecodeGpu {
     pub attn_sel: Kernel,
     pub gdn_decode: Kernel,
+    pub gdn_gates: Kernel,
     pub gdn_l2_norm: Kernel,
     pub matvec: Kernel,
     pub matvec_bf16: Kernel,
@@ -336,7 +368,7 @@ impl DecodeGpu {
     pub fn new(arch: &str, block_dim: u32) -> Result<Self> {
         use crate::kernels::{
             APPLY_ROTARY_KERNEL_SRC, ATTENTION_SEL_KERNEL_SRC, GDN_DECODE_KERNEL_SRC,
-            GDN_L2_NORM_KERNEL_SRC, GDN_SSM_GATE_KERNEL_SRC, IDX_NORM_ROPE_KERNEL_SRC,
+            GDN_GATES_KERNEL_SRC, GDN_L2_NORM_KERNEL_SRC, GDN_SSM_GATE_KERNEL_SRC, IDX_NORM_ROPE_KERNEL_SRC,
             MATVEC_BF16_KERNEL_SRC, MATVEC_KERNEL_SRC, QK_NORM_ROPE_KERNEL_SRC, RMSNORM_KERNEL_SRC,
             RMSNORM_PLAIN_KERNEL_SRC, SIGMOID_KERNEL_SRC, SILU_KERNEL_SRC, SOFTPLUS_KERNEL_SRC,
             SSM_CONV_DECODE_INPLACE_KERNEL_SRC, SSM_CONV_DECODE_KERNEL_SRC,
@@ -344,6 +376,7 @@ impl DecodeGpu {
         Ok(DecodeGpu {
             attn_sel: Kernel::load(ATTENTION_SEL_KERNEL_SRC, "attention_sel", arch)?,
             gdn_decode: Kernel::load(GDN_DECODE_KERNEL_SRC, "gdn_decode_step", arch)?,
+            gdn_gates: Kernel::load(GDN_GATES_KERNEL_SRC, "gdn_gates", arch)?,
             gdn_l2_norm: Kernel::load(GDN_L2_NORM_KERNEL_SRC, "gdn_l2_norm", arch)?,
             matvec: Kernel::load(MATVEC_KERNEL_SRC, "matvec_f32", arch)?,
             matvec_bf16: Kernel::load(MATVEC_BF16_KERNEL_SRC, "matvec_bf16", arch)?,
@@ -655,12 +688,55 @@ where
         hold.append(mix_hold);
 
         let mut block_out = vec![0.0; dim];
+        let mut block_on_dev = false;
 
         if cfg.layer_is_linear(bid) {
             let (d_ssm, d_hist) = gdn_ptrs[lin_idx];
-            gdn_block_gpu(
-                gpu, cfg, &blk, bw, act.ws.mixed, t, &mut block_out, d_ssm, d_hist, bd,
-            )?;
+            let resident_gdn = bw.and_then(|b| {
+                Some((
+                    b.attn_qkv_gate?,
+                    b.ssm_beta_alpha?,
+                    b.ssm_dt_bias?,
+                    b.ssm_a?,
+                    b.ssm_conv1d?,
+                    b.ssm_norm?,
+                    b.ssm_out?,
+                ))
+            });
+            if let Some((w_qkv, w_ba, w_dt, w_a, w_conv, w_norm, w_out)) = resident_gdn {
+                gpu_gdn_block_resident(
+                    &gpu.matvec_bf16,
+                    &gpu.gdn_gates,
+                    &gpu.ssm_conv_inplace,
+                    &gpu.silu,
+                    &gpu.gdn_l2_norm,
+                    &gpu.gdn_decode,
+                    &gpu.gdn_ssm_gate,
+                    act.ws.mixed,
+                    act.block,
+                    d_ssm,
+                    d_hist,
+                    w_qkv.ptr,
+                    w_ba.ptr,
+                    w_dt.ptr,
+                    w_a.ptr,
+                    w_conv.ptr,
+                    w_norm.ptr,
+                    w_out.ptr,
+                    &act.gdn_work,
+                    dim,
+                    cfg.ssm_conv_kernel as usize,
+                    cfg.rms_eps,
+                    bd,
+                    &gpu.exec,
+                )?;
+                block_on_dev = true;
+            } else {
+                gdn_block_gpu(
+                    gpu, cfg, &blk, bw, act.ws.mixed, t, &mut block_out, d_ssm, d_hist, bd,
+                )?;
+                release_hold(&mut hold, &gpu.exec);
+            }
             lin_idx += 1;
         } else if cfg.layer_is_full_attention(bid) {
             // Todo #35: the QSA mirror takes the whole decode state — the
@@ -669,21 +745,21 @@ where
             qsa_block_gpu(
                 gpu, cfg, &blk, bid, bw, act.ws.mixed, mrope_pos, t, state, &mut block_out, fa_idx, bd,
             )?;
+            release_hold(&mut hold, &gpu.exec);
             fa_idx += 1;
         } else {
             return Err(DecodeError::Other(format!(
                 "layer {bid} is neither linear nor full-attention"
             )));
         }
-        // The block body synced. Its download drained the attention mix and
-        // every upload still in `hold` (embedding, PLE, previous combine).
-        release_hold(&mut hold, &gpu.exec);
 
         // ---- Attention combine (hc_combine) ----
         // `out` aliases the residual. The FFN mix is queued after this on
         // the same stream, so it sees the combined residual.
         if attn_inject {
-            h2d_into(&gpu.exec, act.block, act.block_bytes, &block_out, &mut hold)?;
+            if !block_on_dev {
+                h2d_into(&gpu.exec, act.block, act.block_bytes, &block_out, &mut hold)?;
+            }
             gpu_hc_combine_dev(
                 &gpu.hc_mix,
                 act.res,
@@ -1737,8 +1813,8 @@ mod tests {
     // Totals: launches 144 + 33 + 11 + 9 = 197, pinned exactly.
     // Syncs 12 + 15 + 4 + 1 = 32 (GDN 15, QSA 4, router 4, moe 4,
     // shared 4, logits 1), pinned with `<=`.
-    const LAUNCHES_PER_STEP: u64 = 197;
-    const SYNCS_PER_STEP_BUDGET: u64 = 32;
+    const LAUNCHES_PER_STEP: u64 = 191;
+    const SYNCS_PER_STEP_BUDGET: u64 = 17;
 
     /// gpu-gated: one synthetic decode step with the launch counter on — the
     /// launch count must stay at the design value and the sync count must

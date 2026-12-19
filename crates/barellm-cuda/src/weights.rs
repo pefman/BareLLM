@@ -115,6 +115,11 @@ pub struct ResidentBlockRefs {
     pub ssm_beta_alpha: Option<ResolvedMat>,
     /// GDN output projection (matvec operand; linear layers only).
     pub ssm_out: Option<ResolvedMat>,
+    /// GDN small f32 weights kept resident for zero-sync GPU GDN block (Stage 3a.1).
+    pub ssm_dt_bias: Option<ResolvedMat>,
+    pub ssm_a: Option<ResolvedMat>,
+    pub ssm_conv1d: Option<ResolvedMat>,
+    pub ssm_norm: Option<ResolvedMat>,
     /// QSA query projection (matvec operand; full-attention layers only).
     pub attn_q: Option<ResolvedMat>,
     /// QSA key projection (matvec operand; full-attention layers only).
@@ -276,10 +281,14 @@ pub struct ResidentBlock {
     hc_ffn_down_inject: Mat,
     // Router (BF16).
     ffn_gate_inp: MatBf16,
-    // GDN (linear-layer) extras (BF16).
+    // GDN (linear-layer) extras (BF16 + small f32 gate/conv/norm vectors).
     attn_qkv_gate: Option<MatBf16>,
     ssm_beta_alpha: Option<MatBf16>,
     ssm_out: Option<MatBf16>,
+    ssm_dt_bias: Option<Mat>,
+    ssm_a: Option<Mat>,
+    ssm_conv1d: Option<Mat>,
+    ssm_norm: Option<Mat>,
     // QSA (full-attention) extras (BF16).
     attn_q: Option<MatBf16>,
     attn_k: Option<MatBf16>,
@@ -329,6 +338,10 @@ impl ResidentBlock {
             attn_qkv_gate: None,
             ssm_beta_alpha: None,
             ssm_out: None,
+            ssm_dt_bias: None,
+            ssm_a: None,
+            ssm_conv1d: None,
+            ssm_norm: None,
             attn_q: None,
             attn_k: None,
             attn_v: None,
@@ -379,6 +392,30 @@ impl ResidentBlock {
                 required("ssm_out", &blk.ssm_out)?,
                 dim,
                 cfg.ssm_inner,
+            )?);
+            b.ssm_dt_bias = Some(Mat::upload(
+                "ssm_dt_bias",
+                required("ssm_dt_bias", &blk.ssm_dt_bias)?,
+                cfg.ssm_dt_rank,
+                1,
+            )?);
+            b.ssm_a = Some(Mat::upload(
+                "ssm_a",
+                required("ssm_a", &blk.ssm_a)?,
+                cfg.ssm_dt_rank,
+                1,
+            )?);
+            b.ssm_conv1d = Some(Mat::upload(
+                "ssm_conv1d",
+                required("ssm_conv1d", &blk.ssm_conv1d)?,
+                GDN_CONV_DIM,
+                cfg.ssm_conv_kernel as usize,
+            )?);
+            b.ssm_norm = Some(Mat::upload(
+                "ssm_norm",
+                required("ssm_norm", &blk.ssm_norm)?,
+                cfg.ssm_state,
+                1,
             )?);
         } else if cfg.layer_is_full_attention(bid) {
             b.attn_q = Some(MatBf16::upload(
@@ -432,6 +469,10 @@ impl ResidentBlock {
             attn_qkv_gate: self.attn_qkv_gate.as_ref().map(|m| m.resolved()),
             ssm_beta_alpha: self.ssm_beta_alpha.as_ref().map(|m| m.resolved()),
             ssm_out: self.ssm_out.as_ref().map(|m| m.resolved()),
+            ssm_dt_bias: self.ssm_dt_bias.as_ref().map(|m| m.resolved()),
+            ssm_a: self.ssm_a.as_ref().map(|m| m.resolved()),
+            ssm_conv1d: self.ssm_conv1d.as_ref().map(|m| m.resolved()),
+            ssm_norm: self.ssm_norm.as_ref().map(|m| m.resolved()),
             attn_q: self.attn_q.as_ref().map(|m| m.resolved()),
             attn_k: self.attn_k.as_ref().map(|m| m.resolved()),
             attn_v: self.attn_v.as_ref().map(|m| m.resolved()),

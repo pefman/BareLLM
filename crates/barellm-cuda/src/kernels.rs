@@ -4323,6 +4323,243 @@ pub fn gpu_gdn_tail_group(
 /// `d_state` stays permanently in VRAM (eliminates 4 MiB H2D+D2H per layer
 /// = 120 MiB/token across 30 GDN layers) and downloads only `proj` (8 KiB).
 #[allow(clippy::too_many_arguments)]
+
+/// Fused GDN gate kernel (Stage 3a.1): computes beta = sigmoid(beta_alpha[0..n])
+/// and g = softplus(beta_alpha[n..2n] + dt_bias) * ssm_a in one launch
+/// directly on device buffers, eliminating host-side gate math and boundary syncs.
+pub const GDN_GATES_KERNEL_SRC: &str = r#"
+extern "C" __global__ void gdn_gates(
+    const float* __restrict__ beta_alpha,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ ssm_a,
+    float* __restrict__ beta_out,
+    float* __restrict__ g_out,
+    int n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float br = beta_alpha[i];
+    beta_out[i] = 1.0f / (1.0f + expf(-br));
+    float ab = beta_alpha[n + i] + dt_bias[i];
+    float sp = (ab > 20.0f) ? ab : logf(1.0f + expf(ab));
+    g_out[i] = sp * ssm_a[i];
+}
+"#;
+
+/// Persistent device scratch pointers for a zero-sync GPU GDN block (Stage 3a.1).
+#[derive(Copy, Clone)]
+pub struct GdnDevWork {
+    pub qkvz: CUdeviceptr,       // 12288 f32 (qkv [0..8192], z [8192..12288])
+    pub beta_alpha: CUdeviceptr, // 64 f32 (beta_raw [0..32], alpha [32..64])
+    pub beta: CUdeviceptr,       // 32 f32
+    pub g: CUdeviceptr,          // 32 f32
+    pub qkv_conv: CUdeviceptr,   // 8192 f32
+    pub qkv_silu: CUdeviceptr,   // 8192 f32 (q [0..2048], k [2048..4096], v [4096..8192])
+    pub qk_norm: CUdeviceptr,    // 4096 f32 (q_norm [0..2048], k_norm [2048..4096])
+    pub gdn_out: CUdeviceptr,    // 4096 f32
+    pub gated: CUdeviceptr,      // 4096 f32
+}
+
+/// Zero-sync GPU-resident GDN block (Stage 3a.1): runs all 9 kernels back-to-back
+/// on ctx.stream_handle(), mutating d_ssm and d_hist in place and writing
+/// the output projection [dim] directly to d_out (act.block) with ZERO
+/// host syncs and ZERO H2D/D2H transfers.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_gdn_block_resident(
+    matvec_bf16_k: &Kernel,
+    gdn_gates_k: &Kernel,
+    ssm_conv_inplace_k: &Kernel,
+    silu_k: &Kernel,
+    gdn_l2_k: &Kernel,
+    gdn_decode_k: &Kernel,
+    gdn_ssm_gate_k: &Kernel,
+    d_x: CUdeviceptr,
+    d_out: CUdeviceptr,
+    d_ssm: CUdeviceptr,
+    d_hist: CUdeviceptr,
+    w_qkv_gate: CUdeviceptr,
+    w_beta_alpha: CUdeviceptr,
+    w_dt_bias: CUdeviceptr,
+    w_ssm_a: CUdeviceptr,
+    w_conv1d: CUdeviceptr,
+    w_ssm_norm: CUdeviceptr,
+    w_ssm_out: CUdeviceptr,
+    work: &GdnDevWork,
+    dim: usize,
+    conv_kernel: usize,
+    rms_eps: f32,
+    block_dim: u32,
+    ctx: &ExecCtx,
+) -> Result<(), CudaError> {
+    let f4 = std::mem::size_of::<f32>();
+    let stream = ctx.stream_handle();
+
+    // 1. qkvz = matvec_bf16(w_qkv_gate, d_x) [12288 x dim]
+    {
+        let mut aa = w_qkv_gate;
+        let mut ax = d_x;
+        let mut ay = work.qkvz;
+        let mut am: i32 = 12288;
+        let mut ak: i32 = dim as i32;
+        let args: [*mut std::ffi::c_void; 5] = [
+            &mut aa as *mut CUdeviceptr as *mut _,
+            &mut ax as *mut CUdeviceptr as *mut _,
+            &mut ay as *mut CUdeviceptr as *mut _,
+            &mut am as *mut i32 as *mut _,
+            &mut ak as *mut i32 as *mut _,
+        ];
+        let (gx, bd) = warp_row_grid(12288, block_dim);
+        matvec_bf16_k.launch((gx, 1, 1), (bd, 1, 1), &args, stream)?;
+    }
+
+    // 2. beta_alpha = matvec_bf16(w_beta_alpha, d_x) [64 x dim]
+    {
+        let mut aa = w_beta_alpha;
+        let mut ax = d_x;
+        let mut ay = work.beta_alpha;
+        let mut am: i32 = 64;
+        let mut ak: i32 = dim as i32;
+        let args: [*mut std::ffi::c_void; 5] = [
+            &mut aa as *mut CUdeviceptr as *mut _,
+            &mut ax as *mut CUdeviceptr as *mut _,
+            &mut ay as *mut CUdeviceptr as *mut _,
+            &mut am as *mut i32 as *mut _,
+            &mut ak as *mut i32 as *mut _,
+        ];
+        let (gx, bd) = warp_row_grid(64, block_dim);
+        matvec_bf16_k.launch((gx, 1, 1), (bd, 1, 1), &args, stream)?;
+    }
+
+    // 3. beta, g = gdn_gates(beta_alpha, dt_bias, ssm_a) [32]
+    {
+        let mut aba = work.beta_alpha;
+        let mut adt = w_dt_bias;
+        let mut asa = w_ssm_a;
+        let mut ab = work.beta;
+        let mut ag = work.g;
+        let mut an: i32 = 32;
+        let args: [*mut std::ffi::c_void; 6] = [
+            &mut aba as *mut CUdeviceptr as *mut _,
+            &mut adt as *mut CUdeviceptr as *mut _,
+            &mut asa as *mut CUdeviceptr as *mut _,
+            &mut ab as *mut CUdeviceptr as *mut _,
+            &mut ag as *mut CUdeviceptr as *mut _,
+            &mut an as *mut i32 as *mut _,
+        ];
+        gdn_gates_k.launch((1, 1, 1), (32, 1, 1), &args, stream)?;
+    }
+
+    // 4. qkv_conv = ssm_conv_decode_step_inplace(d_hist, qkvz[..8192], w_conv1d)
+    {
+        let mut ah = d_hist;
+        let mut an_tok = work.qkvz;
+        let mut aw = w_conv1d;
+        let mut ao = work.qkv_conv;
+        let mut ach: i32 = 8192;
+        let mut ak: i32 = conv_kernel as i32;
+        let args: [*mut std::ffi::c_void; 6] = [
+            &mut ah as *mut CUdeviceptr as *mut _,
+            &mut an_tok as *mut CUdeviceptr as *mut _,
+            &mut aw as *mut CUdeviceptr as *mut _,
+            &mut ao as *mut CUdeviceptr as *mut _,
+            &mut ach as *mut i32 as *mut _,
+            &mut ak as *mut i32 as *mut _,
+        ];
+        let gx = (8192u32 + block_dim - 1) / block_dim;
+        ssm_conv_inplace_k.launch((gx, 1, 1), (block_dim, 1, 1), &args, stream)?;
+    }
+
+    // 5. qkv_silu = silu(qkv_conv) [8192]
+    {
+        let mut ax = work.qkv_conv;
+        let mut ao = work.qkv_silu;
+        let mut an: i32 = 8192;
+        let args: [*mut std::ffi::c_void; 3] = [
+            &mut ax as *mut CUdeviceptr as *mut _,
+            &mut ao as *mut CUdeviceptr as *mut _,
+            &mut an as *mut i32 as *mut _,
+        ];
+        let gx = (8192u32 + block_dim - 1) / block_dim;
+        silu_k.launch((gx, 1, 1), (block_dim, 1, 1), &args, stream)?;
+    }
+
+    // 6. qk_norm = gdn_l2_norm(qkv_silu[0..4096], n=128, rows=32) -- both q (16) and k (16) in 1 launch
+    {
+        let mut ax = work.qkv_silu;
+        let mut ao = work.qk_norm;
+        let mut an: i32 = 128;
+        let mut arows: i32 = 32;
+        let mut aeps: f32 = rms_eps;
+        let args: [*mut std::ffi::c_void; 5] = [
+            &mut ax as *mut CUdeviceptr as *mut _,
+            &mut ao as *mut CUdeviceptr as *mut _,
+            &mut an as *mut i32 as *mut _,
+            &mut arows as *mut i32 as *mut _,
+            &mut aeps as *mut f32 as *mut _,
+        ];
+        gdn_l2_k.launch((32, 1, 1), (block_dim, 1, 1), &args, stream)?;
+    }
+
+    // 7. gdn_decode(d_ssm, q_norm, k_norm, v, g, beta -> gdn_out)
+    launch_gdn_decode(
+        gdn_decode_k,
+        d_ssm,
+        work.qk_norm,
+        work.qk_norm + 2048 * f4,
+        work.qkv_silu + 4096 * f4,
+        work.g,
+        work.beta,
+        work.gdn_out,
+        16,
+        16,
+        32,
+        128,
+        ctx,
+        "gpu_gdn_block_resident:gdn",
+    )?;
+
+    // 8. gated = gdn_ssm_gate_batched(gdn_out, w_ssm_norm, z=qkvz[8192..12288])
+    {
+        let mut ax = work.gdn_out;
+        let mut aw = w_ssm_norm;
+        let mut agate = work.qkvz + 8192 * f4;
+        let mut ao = work.gated;
+        let mut ah: i32 = 32;
+        let mut an: i32 = 128;
+        let mut aeps: f32 = rms_eps;
+        let args: [*mut std::ffi::c_void; 7] = [
+            &mut ax as *mut CUdeviceptr as *mut _,
+            &mut aw as *mut CUdeviceptr as *mut _,
+            &mut agate as *mut CUdeviceptr as *mut _,
+            &mut ao as *mut CUdeviceptr as *mut _,
+            &mut ah as *mut i32 as *mut _,
+            &mut an as *mut i32 as *mut _,
+            &mut aeps as *mut f32 as *mut _,
+        ];
+        gdn_ssm_gate_k.launch((32, 1, 1), (block_dim, 1, 1), &args, stream)?;
+    }
+
+    // 9. d_out = matvec_bf16(w_ssm_out, gated) [dim x 4096]
+    {
+        let mut aa = w_ssm_out;
+        let mut ax = work.gated;
+        let mut ay = d_out;
+        let mut am: i32 = dim as i32;
+        let mut ak: i32 = 4096;
+        let args: [*mut std::ffi::c_void; 5] = [
+            &mut aa as *mut CUdeviceptr as *mut _,
+            &mut ax as *mut CUdeviceptr as *mut _,
+            &mut ay as *mut CUdeviceptr as *mut _,
+            &mut am as *mut i32 as *mut _,
+            &mut ak as *mut i32 as *mut _,
+        ];
+        let (gx, bd) = warp_row_grid(dim, block_dim);
+        matvec_bf16_k.launch((gx, 1, 1), (bd, 1, 1), &args, stream)?;
+    }
+
+    Ok(())
+}
+
 pub fn gpu_gdn_tail_group_dev(
     gdn_k: &Kernel,
     gate_k: &Kernel,
