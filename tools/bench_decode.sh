@@ -25,7 +25,7 @@
 #   tools/bench_decode.sh --self-test  # parser fixture test only (dry-run)
 #
 # ENV (defaults)
-#   BIN=target/release/barellm  MODEL=$REPO_ROOT/model.barellm
+#   BIN=target/release/barellm  MODEL=$REPO_ROOT/models/Qwen4-35B-A3B-NVFP4.barellm
 #   BUILD=1             run `cargo build --release -p barellm-cli --features gpu`
 #                       first (a plain `cargo build --release` would leave a
 #                       NON-gpu binary; gen would silently fall back to CPU
@@ -44,7 +44,7 @@ set -u
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${BIN:-$REPO_ROOT/target/release/barellm}"
-MODEL="${MODEL:-$REPO_ROOT/model.barellm}"
+MODEL="${MODEL:-$REPO_ROOT/models/Qwen4-35B-A3B-NVFP4.barellm}"
 BUILD="${BUILD:-1}"
 BENCH_WARMUP="${BENCH_WARMUP:-32}"
 BENCH_TIMEOUT="${BENCH_TIMEOUT:-3600}"

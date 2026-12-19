@@ -20,15 +20,15 @@ cargo build --release -p barellm-cli --features gpu    # GPU decode
 
 ```bash
 huggingface-cli download nvidia/Qwen4-35B-A3B-NVFP4 --local-dir models/nvfp4-official
-./target/release/barellm convert models/nvfp4-official/ model.barellm
-ls -lh model.barellm
-hexdump -C model.barellm | head -1   # check the BARELLM magic
+./target/release/barellm convert models/nvfp4-official/   # → models/Qwen4-35B-A3B-NVFP4.barellm, remembered as default
+ls -lh models/*.barellm
+hexdump -C models/Qwen4-35B-A3B-NVFP4.barellm | head -1   # check the BARELLM magic
 ```
 
 ## 3. Generate
 
 ```bash
-./target/release/barellm gen model.barellm \
+./target/release/barellm gen \
   "Explain the theory of relativity in simple terms." \
   --max-tokens 64 --temp 0 --seed 0
 ```
@@ -40,15 +40,15 @@ planner-driven; `BARELLM_TRUNK_PLACEMENT` overrides the arm for measurement).
 ## 4. Serve (OpenAI-compatible HTTP API)
 
 ```bash
-./target/release/barellm serve model.barellm --port 8080
+./target/release/barellm serve --port 8080
 ```
 
 ## 5. Tokenizer tools
 
 ```bash
-./target/release/barellm tok encode model.barellm "hello world"
-./target/release/barellm tok decode model.barellm 198 220 17   # token ids
-./target/release/barellm tok vocab model.barellm
+./target/release/barellm tok encode models/Qwen4-35B-A3B-NVFP4.barellm "hello world"
+./target/release/barellm tok decode models/Qwen4-35B-A3B-NVFP4.barellm 198 220 17   # token ids
+./target/release/barellm tok vocab models/Qwen4-35B-A3B-NVFP4.barellm
 ```
 
 ## 6. Tests

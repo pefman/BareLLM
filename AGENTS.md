@@ -101,10 +101,10 @@ wins (it was read from the real shards; the plan was the hypothesis).
     `model.safetensors.index.json`)
   - `tok encode|decode|vocab|checktok <model>` — vocab from the embedded
     tokenizer (`.barellm`) or the GGUF KV section (`.gguf`)
-  - `gen <model.barellm> <prompt> [--max-tokens N] [--seed N] [--temp T] [--chat]`
+  - `gen [model.barellm] <prompt> [--max-tokens N] [--seed N] [--temp T] [--chat]`
     — CPU decode with block-streaming from disk; `--chat` renders through the
     real Qwen4 chat template (single-shot)
-  - `serve <model.barellm> [--host H] [--port P] [--model ID]` — HTTP API:
+  - `serve [model.barellm] [--host H] [--port P] [--model ID]` — HTTP API:
     `/v1/chat/completions`, `/v1/completions`, `/v1/responses` (OpenAI),
     `/v1/messages` (Anthropic), `/v1/models`, `/health`; SSE streaming, tool
     calls, `reasoning_content`
