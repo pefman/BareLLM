@@ -35,6 +35,7 @@ pub mod kv;
 pub mod moe;
 pub mod moe8_fused;
 pub mod moe_forward;
+mod ple_gpu;
 pub mod residency;
 pub mod sys;
 pub mod weights;

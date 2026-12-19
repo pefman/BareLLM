@@ -451,6 +451,9 @@ pub struct DecodeGpu {
     acts: RefCell<Option<DevActs>>,
     /// Device-resident GDN ssm_state + conv_hist (Stage 2b.2).
     gdn_dev: RefCell<Option<GdnDevState>>,
+    /// Decode PLE runtime (Phase 1): cached BF16 key/value + small f32
+    /// weights/workspace and device-resident conv states.
+    pub(crate) ple: crate::ple_gpu::PleRuntime,
     /// Captured CUDA graphs per GDN layer (Stage 3b).
     gdn_graphs: RefCell<Vec<Option<GdnGraphEntry>>>,
     pub(crate) prefill: RefCell<Option<crate::cublas::PrefillKernels>>,
@@ -504,6 +507,7 @@ impl DecodeGpu {
             kv: RefCell::new(KvCacheManager::new()),
             acts: RefCell::new(None),
             gdn_dev: RefCell::new(None),
+            ple: crate::ple_gpu::PleRuntime::new(arch)?,
             gdn_graphs: RefCell::new(Vec::new()),
             prefill: RefCell::new(None),
             // Exec stream + scratch/pinned pools (todo #33). Stream creation
@@ -734,34 +738,25 @@ where
             let mut emb_ple = vec![0.0; ple_cfg.n_heads * ple_cfg.embed_dim];
             ple_rows.gather(&rows_usize, &mut emb_ple);
 
-            // PLE forward stays on the CPU reference: it is dominated by scalar
-            // hash/norm work, runs on one block, and is negligible against the
-            // rest of the trunk. The residual comes down for that call and
-            // goes straight back. The download also drains the previous
-            // block's combine.
-            gpu.exec.d2h_sync_ptr(act.res, act.res_bytes, &mut res_hc)?;
-            release_hold(&mut hold, &gpu.exec);
-            let ple_weights = barellm_core::ops::ple::PleWeights {
-                w_key: blk.ple_key.as_ref().unwrap(),
-                w_value: blk.ple_value.as_ref().unwrap(),
-                w_norm_key: blk.ple_norm_key.as_ref().unwrap(),
-                w_norm_query: blk.ple_norm_query.as_ref().unwrap(),
-                w_norm_conv: blk.ple_norm_conv.as_ref().unwrap(),
-                w_conv: blk.ple_conv1d.as_ref().unwrap(),
-                kernel: ple_cfg.conv_kernel as usize,
-                dilation: ple_cfg.ngram_size as usize,
-            };
-            res_hc = barellm_core::ops::ple::ple_forward(
-                &res_hc,
+            // PLE forward on GPU (Phase 1): BF16 key/value matvecs + norms +
+            // gate + conv/state step + residual add all on the exec stream.
+            // No per-token residual D2H/H2D; `emb` is the only H2D and its
+            // pinned slot rides `hold` until the next stream-draining D2H.
+            gpu.ple.forward_token(
+                &gpu.matvec_bf16,
+                &gpu.hc_mix.rms_norm_col3d,
+                cfg,
+                ple_cfg,
+                &blk,
+                ple_slot,
+                state,
                 &emb_ple,
-                &ple_weights,
-                dim,
-                hc,
-                nt,
-                cfg.rms_eps,
-                &mut state.ple_conv_states[ple_slot],
-            );
-            h2d_into(&gpu.exec, act.res, act.res_bytes, &res_hc, &mut hold)?;
+                act.res,
+                act.res_bytes,
+                bd,
+                &gpu.exec,
+                &mut hold,
+            )?;
             state.roll_ple_window(token);
         }
 
@@ -776,6 +771,13 @@ where
         // Captures attn hc_mix -> 9 GDN kernels -> attn hc_combine -> FFN hc_mix
         // -> router matvec (23 kernels, 0 H2D copies, 0 syncs) on t >= 1 and
         // replays in a single cudaGraphLaunch on every subsequent token.
+        // Legal with the PLE hook's kernels already enqueued this token:
+        // cudaStreamBeginCapture only redirects ops pushed *during* capture
+        // (cuda_runtime_api.h, `cudaStreamBeginCapture`); it places no
+        // idle requirement on the stream, the earlier-enqueued PLE kernels
+        // execute normally, and the graph launch on this same stream orders
+        // after them (stream FIFO) — the captured ops read `act.res` only
+        // after PLE's in-place update has landed.
         let mut gdn_graph_replayed = false;
         if cfg.layer_is_linear(bid) && t >= 1 && std::env::var_os("BARELLM_NO_GRAPHS").is_none() {
             if let Some(b) = bw {
@@ -2012,6 +2014,85 @@ mod tests {
         }
     }
 
+    /// One-layer PLE config for the decode parity tests (real Qwen4 shape
+    /// constants; block 1 carries the PLE block, docs/qwen4exp-tensors.tsv).
+    fn ple_one_layer() -> PleConfig {
+        let mut p = no_ple();
+        p.ple_layers = vec![1];
+        p.multipliers = vec![1, 2, 3];
+        p.head_offsets = vec![0; 16];
+        p.head_vocab_sizes = vec![64; 16];
+        p
+    }
+
+    fn bf16_round(v: f32) -> f32 {
+        f32::from_bits((crate::weights::f32_to_bf16_rne(v) as u32) << 16)
+    }
+
+    /// Fill the PLE fields of `bw` with deterministic synthetic weights. The
+    /// BF16-sourced tensors (`ple_key`, `ple_value`, `ple_conv1d`) are rounded
+    /// exactly as the loader stores them, so the GPU BF16 matvec and host
+    /// CPU reference read the same values.
+    fn add_synth_ple(cfg: &ModelConfig, ple: &PleConfig, bw: &mut BlockWeights, seed: u64) {
+        let dim = cfg.n_embd;
+        let hc_dim = cfg.n_embd * cfg.hc_count;
+        let kernel = ple.conv_kernel;
+        let fill_bf16 = |n: usize, s: u64| -> Vec<f32> {
+            det_f32s(n, s)
+                .into_iter()
+                .map(|v| bf16_round(v - 0.5))
+                .collect()
+        };
+        bw.ple_key = Some(fill_bf16(hc_dim * dim, seed.wrapping_add(1)));
+        bw.ple_value = Some(fill_bf16(dim * dim, seed.wrapping_add(2)));
+        bw.ple_conv1d = Some(fill_bf16(hc_dim * kernel, seed.wrapping_add(3)));
+        bw.ple_norm_key = Some(
+            det_f32s(hc_dim, seed.wrapping_add(4))
+                .into_iter()
+                .map(|v| 0.5 + v)
+                .collect(),
+        );
+        bw.ple_norm_query = Some(
+            det_f32s(hc_dim, seed.wrapping_add(5))
+                .into_iter()
+                .map(|v| 0.5 + v)
+                .collect(),
+        );
+        bw.ple_norm_conv = Some(
+            det_f32s(hc_dim, seed.wrapping_add(6))
+                .into_iter()
+                .map(|v| 0.5 + v)
+                .collect(),
+        );
+    }
+
+    /// Deterministic row source for the PLE-enabled decode parity test.
+    struct SynthPleRows;
+    impl PleRowSource for SynthPleRows {
+        fn row_width(&self) -> usize {
+            128
+        }
+        fn row_count(&self) -> usize {
+            1 << 20
+        }
+        fn gather(&self, rows: &[usize], out: &mut [f32]) {
+            for (i, &r) in rows.iter().enumerate() {
+                let mut x = (r as u64)
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_add(0xD1B5_4A32_D192_ED03);
+                for j in 0..128 {
+                    x ^= x >> 30;
+                    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    x ^= x >> 27;
+                    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+                    x ^= x >> 31;
+                    let v = ((x >> 40) as f32) / ((1u64 << 24) as f32) - 0.5;
+                    out[i * 128 + j] = v;
+                }
+            }
+        }
+    }
+
     /// An ExpertProvider that hands the block's routed + shared experts back
     /// as slices (mirrors the CPU graph's chunking).
     struct SliceExperts {
@@ -2137,6 +2218,266 @@ mod tests {
             );
         }
         eprintln!("decode parity ok: vocab {vocab}, max |Δ| = {max_diff:.3e}");
+    }
+
+    /// Focused PLE kernel parity: two PLE layers (per-layer device conv-state
+    /// residency; in the real model `ple_layers = [1]`), four tokens, BF16
+    /// projections + RMS norms + signed gate + dilated conv + residual add,
+    /// compared against `ple_forward` bit-order reference.
+    #[test]
+    fn gpu_ple_forward_matches_cpu_golden() {
+        if crate::Cuda::init().is_err() {
+            eprintln!("PLE parity skipped (no usable CUDA device)");
+            return;
+        }
+        let gpu = DecodeGpu::new(crate::kernels::ARCH_BLACKWELL_5080, 256).expect("kernels");
+        let mut cfg = small_cfg();
+        cfg.n_embd = 32;
+        cfg.hc_count = 2;
+        cfg.rms_eps = 1e-6;
+        let mut ple = no_ple();
+        ple.ple_layers = vec![1, 2];
+        ple.conv_kernel = 4;
+        ple.ngram_size = 3;
+
+        let dim = cfg.n_embd;
+        let hc = cfg.hc_count;
+        let hc_dim = dim * hc;
+        let kernel = ple.conv_kernel;
+        let dilation = ple.ngram_size;
+        let hist = (kernel - 1) * dilation;
+        let mut blk = BlockWeights::default();
+        add_synth_ple(&cfg, &ple, &mut blk, 0x51A7_0001);
+
+        let weights = barellm_core::ops::ple::PleWeights {
+            w_key: blk.ple_key.as_ref().unwrap(),
+            w_value: blk.ple_value.as_ref().unwrap(),
+            w_norm_key: blk.ple_norm_key.as_ref().unwrap(),
+            w_norm_query: blk.ple_norm_query.as_ref().unwrap(),
+            w_norm_conv: blk.ple_norm_conv.as_ref().unwrap(),
+            w_conv: blk.ple_conv1d.as_ref().unwrap(),
+            kernel,
+            dilation,
+        };
+
+        let make_state = || DecodeState {
+            position: 0,
+            inv_freq: Vec::new(),
+            ple_window: Vec::new(),
+            ple_conv_states: vec![vec![0.0f32; hc_dim * hist]; 2],
+            gdn: Vec::new(),
+            qsa: Vec::new(),
+        };
+        let mut cpu_state = make_state();
+        let mut gpu_state = make_state();
+
+        for step in 0..4usize {
+            gpu_state.position = step;
+            let emb: Vec<f32> = det_f32s(dim, 0xE0B0 + step as u64)
+                .into_iter()
+                .map(|v| v - 0.5)
+                .collect();
+            let mut hidden_cpu: Vec<f32> = det_f32s(hc_dim, 0x1111 + step as u64)
+                .into_iter()
+                .map(|v| v - 0.5)
+                .collect();
+            let hidden_init = hidden_cpu.clone();
+            let hidden_dev = DeviceBuf::new(hc_dim).unwrap();
+            hidden_dev.upload(&hidden_init).unwrap();
+            let mut hold = StreamHold::new();
+
+            for slot in 0..2usize {
+                let next = barellm_core::ops::ple::ple_forward(
+                    &hidden_cpu,
+                    &emb,
+                    &weights,
+                    dim,
+                    hc,
+                    1,
+                    cfg.rms_eps,
+                    &mut cpu_state.ple_conv_states[slot],
+                );
+                hidden_cpu = next;
+                gpu.ple
+                    .forward_token(
+                        &gpu.matvec_bf16,
+                        &gpu.hc_mix.rms_norm_col3d,
+                        &cfg,
+                        &ple,
+                        &blk,
+                        slot,
+                        &gpu_state,
+                        &emb,
+                        hidden_dev.as_ptr(),
+                        hc_dim * 4,
+                        gpu.block_dim,
+                        &gpu.exec,
+                        &mut hold,
+                    )
+                    .expect("gpu ple forward");
+            }
+            gpu.exec.sync().expect("stream sync");
+            hold.release(&gpu.exec);
+
+            let mut hidden_gpu = vec![0.0f32; hc_dim];
+            hidden_dev.download(&mut hidden_gpu).unwrap();
+            for (i, (&a, &b)) in hidden_cpu.iter().zip(hidden_gpu.iter()).enumerate() {
+                let d = (a - b).abs();
+                assert!(
+                    d <= 1e-3 + 1e-3 * a.abs(),
+                    "ple hidden step {step} idx {i}: cpu {a} vs gpu {b} (diff {d})"
+                );
+            }
+        }
+
+        let mut gpu_host_states = gpu_state.ple_conv_states.clone();
+        assert!(
+            gpu.download_ple_dev(&mut gpu_host_states, 4).expect("download ple"),
+            "device conv state should be current after 4 tokens"
+        );
+        for (slot, (cpu_s, gpu_s)) in cpu_state
+            .ple_conv_states
+            .iter()
+            .zip(gpu_host_states.iter())
+            .enumerate()
+        {
+            assert_eq!(cpu_s.len(), gpu_s.len());
+            for (i, (&a, &b)) in cpu_s.iter().zip(gpu_s.iter()).enumerate() {
+                let d = (a - b).abs();
+                assert!(
+                    d <= 1e-3 + 1e-3 * a.abs(),
+                    "ple conv state slot {slot} idx {i}: cpu {a} vs gpu {b} (diff {d})"
+                );
+            }
+        }
+        eprintln!("PLE parity ok: 2 layers x 4 tokens");
+    }
+
+    /// End-to-end decode parity with PLE enabled on block 1 (the real-shape
+    /// `small_cfg` model): the GPU PLE hook must produce CPU-golden logits
+    /// within the standard tolerance and maintain the conv state in VRAM.
+    #[test]
+    fn gpu_decode_with_ple_matches_cpu_golden() {
+        if crate::Cuda::init().is_err() {
+            eprintln!("decode PLE parity skipped (no usable CUDA device)");
+            return;
+        }
+        let mut gpu = DecodeGpu::new(crate::kernels::ARCH_BLACKWELL_5080, 256).expect("kernels");
+        gpu.want_vram = true;
+
+        let cfg = small_cfg();
+        let ple = ple_one_layer();
+        let vocab = 64;
+        let dim = cfg.n_embd;
+
+        let mut blocks: Vec<BlockWeights> = (0..cfg.trunk_layers)
+            .map(|bid| synth_block(&cfg, bid, 0xC0FFEE00 + bid as u64))
+            .collect();
+        add_synth_ple(&cfg, &ple, &mut blocks[1], 0x51A7_0002);
+
+        let top = TopWeights {
+            vocab_size: vocab,
+            token_embd: det_f32s(vocab * dim, 0xA11CE),
+            output: det_f32s(vocab * dim, 0xB0B)
+                .into_iter()
+                .map(|v| bf16_round(v))
+                .collect(),
+            out_hc_norm: det_f32s(cfg.hc_dim(), 0xC0C0),
+            out_hc_up: det_f32s(cfg.hc_dim() * cfg.hc_lowrank, 0xD00D),
+            out_hc_down: det_f32s(cfg.hc_lowrank * cfg.hc_dim(), 0xE0E0),
+        };
+
+        // Three tokens: t=0 runs before any graph capture, t=1 triggers the
+        // Stage 3b CUDA-graph capture while the PLE kernels are already
+        // enqueued on the exec stream, t=2 replays the captured graph. Each
+        // step re-checks logits and the device conv state against the CPU.
+        let tokens = [7u32, 13u32, 29u32];
+        let ple_rows = SynthPleRows;
+
+        // --- CPU golden ---
+        let mut cpu_state = DecodeState::new(&cfg, &ple);
+        let cpu_blocks = blocks.clone();
+        let mut cpu_fetch = |bid: usize, eid: usize| {
+            let blk = &cpu_blocks[bid];
+            let chunk = 16 * 2048;
+            Ok(barellm_core::model::expert_cache::ExpertSlice {
+                gate: blk.gate_exps[eid * chunk..(eid + 1) * chunk].to_vec(),
+                up: blk.up_exps[eid * chunk..(eid + 1) * chunk].to_vec(),
+                down: blk.down_exps[eid * chunk..(eid + 1) * chunk].to_vec(),
+            })
+        };
+        let mut cpu_cache =
+            barellm_core::model::expert_cache::HostExpertCache::host(cfg.n_experts);
+
+        // --- GPU mirror ---
+        let mut gpu_state = DecodeState::new(&cfg, &ple);
+        let gpu_blocks = blocks.clone();
+        let mut provider = SliceExperts {
+            blocks: gpu_blocks.clone(),
+        };
+
+        let mut max_diff = 0.0f32;
+        let mut state_max_diff = 0.0f32;
+        for (step, &token) in tokens.iter().enumerate() {
+            let cpu_logits = decode_token(
+                &cfg,
+                &ple,
+                &top,
+                |bid| Ok(cpu_blocks[bid].clone()),
+                &mut cpu_fetch,
+                &mut cpu_cache,
+                &ple_rows,
+                &mut cpu_state,
+                token,
+            )
+            .expect("cpu decode");
+
+            let gpu_logits = decode_token_gpu(
+                &gpu,
+                &cfg,
+                &ple,
+                &top,
+                |bid| Ok(Arc::new(gpu_blocks[bid].clone())),
+                &ple_rows,
+                &mut gpu_state,
+                token,
+                &mut provider,
+            )
+            .expect("gpu decode");
+
+            assert_eq!(cpu_logits.len(), gpu_logits.len());
+            for (i, (&a, &b)) in cpu_logits.iter().zip(gpu_logits.iter()).enumerate() {
+                let d = (a - b).abs();
+                max_diff = max_diff.max(d);
+                assert!(
+                    d <= 1e-3 + 1e-3 * a.abs(),
+                    "t={step} ple logit[{i}]: cpu {a} vs gpu {b} (diff {d})"
+                );
+            }
+
+            // Device conv state must reflect the same post-token state as
+            // CPU, at every step (not just the last).
+            let mut gpu_ple_state = gpu_state.ple_conv_states.clone();
+            assert!(
+                gpu.download_ple_dev(&mut gpu_ple_state, gpu_state.position)
+                    .expect("download ple state"),
+                "device PLE conv state should be current after t={step}"
+            );
+            for (&a, &b) in
+                cpu_state.ple_conv_states[0].iter().zip(gpu_ple_state[0].iter())
+            {
+                let d = (a - b).abs();
+                state_max_diff = state_max_diff.max(d);
+                assert!(
+                    d <= 1e-3 + 1e-3 * a.abs(),
+                    "t={step} ple conv state: cpu {a} vs gpu {b} (diff {d})"
+                );
+            }
+        }
+        eprintln!(
+            "decode PLE parity ok: {} tokens, vocab {vocab}, max |Δ| logits = {max_diff:.3e}, state = {state_max_diff:.3e}",
+            tokens.len()
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -2356,5 +2697,39 @@ impl DecodeGpu {
             *slot = Some(GdnDevState::alloc_from_host(gdn, pos)?);
         }
         Ok(())
+    }
+
+    /// Download the device-resident PLE conv states into the host slices
+    /// (conversation-prefix reuse). Checkpoint-boundary only, NEVER per token;
+    /// mirrors [`DecodeGpu::download_gdn_dev`]. Strict: returns `Ok(false)`
+    /// unless every layer's device state is present, shape-matched and current
+    /// at `pos` (and `Ok(true)` when there are no PLE layers to sync).
+    pub fn download_ple_dev(&self, states: &mut [Vec<f32>], pos: usize) -> Result<bool> {
+        self.ple.download_conv_state(&self.exec, states, pos)
+    }
+
+    /// Bring host PLE conv states up to date when the device copy is
+    /// authoritative at `pos`; leaves host states untouched otherwise (the
+    /// batch CPU-PLE prefill path keeps the host as source of truth).
+    pub fn sync_ple_host_if_current(
+        &self,
+        states: &mut [Vec<f32>],
+        pos: usize,
+    ) -> Result<bool> {
+        self.ple.sync_host_if_current(&self.exec, states, pos)
+    }
+
+    /// Mark any device-resident PLE conv state stale after the CPU PLE
+    /// prefill path advances the host state.
+    pub fn invalidate_ple_dev(&self) {
+        self.ple.invalidate_conv_state();
+    }
+
+    /// Explicitly upload host PLE conv states into device residency at `pos`
+    /// (prefix-cache restore): the restored state must be live on the GPU
+    /// before the next prefill/decode step reads it. Mirrors
+    /// [`DecodeGpu::force_sync_gdn_dev`].
+    pub fn force_sync_ple_dev(&self, states: &[Vec<f32>], pos: usize) -> Result<()> {
+        self.ple.sync_conv_state(states, pos)
     }
 }

@@ -351,24 +351,13 @@ where
                     }
                     state.roll_ple_window(tok);
                 }
-                // Cache PLE key/value BF16 weights on GPU once
-                {
-                    let mut cache = pf.ple_kv_bf16.borrow_mut();
-                    if cache.is_none() {
-                        let wk_bf16: Vec<u16> = ple_weights.w_key.iter().map(|&v| crate::weights::f32_to_bf16_rne(v)).collect();
-                        let wv_bf16: Vec<u16> = ple_weights.w_value.iter().map(|&v| crate::weights::f32_to_bf16_rne(v)).collect();
-                        let dk = DeviceBuf::new(wk_bf16.len()).map_err(cuda_err)?;
-                        dk.upload(&wk_bf16).map_err(cuda_err)?;
-                        let dv = DeviceBuf::new(wv_bf16.len()).map_err(cuda_err)?;
-                        dv.upload(&wv_bf16).map_err(cuda_err)?;
-                        *cache = Some((dk, dv));
-                    }
-                }
-                let ple_kv_ref = pf.ple_kv_bf16.borrow();
-                let (dk_bf16, dv_bf16) = ple_kv_ref.as_ref().unwrap();
+                // Cache PLE key/value BF16 weights on GPU once (shared with
+                // the decode PLE path through `PleRuntime`; one copy/model).
+                let (dk_bf16, dv_bf16) =
+                    gpu.ple.kv_bf16_ptrs(cfg, ple_cfg, &blk, ple_slot)?;
                 upload_prefix(&d_mixed, &emb_mat).map_err(cuda_err)?;
-                pf.gemm_bf16_f32_cast(dk_bf16.as_ptr(), d_mixed.as_ptr(), d_x_bf16.as_ptr(), d_xn.as_ptr(), hc_dim, dim, nt, &gpu.exec).map_err(cuda_err)?;
-                pf.gemm_bf16_f32_cast(dv_bf16.as_ptr(), d_mixed.as_ptr(), d_x_bf16.as_ptr(), d_block.as_ptr(), dim, dim, nt, &gpu.exec).map_err(cuda_err)?;
+                pf.gemm_bf16_f32_cast(dk_bf16, d_mixed.as_ptr(), d_x_bf16.as_ptr(), d_xn.as_ptr(), hc_dim, dim, nt, &gpu.exec).map_err(cuda_err)?;
+                pf.gemm_bf16_f32_cast(dv_bf16, d_mixed.as_ptr(), d_x_bf16.as_ptr(), d_block.as_ptr(), dim, dim, nt, &gpu.exec).map_err(cuda_err)?;
                 let mut key_host = vec![0.0f32; hc_dim * nt];
                 let mut val_host = vec![0.0f32; dim * nt];
                 gpu.exec.d2h_sync_ptr(d_xn.as_ptr(), hc_dim * nt * 4, &mut key_host).map_err(cuda_err)?;
@@ -377,6 +366,9 @@ where
                     &res_host, &key_host, &val_host, &ple_weights, dim, hc, nt, cfg.rms_eps,
                     &mut state.ple_conv_states[ple_slot],
                 );
+                // The CPU prefill path advanced the host conv state; any
+                // device copy is now stale (next GPU PLE forward re-uploads).
+                gpu.invalidate_ple_dev();
                 upload_prefix(&d_res, &res_host).map_err(cuda_err)?;
                 if prof { t_ple += t0_ple.elapsed().as_secs_f64() * 1000.0; }
             }

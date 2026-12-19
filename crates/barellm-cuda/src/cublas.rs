@@ -685,7 +685,6 @@ pub struct PrefillKernels {
     pub swiglu_vec: Kernel,
     pub add_cols_sigmoid: Kernel,
     pub extract_col: Kernel,
-    pub ple_kv_bf16: std::cell::RefCell<Option<(crate::device::DeviceBuf<u16>, crate::device::DeviceBuf<u16>)>>,
 }
 
 impl PrefillKernels {
@@ -708,7 +707,6 @@ impl PrefillKernels {
             swiglu_vec: Kernel::load(PREFILL_KERNELS_SRC, "swiglu_vec_f32", arch)?,
             add_cols_sigmoid: Kernel::load(PREFILL_KERNELS_SRC, "add_cols_sigmoid_f32", arch)?,
             extract_col: Kernel::load(PREFILL_KERNELS_SRC, "extract_col_f32", arch)?,
-            ple_kv_bf16: std::cell::RefCell::new(None),
         })
     }
 

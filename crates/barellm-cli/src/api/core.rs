@@ -1499,8 +1499,12 @@ impl Engine {
                 };
                 if let Some((pos, ckpt_state, ckpt_rings, ckpt_logits)) = hit {
                     let truncated = ctx.gpu.kv.borrow_mut().truncate_to(pos, &ckpt_rings);
-                    let synced =
-                        truncated && ctx.gpu.force_sync_gdn_dev(&ckpt_state.gdn, pos).is_ok();
+                    let synced = truncated
+                        && ctx.gpu.force_sync_gdn_dev(&ckpt_state.gdn, pos).is_ok()
+                        && ctx
+                            .gpu
+                            .force_sync_ple_dev(&ckpt_state.ple_conv_states, pos)
+                            .is_ok();
                     if synced {
                         state = ckpt_state;
                         prefix_len = pos;
@@ -1536,7 +1540,11 @@ impl Engine {
                     if !cache_enabled {
                         return;
                     }
-                    if ctx.gpu.download_gdn_dev(&mut st.gdn).unwrap_or(false) {
+                    let prompt_done_ok = ctx
+                        .gpu
+                        .sync_ple_host_if_current(&mut st.ple_conv_states, st.position)
+                        .unwrap_or(false);
+                    if ctx.gpu.download_gdn_dev(&mut st.gdn).unwrap_or(false) && prompt_done_ok {
                         if let Some(kv_rings) = ctx.gpu.kv.borrow().snapshot_rings() {
                             prompt_end_ckpt = Some(crate::prefix_cache::StateCheckpoint {
                                 pos: st.position,
@@ -1577,7 +1585,21 @@ impl Engine {
                         // prompt-end checkpoint already covers the state).
                         let mut gen_end_ckpt = None;
                         if state.position > pf_tokens.len() {
-                            if ctx.gpu.download_gdn_dev(&mut state.gdn).unwrap_or(false) {
+                            // PLE prefill runs on the CPU (host state is the
+                            // source of truth there), but decode runs PLE on
+                            // the GPU — download the device conv states so the
+                            // checkpoint captures the post-generation state.
+                            let ple_synced = model.ple.ple_layers.is_empty()
+                                || ctx
+                                    .gpu
+                                    .download_ple_dev(
+                                        &mut state.ple_conv_states,
+                                        state.position,
+                                    )
+                                    .unwrap_or(false);
+                            if ple_synced
+                                && ctx.gpu.download_gdn_dev(&mut state.gdn).unwrap_or(false)
+                            {
                                 if let Some(kv_rings) = ctx.gpu.kv.borrow().snapshot_rings() {
                                     gen_end_ckpt = Some(crate::prefix_cache::StateCheckpoint {
                                         pos: state.position,
