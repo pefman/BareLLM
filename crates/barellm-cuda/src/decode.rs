@@ -138,6 +138,12 @@ pub trait ExpertProvider {
     fn profile_stats(&self) -> Option<(u64, u64, f64)> {
         None
     }
+
+    /// Order compute_stream after any pending async expert H2D transfers via
+    /// cudaStreamWaitEvent (non-blocking on CPU, Step 2).
+    fn wait_ready_on(&self, _compute_stream: crate::sys::CUDAStream) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Persistent device activations for one decode token. Sized from the model
@@ -1152,22 +1158,32 @@ where
         let mut ffn_out: Vec<f32> = Vec::new();
         if dev_ffn_path {
             // Zero-sync GPU MoE routed + shared expert add directly into act.block (Stage 3a.2).
-            let moe_hold = match experts.moe_ready(bid, &ids)? {
+            let mut dev_experts_owned = None;
+            let host_hold = match experts.moe_ready(bid, &ids)? {
                 MoEReady::Host(bundle) => {
                     let expert_refs: Vec<Option<Expert<'_>>> = bundle
                         .routed
                         .iter()
                         .map(|o| o.map(|(g, u, d)| Expert { gate: g, up: u, down: d }))
                         .collect();
-                    moe_forward_gpu_into(
+                    Some(moe_forward_gpu_into(
                         &gpu.moe, &[], &expert_refs, &ids, &weights, &gpu.exec,
                         Some((act.ws.mixed, dim)), act.block,
-                    )?
+                    )?)
                 }
-                MoEReady::Dev(dev_experts) => moe_forward_gpu_dev_into(
-                    &gpu.moe, &[], &dev_experts, &ids, &weights, &gpu.exec,
+                MoEReady::Dev(dev_experts) => {
+                    dev_experts_owned = Some(dev_experts);
+                    None
+                }
+            };
+            let moe_hold = if let Some(h) = host_hold {
+                h
+            } else {
+                experts.wait_ready_on(gpu.exec.stream_handle())?;
+                moe_forward_gpu_dev_into(
+                    &gpu.moe, &[], dev_experts_owned.as_ref().unwrap(), &ids, &weights, &gpu.exec,
                     Some((act.ws.mixed, dim)), act.block,
-                )?,
+                )?
             };
             hold.append(moe_hold);
             if let Some((score, gate, up, down)) = resident_shared {

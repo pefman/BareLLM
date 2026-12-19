@@ -29,7 +29,7 @@ use barellm_core::model::loader::ModelConfig;
 
 use crate::decode::{BlockExperts, DecodeError, ExpertProvider, MoEReady, Result};
 use crate::device::{CudaError, DeviceBuf};
-use crate::sys::{cudaFreeHost, cudaHostAlloc, cudaMemcpyAsync, cudaStreamCreate, cudaStreamDestroy, cudaStreamSynchronize, CUDAStream, CUDA_SUCCESS, MEMCPY_HOST_TO_DEVICE};
+use crate::sys::{cudaEventCreateWithFlags, cudaEventDestroy, cudaEventRecord, cudaEventSynchronize, cudaEvent_t, cudaFreeHost, cudaHostAlloc, cudaMemcpyAsync, cudaStreamCreate, cudaStreamDestroy, cudaStreamSynchronize, cudaStreamWaitEvent, CUDAStream, CUDA_EVENT_DISABLE_TIMING, CUDA_SUCCESS, MEMCPY_HOST_TO_DEVICE};
 use crate::moe_forward::ExpertDev;
 
 fn cuda_err(e: CudaError) -> DecodeError {
@@ -207,10 +207,17 @@ type ExpertKey = (usize, usize);
 /// Reusable pinned host staging buffer + dedicated CUDA stream for batched
 /// async H2D expert uploads (Stage 2a: eliminates per-miss cudaMalloc/cudaFree
 /// and blocking pageable cudaMemcpy stalls).
+/// Double-buffered pinned staging + async copy stream + CUDA events (Step 2):
+/// overlaps expert H2D transfers with compute via cudaStreamWaitEvent instead
+/// of blocking the CPU with cudaStreamSynchronize on every miss layer.
 struct ExpertUploadCtx {
     stream: CUDAStream,
-    pinned: *mut u8,
-    pinned_cap: usize,
+    pinned: [*mut u8; 2],
+    pinned_cap: [usize; 2],
+    events: [cudaEvent_t; 2],
+    in_flight: [bool; 2],
+    cur: usize,
+    last_event: std::cell::Cell<Option<cudaEvent_t>>,
 }
 
 unsafe impl Send for ExpertUploadCtx {}
@@ -222,27 +229,52 @@ impl ExpertUploadCtx {
         if rc != CUDA_SUCCESS {
             return Err(CudaError { code: rc, message: "cudaStreamCreate failed".into(), context: "ExpertUploadCtx::new" });
         }
-        Ok(Self { stream, pinned: std::ptr::null_mut(), pinned_cap: 0 })
+        let mut events = [std::ptr::null_mut(); 2];
+        for ev in &mut events {
+            let rce = unsafe { cudaEventCreateWithFlags(ev, CUDA_EVENT_DISABLE_TIMING) };
+            if rce != CUDA_SUCCESS {
+                return Err(CudaError { code: rce, message: "cudaEventCreateWithFlags failed".into(), context: "ExpertUploadCtx::new" });
+            }
+        }
+        Ok(Self {
+            stream,
+            pinned: [std::ptr::null_mut(); 2],
+            pinned_cap: [0; 2],
+            events,
+            in_flight: [false; 2],
+            cur: 0,
+            last_event: std::cell::Cell::new(None),
+        })
     }
 
-    fn ensure_pinned(&mut self, bytes: usize) -> std::result::Result<*mut u8, CudaError> {
-        if bytes <= self.pinned_cap && !self.pinned.is_null() {
-            return Ok(self.pinned);
+    /// Prepare the active ping-pong pinned buffer: waits only if this half's
+    /// previous H2D (from 2 miss-layers ago) is still in flight.
+    fn acquire_pinned(&mut self, bytes: usize) -> std::result::Result<*mut u8, CudaError> {
+        let i = self.cur;
+        if self.in_flight[i] {
+            let rc = unsafe { cudaEventSynchronize(self.events[i]) };
+            if rc != CUDA_SUCCESS {
+                return Err(CudaError { code: rc, message: "cudaEventSynchronize failed".into(), context: "ExpertUploadCtx::acquire_pinned" });
+            }
+            self.in_flight[i] = false;
         }
-        if !self.pinned.is_null() {
-            unsafe { cudaFreeHost(self.pinned as *mut std::ffi::c_void) };
-            self.pinned = std::ptr::null_mut();
-            self.pinned_cap = 0;
+        if bytes <= self.pinned_cap[i] && !self.pinned[i].is_null() {
+            return Ok(self.pinned[i]);
+        }
+        if !self.pinned[i].is_null() {
+            unsafe { cudaFreeHost(self.pinned[i] as *mut std::ffi::c_void) };
+            self.pinned[i] = std::ptr::null_mut();
+            self.pinned_cap[i] = 0;
         }
         let alloc = bytes.max(1);
         let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
         let rc = unsafe { cudaHostAlloc(&mut ptr, alloc, 0) };
         if rc != CUDA_SUCCESS {
-            return Err(CudaError { code: rc, message: "cudaHostAlloc failed".into(), context: "ExpertUploadCtx::ensure_pinned" });
+            return Err(CudaError { code: rc, message: "cudaHostAlloc failed".into(), context: "ExpertUploadCtx::acquire_pinned" });
         }
-        self.pinned = ptr as *mut u8;
-        self.pinned_cap = alloc;
-        Ok(self.pinned)
+        self.pinned[i] = ptr as *mut u8;
+        self.pinned_cap[i] = alloc;
+        Ok(self.pinned[i])
     }
 
     fn h2d_async(&self, dst_dev: usize, src_pinned: *const u8, bytes: usize) -> std::result::Result<(), CudaError> {
@@ -261,10 +293,26 @@ impl ExpertUploadCtx {
         Ok(())
     }
 
-    fn sync(&self) -> std::result::Result<(), CudaError> {
-        let rc = unsafe { cudaStreamSynchronize(self.stream) };
+    /// Record completion event on upload stream and flip ping-pong buffer (non-blocking on CPU).
+    fn record_and_flip(&mut self) -> std::result::Result<(), CudaError> {
+        let i = self.cur;
+        let rc = unsafe { cudaEventRecord(self.events[i], self.stream) };
         if rc != CUDA_SUCCESS {
-            return Err(CudaError { code: rc, message: "cudaStreamSynchronize failed".into(), context: "ExpertUploadCtx::sync" });
+            return Err(CudaError { code: rc, message: "cudaEventRecord failed".into(), context: "ExpertUploadCtx::record_and_flip" });
+        }
+        self.in_flight[i] = true;
+        self.last_event.set(Some(self.events[i]));
+        self.cur ^= 1;
+        Ok(())
+    }
+
+    /// Make compute_stream wait on the most recent H2D event without stalling the CPU.
+    fn wait_on(&self, compute_stream: CUDAStream) -> std::result::Result<(), CudaError> {
+        if let Some(ev) = self.last_event.take() {
+            let rc = unsafe { cudaStreamWaitEvent(compute_stream, ev, 0) };
+            if rc != CUDA_SUCCESS {
+                return Err(CudaError { code: rc, message: "cudaStreamWaitEvent failed".into(), context: "ExpertUploadCtx::wait_on" });
+            }
         }
         Ok(())
     }
@@ -273,13 +321,20 @@ impl ExpertUploadCtx {
 impl Drop for ExpertUploadCtx {
     fn drop(&mut self) {
         if !self.stream.is_null() {
-            unsafe { cudaStreamSynchronize(self.stream) };
+            unsafe {
+                cudaStreamSynchronize(self.stream);
+                cudaStreamDestroy(self.stream);
+            }
         }
-        if !self.pinned.is_null() {
-            unsafe { cudaFreeHost(self.pinned as *mut std::ffi::c_void) };
+        for ev in &self.events {
+            if !ev.is_null() {
+                unsafe { cudaEventDestroy(*ev) };
+            }
         }
-        if !self.stream.is_null() {
-            unsafe { cudaStreamDestroy(self.stream) };
+        for p in &self.pinned {
+            if !p.is_null() {
+                unsafe { cudaFreeHost(*p as *mut std::ffi::c_void) };
+            }
         }
     }
 }
@@ -306,6 +361,9 @@ pub struct BarellmExpertProvider {
     /// Lazily initialized pinned staging buffer + async H2D stream.
     upload_ctx: Option<ExpertUploadCtx>,
     lru_order: VecDeque<ExpertKey>,
+    /// O(1) hot-expert-aware LFU-LRU metadata: (hit_freq, last_tick).
+    hit_meta: HashMap<ExpertKey, (u32, u64)>,
+    access_tick: u64,
     vram_capacity: usize,
 
     /// Stats counters.
@@ -358,6 +416,8 @@ impl BarellmExpertProvider {
             free_slots: Vec::new(),
             upload_ctx: None,
             lru_order: VecDeque::new(),
+            hit_meta: HashMap::with_capacity(vram_capacity),
+            access_tick: 0,
             vram_capacity,
             hits_vram: 0,
             hits_cold: 0,
@@ -484,19 +544,20 @@ impl BarellmExpertProvider {
     /// the current layer).
     fn evict_lru_for(&mut self, needed: usize, protect: &HashSet<ExpertKey>) {
         while self.vram_cache.len() + needed > self.vram_capacity {
-            // LRU victim is at the back of lru_order (front is MRU).
-            let to_evict = self
-                .lru_order
-                .iter()
-                .rposition(|k| !protect.contains(k))
-                .map(|pos| {
-                    self.lru_order.remove(pos).expect("LRU order in sync with cache")
-                });
+            // Hot-expert-aware LFU-LRU victim: smallest (freq, last_tick) among
+            // unprotected resident keys so frequently routed experts stay pinned.
+            let victim = self
+                .vram_cache
+                .keys()
+                .filter(|k| !protect.contains(*k))
+                .min_by_key(|k| self.hit_meta.get(*k).copied().unwrap_or((0, 0)))
+                .copied();
 
-            if let Some(key) = to_evict {
+            if let Some(key) = victim {
                 if let Some(slot) = self.vram_cache.remove(&key) {
                     self.free_slots.push(slot);
                 }
+                self.hit_meta.remove(&key);
             } else {
                 break;
             }
@@ -587,24 +648,24 @@ impl BarellmExpertProvider {
             for &eid in ids {
                 let key = (bid, eid);
                 self.hits_vram += 1;
-                if let Some(pos) = self.lru_order.iter().position(|k| *k == key) {
-                    self.lru_order.remove(pos);
-                }
-                self.lru_order.push_front(key);
+                self.access_tick += 1;
+                let e = self.hit_meta.entry(key).or_insert((0, 0));
+                e.0 = e.0.saturating_add(1);
+                e.1 = self.access_tick;
             }
             return Ok(());
         }
 
-        // Promote existing hits in LRU and protect the entire active batch.
+        // O(1) LFU-LRU promotion for existing hits and protect active batch.
         let protect: HashSet<ExpertKey> = ids.iter().map(|&e| (bid, e)).collect();
         for &eid in ids {
             let key = (bid, eid);
             if self.vram_cache.contains_key(&key) {
                 self.hits_vram += 1;
-                if let Some(pos) = self.lru_order.iter().position(|k| *k == key) {
-                    self.lru_order.remove(pos);
-                }
-                self.lru_order.push_front(key);
+                self.access_tick += 1;
+                let e = self.hit_meta.entry(key).or_insert((0, 0));
+                e.0 = e.0.saturating_add(1);
+                e.1 = self.access_tick;
             }
         }
 
@@ -621,7 +682,7 @@ impl BarellmExpertProvider {
             .upload_ctx
             .as_mut()
             .expect("upload_ctx initialized")
-            .ensure_pinned(batch_bytes)
+            .acquire_pinned(batch_bytes)
             .map_err(cuda_err)?;
 
         // Stage all misses into pinned RAM and enqueue async H2D into recycled
@@ -682,6 +743,8 @@ impl BarellmExpertProvider {
             let key = (bid, eid);
             self.vram_cache.insert(key, slot);
             self.lru_order.push_front(key);
+            self.access_tick += 1;
+            self.hit_meta.insert(key, (1, self.access_tick));
             self.hits_cold += 1;
             self.vram_used_mib += expert_total_bytes / 1_048_576;
 
@@ -709,9 +772,9 @@ impl BarellmExpertProvider {
         // One single stream sync ensures all async H2D expert transfers in this
         // layer are complete before the compute stream reads them.
         self.upload_ctx
-            .as_ref()
+            .as_mut()
             .expect("upload_ctx initialized")
-            .sync()
+            .record_and_flip()
             .map_err(cuda_err)?;
         self.ensure_vram_ms += batch_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -754,6 +817,13 @@ impl ExpertProvider for BarellmExpertProvider {
 
     fn profile_stats(&self) -> Option<(u64, u64, f64)> {
         Some((self.hits_vram as u64, self.hits_cold as u64, self.ensure_vram_ms))
+    }
+
+    fn wait_ready_on(&self, compute_stream: CUDAStream) -> Result<()> {
+        if let Some(uctx) = self.upload_ctx.as_ref() {
+            uctx.wait_on(compute_stream).map_err(cuda_err)?;
+        }
+        Ok(())
     }
 }
 

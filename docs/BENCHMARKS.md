@@ -30,4 +30,5 @@
 | Stage 3a.3 | `6bbf8da` | 10.07 tok/s (6.354s) | 10.36 tok/s | 4,638 | 52 | QSA resident GPU chain (split_wq_heads + norm/RoPE + D2D KV append + mul_sigmoid_gate + out proj -> act.block; -30 syncs/tok, 312 -> 52 total) |
 | Stage 3b | `d6baa48` | 10.16 tok/s (6.302s) | 10.43 tok/s | 4,638 | 52 | CUDA Graph capture/replay for GDN-layer trunk (resident hc norms + 23 kernels/layer -> 1 cudaGraphLaunch; 690 -> 30 launches/tok) |
 | Stage 3c.1 | `8f8ef29` | 26.31 tok/s (2.433s) | 27.73 tok/s | 4,639 | 52 | Profiled with CUDA events (BARELLM_PROFILE=1) + dispatched hc_mix n=1 matmul to coalesced warp-per-row matvec_f32 (2.59x speedup!) |
-| Stage 3c.2 | (3c.2) | 32.11 tok/s (1.993s) | 35.87 tok/s | 4,638 | 52 | Single-pass coalesced register-resident gdn_decode_step (hd=128) + parallel warp-reduced rms_norm_col3d (10.3x baseline!) |
+| Stage 3c.2 | `a22326e` | 32.11 tok/s (1.993s) | 35.87 tok/s | 4,638 | 52 | Single-pass coalesced register-resident gdn_decode_step (hd=128) + parallel warp-reduced rms_norm_col3d (10.3x baseline!) |
+| Stage 3c.3 | (3c.3) | 29.93 tok/s (2.139s) | 32.72 tok/s | 4,638 | 52 | Double-buffered pinned H2D + cudaEventRecord/cudaStreamWaitEvent (non-blocking miss wait) + O(1) LFU-LRU hit tracking; ensure_vram -21% (7.82 -> 6.17ms, steady 4.95 -> 4.00ms) |
