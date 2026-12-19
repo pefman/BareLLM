@@ -18,7 +18,8 @@
 //! pre-#74 f32 shape charged 12), so the same VRAM budget holds ~7× more
 //! resident experts.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -363,6 +364,7 @@ pub struct BarellmExpertProvider {
     lru_order: VecDeque<ExpertKey>,
     /// O(1) hot-expert-aware LFU-LRU metadata: (hit_freq, last_tick).
     hit_meta: HashMap<ExpertKey, (u32, u64)>,
+    lru_heap: BinaryHeap<Reverse<(u64, ExpertKey)>>,
     access_tick: u64,
     vram_capacity: usize,
 
@@ -417,6 +419,7 @@ impl BarellmExpertProvider {
             upload_ctx: None,
             lru_order: VecDeque::new(),
             hit_meta: HashMap::with_capacity(vram_capacity),
+            lru_heap: BinaryHeap::with_capacity(vram_capacity * 2),
             access_tick: 0,
             vram_capacity,
             hits_vram: 0,
@@ -543,21 +546,52 @@ impl BarellmExpertProvider {
     /// Never evict the just-protected keys (they are about to be used by
     /// the current layer).
     fn evict_lru_for(&mut self, needed: usize, protect: &HashSet<ExpertKey>) {
+        let use_lfu = std::env::var("BARELLM_EVICTION")
+            .map(|v| v.eq_ignore_ascii_case("lfu-lru"))
+            .unwrap_or(false);
+        if self.lru_heap.len() > self.vram_capacity.max(256) * 4 {
+            self.lru_heap.clear();
+            for (&k, &(_, tk)) in &self.hit_meta {
+                if self.vram_cache.contains_key(&k) {
+                    self.lru_heap.push(Reverse((tk, k)));
+                }
+            }
+        }
+        let mut skipped: Vec<Reverse<(u64, ExpertKey)>> = Vec::new();
         while self.vram_cache.len() + needed > self.vram_capacity {
-            // Hot-expert-aware LFU-LRU victim: smallest (freq, last_tick) among
-            // unprotected resident keys so frequently routed experts stay pinned.
-            let pure_lru = std::env::var("BARELLM_EVICTION")
-                .map(|v| v.eq_ignore_ascii_case("lru"))
-                .unwrap_or(false);
-            let victim = self
-                .vram_cache
-                .keys()
-                .filter(|k| !protect.contains(*k))
-                .min_by_key(|k| {
-                    let (freq, tick) = self.hit_meta.get(*k).copied().unwrap_or((0, 0));
-                    if pure_lru { (0u32, tick) } else { (freq, tick) }
-                })
-                .copied();
+            let victim = if !use_lfu {
+                let mut found = None;
+                while let Some(Reverse((tick, key))) = self.lru_heap.pop() {
+                    if !self.vram_cache.contains_key(&key) {
+                        continue;
+                    }
+                    let cur_tick = self.hit_meta.get(&key).map(|m| m.1).unwrap_or(0);
+                    if cur_tick != tick {
+                        continue;
+                    }
+                    if protect.contains(&key) {
+                        skipped.push(Reverse((tick, key)));
+                        continue;
+                    }
+                    found = Some(key);
+                    break;
+                }
+                if found.is_none() {
+                    self.vram_cache
+                        .keys()
+                        .filter(|k| !protect.contains(*k))
+                        .min_by_key(|k| self.hit_meta.get(*k).map(|m| m.1).unwrap_or(0))
+                        .copied()
+                } else {
+                    found
+                }
+            } else {
+                self.vram_cache
+                    .keys()
+                    .filter(|k| !protect.contains(*k))
+                    .min_by_key(|k| self.hit_meta.get(*k).copied().unwrap_or((0, 0)))
+                    .copied()
+            };
 
             if let Some(key) = victim {
                 if let Some(slot) = self.vram_cache.remove(&key) {
@@ -567,6 +601,9 @@ impl BarellmExpertProvider {
             } else {
                 break;
             }
+        }
+        for item in skipped {
+            self.lru_heap.push(item);
         }
     }
 
@@ -658,6 +695,7 @@ impl BarellmExpertProvider {
                 let e = self.hit_meta.entry(key).or_insert((0, 0));
                 e.0 = e.0.saturating_add(1);
                 e.1 = self.access_tick;
+                self.lru_heap.push(Reverse((self.access_tick, key)));
             }
             return Ok(());
         }
@@ -672,6 +710,7 @@ impl BarellmExpertProvider {
                 let e = self.hit_meta.entry(key).or_insert((0, 0));
                 e.0 = e.0.saturating_add(1);
                 e.1 = self.access_tick;
+                self.lru_heap.push(Reverse((self.access_tick, key)));
             }
         }
 
@@ -751,6 +790,7 @@ impl BarellmExpertProvider {
             self.lru_order.push_front(key);
             self.access_tick += 1;
             self.hit_meta.insert(key, (1, self.access_tick));
+            self.lru_heap.push(Reverse((self.access_tick, key)));
             self.hits_cold += 1;
             self.vram_used_mib += expert_total_bytes / 1_048_576;
 

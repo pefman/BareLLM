@@ -28,7 +28,7 @@ Options:
   --context N            Context window in tokens (default: 65536)
   --expert-cache N       Override VRAM expert slot count
   --vram-reserve-mb N    Override VRAM reserve in MiB (default: 1536)
-  --eviction MODE        Expert cache eviction policy: lfu-lru (default) or lru
+  --eviction MODE        Expert cache eviction policy: lru (default) or lfu-lru
   --no-graphs            Disable CUDA graph capture/replay for GDN layers
   --long-prompt-tok N    Target token length for the longer-context scenario (default: 256)
   --compare A.json B.json  Print a side-by-side diff table of two benchmark JSON files
@@ -77,7 +77,7 @@ pub fn bench_cmd(args: &[String]) -> i32 {
     let mut context_request: u64 = 0; // 0 -> DEFAULT_CONTEXT_TOKENS (65536)
     let mut expert_cache: Option<usize> = None;
     let mut vram_reserve_mb: Option<u64> = None;
-    let mut eviction = String::from("lfu-lru");
+    let mut eviction = String::from("lru");
     let mut no_graphs = false;
     let mut long_prompt_tok: usize = 256;
 

@@ -42,4 +42,18 @@ Same prompt (`"Explain the theory of relativity in simple terms."`, `--seed 42 -
 |---|---|---:|---:|---:|---:|---:|---:|---|
 | Stage 3c.3 (baseline for Stage 4) | `ccebb70` | 29.52 tok/s (2.168s) | 31.62 tok/s | 22.51 tok/s (22.748s) | 20.21 tok/s | 16.63 / 22.21 tok/s | 4,638 | Pre-Stage-4 3-run median baseline (64 & 512 tok) |
 | Stage 4a | `ed3e681` | 31.24 tok/s (2.049s) | 33.76 tok/s | 23.93 tok/s (21.399s) | 23.09 tok/s | 16.21 / 15.10 tok/s | 4,639 | Flash-Decoding multi-warp parallel-KV `attention_sel` + `float4` K/V loads |
-| Stage 4b | (4b) | 31.97 tok/s (2.002s) | 35.05 tok/s | 24.98 tok/s (20.495s) | 24.35 tok/s | 14.64 / 17.84 tok/s | 4,811 | BF16 resident `hc` weights (-685 MiB VRAM, +172 slots) + fused `scale_split_silu`, `hc_sigmoid_mul_reduce`, `hc_combine_raw_f32` (-320 launches/tok) |
+| Stage 4b | `a2c1934` | 31.97 tok/s (2.002s) | 35.05 tok/s | 24.98 tok/s (20.495s) | 24.35 tok/s | 14.64 / 17.84 tok/s | 4,811 | BF16 resident `hc` weights (-685 MiB VRAM, +172 slots) + fused `scale_split_silu`, `hc_sigmoid_mul_reduce`, `hc_combine_raw_f32` (-320 launches/tok) |
+| Stage 4c | (4c) | 31.94 tok/s (2.004s) | 34.41 tok/s | 34.77 tok/s (14.727s) | 35.75 tok/s | 16.10 / 16.70 tok/s | 4,807 | Default to pure LRU eviction with O(log N) lazy-deletion min-heap; 512-tok overall +39.2%, steady +46.8% (24.35 -> 35.75 tok/s; +76.9% vs 3c.3) |
+
+## `barellm bench` Variant Comparison (Commit `918f927`, Default 64k Context)
+
+Local-only ~22-33s benchmark suite (warmup + `short_relativity` 58p/64d + `short_systems` 62p/64d + `long_context` 256p/128d), JSON artifacts saved under `bench-results/`:
+
+| Variant | Context | Reserve | Eviction | Graphs | VRAM Slots | Agg Decode | `long_context` Decode | Agg Prefill | Hit% | Misses/tok (ms/tok) |
+|---|---:|---:|---|---|---:|---:|---:|---:|---:|---:|
+| `default-64k` (old LFU-LRU) | 65,536 | 1,536 MiB | lfu-lru | ON | 4,807 | 17.81 tok/s | 17.65 tok/s | 24.66 tok/s | 82.8% | 55.0 (20.0 ms) |
+| **`eviction-lru` (WINNER)** | **65,536** | **1,536 MiB** | **lru** | **ON** | **4,807** | **36.80 tok/s** | **41.57 tok/s** | **35.00 tok/s** | **96.2%** | **12.3 (3.9 ms)** |
+| `reserve-2048mb-lru` | 65,536 | 2,048 MiB | lru | ON | 4,503 | 30.27 tok/s | 40.76 tok/s | 34.28 tok/s | 95.5% | 14.3 (4.7 ms) |
+| `reserve-1024mb` | 65,536 | 1,024 MiB | lfu-lru | ON | OOM | OOM (>16 GB) | - | - | - | - |
+| `no-graphs-lru` | 65,536 | 1,536 MiB | lru | OFF | 4,807 | 36.38 tok/s | 41.21 tok/s | 34.92 tok/s | 96.2% | 12.3 (4.0 ms) |
+| `ctx-4096-lru` | 4,096 | 1,536 MiB | lru | ON | 4,807 | 37.22 tok/s | 42.08 tok/s | 33.48 tok/s | 96.2% | 12.3 (3.9 ms) |
