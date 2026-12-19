@@ -31,6 +31,11 @@ pub const MEMCPY_HOST_TO_DEVICE: cudaMemcpyKind = 1; // cudaMemcpyHostToDevice
 pub const MEMCPY_DEVICE_TO_HOST: cudaMemcpyKind = 2; // cudaMemcpyDeviceToHost
 pub const MEMCPY_DEVICE_TO_DEVICE: cudaMemcpyKind = 3; // cudaMemcpyDeviceToDevice
 
+pub type cudaGraph_t = *mut c_void;
+pub type cudaGraphExec_t = *mut c_void;
+pub const CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_uint = 1;
+
+
 /// A device pointer (opaque). Mirrors `CUdeviceptr` / `void*` device memory.
 pub type CUdeviceptr = usize;
 
@@ -121,6 +126,17 @@ unsafe extern "C" {
     /// clear it). Used to surface async launch errors that `cuLaunchKernel`
     /// itself does not report.
     pub fn cudaGetLastError() -> cudaError_t;
+    pub fn cudaStreamBeginCapture(stream: CUDAStream, mode: c_uint) -> cudaError_t;
+    pub fn cudaStreamEndCapture(stream: CUDAStream, pGraph: *mut cudaGraph_t) -> cudaError_t;
+    pub fn cudaGraphInstantiateWithFlags(
+        pGraphExec: *mut cudaGraphExec_t,
+        graph: cudaGraph_t,
+        flags: u64,
+    ) -> cudaError_t;
+    pub fn cudaGraphLaunch(graphExec: cudaGraphExec_t, stream: CUDAStream) -> cudaError_t;
+    pub fn cudaGraphDestroy(graph: cudaGraph_t) -> cudaError_t;
+    pub fn cudaGraphExecDestroy(graphExec: cudaGraphExec_t) -> cudaError_t;
+
 }
 
 // ---------------------------------------------------------------------------

@@ -99,10 +99,14 @@ pub struct ResidentTopRefs {
 /// Owned + Copy, so no borrow of the residency state escapes.
 #[derive(Debug, Clone, Copy)]
 pub struct ResidentBlockRefs {
+    /// Attention-mix norm (Stage 3b: resident for CUDA graph capture).
+    pub hc_attn_norm: ResolvedMat,
     /// Attention-mix up projection (matmul operand).
     pub hc_attn_up: ResolvedMat,
     /// Attention-mix fused down+inject (matmul operand).
     pub hc_attn_down_inject: ResolvedMat,
+    /// FFN-mix norm (Stage 3b: resident for CUDA graph capture).
+    pub hc_ffn_norm: ResolvedMat,
     /// FFN-mix up projection (matmul operand).
     pub hc_ffn_up: ResolvedMat,
     /// FFN-mix fused down+inject (matmul operand).
@@ -278,9 +282,11 @@ impl ResidentTop {
 /// tensors the decode mirror feeds to GPU kernels; see the module doc for
 /// what stays on the per-call path.
 pub struct ResidentBlock {
-    // Hyper-connection mix weights (matmul operands), attention + ffn mix.
+    // Hyper-connection mix weights (matmul operands + norms), attention + ffn mix.
+    hc_attn_norm: Mat,
     hc_attn_up: Mat,
     hc_attn_down_inject: Mat,
+    hc_ffn_norm: Mat,
     hc_ffn_up: Mat,
     hc_ffn_down_inject: Mat,
     // Router (BF16).
@@ -327,6 +333,7 @@ impl ResidentBlock {
         let hc = cfg.hc_count;
         let lr = cfg.hc_lowrank;
         let mut b = ResidentBlock {
+            hc_attn_norm: Mat::upload("hc_attn_norm", &blk.hc_attn_norm, hc_dim, 1)?,
             hc_attn_up: Mat::upload("hc_attn_up", &blk.hc_attn_up, hc_dim, lr)?,
             hc_attn_down_inject: Mat::upload(
                 "hc_attn_down_inject",
@@ -334,6 +341,7 @@ impl ResidentBlock {
                 lr + hc,
                 hc_dim,
             )?,
+            hc_ffn_norm: Mat::upload("hc_ffn_norm", &blk.hc_ffn_norm, hc_dim, 1)?,
             hc_ffn_up: Mat::upload("hc_ffn_up", &blk.hc_ffn_up, hc_dim, lr)?,
             hc_ffn_down_inject: Mat::upload(
                 "hc_ffn_down_inject",
@@ -489,8 +497,10 @@ impl ResidentBlock {
     /// The decode mirror's view of this block's resident weights.
     fn refs(&self) -> ResidentBlockRefs {
         ResidentBlockRefs {
+            hc_attn_norm: self.hc_attn_norm.resolved(),
             hc_attn_up: self.hc_attn_up.resolved(),
             hc_attn_down_inject: self.hc_attn_down_inject.resolved(),
+            hc_ffn_norm: self.hc_ffn_norm.resolved(),
             hc_ffn_up: self.hc_ffn_up.resolved(),
             hc_ffn_down_inject: self.hc_ffn_down_inject.resolved(),
             ffn_gate_inp: self.ffn_gate_inp.resolved(),

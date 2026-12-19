@@ -66,6 +66,8 @@ pub struct HcMlpGpu<'a> {
     /// slice: the rms_norm_col3d kernel has no resident variant and the
     /// tensor is tiny (`hc_dim` f32).
     pub w_norm: &'a [f32],
+    /// Optional resident device pointer for w_norm (Stage 3b: zero-H2D for CUDA graphs).
+    pub w_norm_dev: Option<CUdeviceptr>,
     /// `[hc_dim, hc_lr]` (row-major `[hc_dim × hc_lr]`) up-projection.
     pub w_up: WeightSrc<'a>,
     /// Optional `[hc_lr, hc_dim]` down-projection (fused path: `None`).
@@ -351,7 +353,7 @@ pub fn gpu_hc_mix_dev(
     };
     assert!(hc_lr > 0, "gpu_hc_mix_dev: hc_lr must be > 0");
     let mut hold = StreamHold::new();
-    let w_norm = stage_f32(ctx, mlp.w_norm, &mut hold)?;
+    let w_norm = if let Some(p) = mlp.w_norm_dev { p } else { stage_f32(ctx, mlp.w_norm, &mut hold)? };
     let inv = 1.0f32 / hc as f32;
     let bd = kernels.block_dim;
 
@@ -754,6 +756,7 @@ mod tests {
 
         let mlp_gpu = HcMlpGpu {
             w_norm: &w_norm,
+            w_norm_dev: None,
             w_up: WeightSrc::Host(&w_up),
             w_down: Some(WeightSrc::Host(&w_down)),
             w_inject: Some(WeightSrc::Host(&w_inject)),

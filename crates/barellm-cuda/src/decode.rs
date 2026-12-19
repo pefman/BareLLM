@@ -339,6 +339,27 @@ impl GdnDevState {
     }
 }
 
+
+/// Owned CUDA Graph executable handle (Stage 3b).
+struct CudaGraphExec(crate::sys::cudaGraphExec_t);
+
+impl Drop for CudaGraphExec {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = crate::sys::cudaGraphExecDestroy(self.0);
+            }
+        }
+    }
+}
+
+/// Cached captured CUDA graph for one GDN layer's full trunk segment:
+/// attn hc_mix -> 9 GDN kernels -> attn hc_combine -> FFN hc_mix -> router matvec.
+struct GdnGraphEntry {
+    key: (CUdeviceptr, CUdeviceptr, CUdeviceptr, CUdeviceptr, CUdeviceptr),
+    exec: CudaGraphExec,
+}
+
 pub struct DecodeGpu {
     pub attn_sel: Kernel,
     pub gdn_decode: Kernel,
@@ -398,6 +419,8 @@ pub struct DecodeGpu {
     acts: RefCell<Option<DevActs>>,
     /// Device-resident GDN ssm_state + conv_hist (Stage 2b.2).
     gdn_dev: RefCell<Option<GdnDevState>>,
+    /// Captured CUDA graphs per GDN layer (Stage 3b).
+    gdn_graphs: RefCell<Vec<Option<GdnGraphEntry>>>,
 }
 
 impl DecodeGpu {
@@ -448,6 +471,7 @@ impl DecodeGpu {
             kv: RefCell::new(KvCacheManager::new()),
             acts: RefCell::new(None),
             gdn_dev: RefCell::new(None),
+            gdn_graphs: RefCell::new(Vec::new()),
             // Exec stream + scratch/pinned pools (todo #33). Stream creation
             // needs the CUDA context, which the caller establishes before
             // building DecodeGpu (CLI: `Cuda::init()` first).
@@ -702,6 +726,128 @@ where
         // escapes into the loop body.
         let bw = gpu.weights.borrow_mut().ensure_block(bid, &blk, cfg);
 
+        // ---- Stage 3b: CUDA Graph capture/replay for GDN-layer trunk ----
+        // Captures attn hc_mix -> 9 GDN kernels -> attn hc_combine -> FFN hc_mix
+        // -> router matvec (23 kernels, 0 H2D copies, 0 syncs) on t >= 1 and
+        // replays in a single cudaGraphLaunch on every subsequent token.
+        let mut gdn_graph_replayed = false;
+        if cfg.layer_is_linear(bid) && t >= 1 {
+            if let Some(b) = bw {
+                if let (
+                    Some(w_qkv),
+                    Some(w_ba),
+                    Some(w_dt),
+                    Some(w_a),
+                    Some(w_conv),
+                    Some(w_norm),
+                    Some(w_out),
+                ) = (
+                    b.attn_qkv_gate,
+                    b.ssm_beta_alpha,
+                    b.ssm_dt_bias,
+                    b.ssm_a,
+                    b.ssm_conv1d,
+                    b.ssm_norm,
+                    b.ssm_out,
+                ) {
+                    let (d_ssm, d_hist) = gdn_ptrs[lin_idx];
+                    let key = (act.res, d_ssm, d_hist, w_qkv.ptr, b.ffn_gate_inp.ptr);
+                    let stream = gpu.exec.stream_handle();
+                    let mut graphs = gpu.gdn_graphs.borrow_mut();
+                    if graphs.len() <= lin_idx {
+                        graphs.resize_with(lin_idx + 1, || None);
+                    }
+                    let need_capture = match &graphs[lin_idx] {
+                        Some(entry) if entry.key == key => false,
+                        _ => true,
+                    };
+                    if need_capture {
+                        let rc_begin = unsafe {
+                            crate::sys::cudaStreamBeginCapture(
+                                stream,
+                                crate::sys::CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+                            )
+                        };
+                        if rc_begin == crate::sys::CUDA_SUCCESS {
+                            let cap_res: Result<()> = (|| {
+                                let (attn_inj, _) = gpu_hc_mix_dev(
+                                    &gpu.hc_mix,
+                                    act.res,
+                                    &HcMlpGpu {
+                                        w_norm: &blk.hc_attn_norm,
+                                        w_norm_dev: Some(b.hc_attn_norm.ptr),
+                                        w_up: WeightSrc::Dev { ptr: b.hc_attn_up.ptr, rows: b.hc_attn_up.rows, cols: b.hc_attn_up.cols },
+                                        w_down: None,
+                                        w_inject: None,
+                                        w_down_inject: Some(WeightSrc::Dev { ptr: b.hc_attn_down_inject.ptr, rows: b.hc_attn_down_inject.rows, cols: b.hc_attn_down_inject.cols }),
+                                    },
+                                    dim, hc, nt, cfg.rms_eps, &act.ws, &gpu.exec,
+                                )?;
+                                gpu_gdn_block_resident(
+                                    &gpu.matvec_bf16, &gpu.gdn_gates, &gpu.ssm_conv_inplace,
+                                    &gpu.silu, &gpu.gdn_l2_norm, &gpu.gdn_decode, &gpu.gdn_ssm_gate,
+                                    act.ws.mixed, act.block, d_ssm, d_hist,
+                                    w_qkv.ptr, w_ba.ptr, w_dt.ptr, w_a.ptr, w_conv.ptr, w_norm.ptr, w_out.ptr,
+                                    &act.gdn_work, dim, cfg.ssm_conv_kernel as usize, cfg.rms_eps, bd, &gpu.exec,
+                                )?;
+                                if attn_inj {
+                                    gpu_hc_combine_dev(
+                                        &gpu.hc_mix, act.res, act.block, act.ws.inject, act.res,
+                                        act.sig, dim, hc, nt, &gpu.exec,
+                                    )?;
+                                }
+                                let (_, _) = gpu_hc_mix_dev(
+                                    &gpu.hc_mix,
+                                    act.res,
+                                    &HcMlpGpu {
+                                        w_norm: &blk.hc_ffn_norm,
+                                        w_norm_dev: Some(b.hc_ffn_norm.ptr),
+                                        w_up: WeightSrc::Dev { ptr: b.hc_ffn_up.ptr, rows: b.hc_ffn_up.rows, cols: b.hc_ffn_up.cols },
+                                        w_down: None,
+                                        w_inject: None,
+                                        w_down_inject: Some(WeightSrc::Dev { ptr: b.hc_ffn_down_inject.ptr, rows: b.hc_ffn_down_inject.rows, cols: b.hc_ffn_down_inject.cols }),
+                                    },
+                                    dim, hc, nt, cfg.rms_eps, &act.ws, &gpu.exec,
+                                )?;
+                                launch_matvec(
+                                    &gpu.matvec_bf16, b.ffn_gate_inp.ptr, cfg.n_experts, dim,
+                                    act.ws.mixed, act.router_y, bd, &gpu.exec, "router",
+                                )?;
+                                Ok(())
+                            })();
+                            let mut graph: crate::sys::cudaGraph_t = std::ptr::null_mut();
+                            let rc_end = unsafe { crate::sys::cudaStreamEndCapture(stream, &mut graph) };
+                            if cap_res.is_ok() && rc_end == crate::sys::CUDA_SUCCESS && !graph.is_null() {
+                                let mut exec: crate::sys::cudaGraphExec_t = std::ptr::null_mut();
+                                let rc_inst = unsafe {
+                                    crate::sys::cudaGraphInstantiateWithFlags(&mut exec, graph, 0)
+                                };
+                                unsafe { let _ = crate::sys::cudaGraphDestroy(graph); }
+                                if rc_inst == crate::sys::CUDA_SUCCESS && !exec.is_null() {
+                                    graphs[lin_idx] = Some(GdnGraphEntry {
+                                        key,
+                                        exec: CudaGraphExec(exec),
+                                    });
+                                }
+                            } else if !graph.is_null() {
+                                unsafe { let _ = crate::sys::cudaGraphDestroy(graph); }
+                            }
+                        }
+                    }
+                    if let Some(entry) = &graphs[lin_idx] {
+                        let rc_launch = unsafe { crate::sys::cudaGraphLaunch(entry.exec.0, stream) };
+                        if rc_launch == crate::sys::CUDA_SUCCESS {
+                            gdn_graph_replayed = true;
+                            lin_idx += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let ffn_inject = if gdn_graph_replayed {
+            true
+        } else {
         // ---- Attention mix (hc_mix) ----
         // Stays on the device. GDN/QSA read `mixed` in place; their own
         // download is the sync that drains this mix.
@@ -710,6 +856,7 @@ where
             act.res,
             &HcMlpGpu {
                 w_norm: &blk.hc_attn_norm,
+                w_norm_dev: bw.map(|b| b.hc_attn_norm.ptr),
                 w_up: weight_src(&blk.hc_attn_up, bw.map(|b| b.hc_attn_up)),
                 w_down: None,
                 w_inject: None,
@@ -913,6 +1060,7 @@ where
             act.res,
             &HcMlpGpu {
                 w_norm: &blk.hc_ffn_norm,
+                w_norm_dev: bw.map(|b| b.hc_ffn_norm.ptr),
                 w_up: weight_src(&blk.hc_ffn_up, bw.map(|b| b.hc_ffn_up)),
                 w_down: None,
                 w_inject: None,
@@ -946,6 +1094,8 @@ where
             &gpu.exec,
             "router",
         )?;
+        ffn_inject
+        };
         let mut logits_router = vec![0.0f32; cfg.n_experts];
         gpu.exec.d2h_sync_ptr(act.router_y, act.router_bytes, &mut logits_router)?;
         release_hold(&mut hold, &gpu.exec);
@@ -1106,6 +1256,7 @@ where
         act.res,
         &HcMlpGpu {
             w_norm: &top.out_hc_norm,
+            w_norm_dev: None,
             w_up: weight_src(&top.out_hc_up, top_res.map(|t| t.out_hc_up)),
             w_down: Some(weight_src(&top.out_hc_down, top_res.map(|t| t.out_hc_down))),
             w_inject: None,
