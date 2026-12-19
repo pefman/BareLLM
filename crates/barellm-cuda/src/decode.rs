@@ -24,8 +24,8 @@ use crate::composites::{
 };
 use crate::device::{DeviceBuf, ExecCtx};
 use crate::kernels::{
-    AttnKv, Kernel, MatvecOp, gpu_attention_gate_group, gpu_gdn_l2_pair, gpu_gdn_pre_group,
-    gpu_gdn_tail_group, gpu_matvec_bf16_dev, gpu_matvec_f32, gpu_matvec_f32_dev,
+    AttnKv, Kernel, MatvecOp, gpu_attention_gate_group, gpu_gdn_l2_pair, gpu_gdn_pre_group_dev,
+    gpu_gdn_tail_group_dev, gpu_matvec_bf16_dev, gpu_matvec_f32, gpu_matvec_f32_dev,
     gpu_matvec_group_xdev_bf16,
     gpu_qsa_norm_group, gpu_silu,
 };
@@ -232,6 +232,47 @@ impl DevActs {
 }
 
 /// Resident GPU kernel set for the decode mirror. Build once, reuse per token.
+/// Device-resident GDN recurrent states (Stage 2b.2): keeps all 30 layers'
+/// ssm_state (60 MiB) and conv_hist (2.88 MiB) permanently in VRAM across
+/// decode steps, eliminating 120 MiB/token of PCIe ping-pong and host roll.
+struct GdnDevState {
+    ssm_states: Vec<DeviceBuf<f32>>,
+    conv_hists: Vec<DeviceBuf<f32>>,
+    state_ptr: usize,
+    next_pos: usize,
+}
+
+impl GdnDevState {
+    fn sync_from_host(&mut self, gdn: &[GdnLayerState], pos: usize) -> Result<()> {
+        for (i, layer) in gdn.iter().enumerate() {
+            self.ssm_states[i].upload(&layer.ssm_state)?;
+            self.conv_hists[i].upload(&layer.conv_hist)?;
+        }
+        self.state_ptr = gdn.as_ptr() as usize;
+        self.next_pos = pos;
+        Ok(())
+    }
+
+    fn alloc_from_host(gdn: &[GdnLayerState], pos: usize) -> Result<Self> {
+        let mut ssm_states = Vec::with_capacity(gdn.len());
+        let mut conv_hists = Vec::with_capacity(gdn.len());
+        for layer in gdn {
+            let s = DeviceBuf::new(layer.ssm_state.len())?;
+            s.upload(&layer.ssm_state)?;
+            let h = DeviceBuf::new(layer.conv_hist.len())?;
+            h.upload(&layer.conv_hist)?;
+            ssm_states.push(s);
+            conv_hists.push(h);
+        }
+        Ok(Self {
+            ssm_states,
+            conv_hists,
+            state_ptr: gdn.as_ptr() as usize,
+            next_pos: pos,
+        })
+    }
+}
+
 pub struct DecodeGpu {
     pub attn_sel: Kernel,
     pub gdn_decode: Kernel,
@@ -245,6 +286,7 @@ pub struct DecodeGpu {
     pub silu: Kernel,
     pub softplus: Kernel,
     pub ssm_conv: Kernel,
+    pub ssm_conv_inplace: Kernel,
     /// Batched per-head kernels (todo #34): one launch per head loop instead
     /// of the per-head norm/gate/rope launches. Heads are independent, so
     /// each kernel reproduces the per-head arithmetic verbatim (T1 for the
@@ -285,6 +327,8 @@ pub struct DecodeGpu {
     pub kv: RefCell<KvCacheManager>,
     /// Device residual and hc_mix workspace. `None` until the first token.
     acts: RefCell<Option<DevActs>>,
+    /// Device-resident GDN ssm_state + conv_hist (Stage 2b.2).
+    gdn_dev: RefCell<Option<GdnDevState>>,
 }
 
 impl DecodeGpu {
@@ -295,7 +339,7 @@ impl DecodeGpu {
             GDN_L2_NORM_KERNEL_SRC, GDN_SSM_GATE_KERNEL_SRC, IDX_NORM_ROPE_KERNEL_SRC,
             MATVEC_BF16_KERNEL_SRC, MATVEC_KERNEL_SRC, QK_NORM_ROPE_KERNEL_SRC, RMSNORM_KERNEL_SRC,
             RMSNORM_PLAIN_KERNEL_SRC, SIGMOID_KERNEL_SRC, SILU_KERNEL_SRC, SOFTPLUS_KERNEL_SRC,
-            SSM_CONV_DECODE_KERNEL_SRC,
+            SSM_CONV_DECODE_INPLACE_KERNEL_SRC, SSM_CONV_DECODE_KERNEL_SRC,
         };
         Ok(DecodeGpu {
             attn_sel: Kernel::load(ATTENTION_SEL_KERNEL_SRC, "attention_sel", arch)?,
@@ -310,6 +354,7 @@ impl DecodeGpu {
             silu: Kernel::load(SILU_KERNEL_SRC, "silu", arch)?,
             softplus: Kernel::load(SOFTPLUS_KERNEL_SRC, "softplus", arch)?,
             ssm_conv: Kernel::load(SSM_CONV_DECODE_KERNEL_SRC, "ssm_conv_decode_step", arch)?,
+            ssm_conv_inplace: Kernel::load(SSM_CONV_DECODE_INPLACE_KERNEL_SRC, "ssm_conv_decode_step_inplace", arch)?,
             // Batched per-head kernels (todo #34).
             gdn_ssm_gate: Kernel::load(GDN_SSM_GATE_KERNEL_SRC, "gdn_ssm_gate_batched", arch)?,
             qk_norm_rope: Kernel::load(QK_NORM_ROPE_KERNEL_SRC, "qk_norm_rope_batched", arch)?,
@@ -329,6 +374,7 @@ impl DecodeGpu {
             // (`qsa_block_gpu` → `KvCacheManager::sync`).
             kv: RefCell::new(KvCacheManager::new()),
             acts: RefCell::new(None),
+            gdn_dev: RefCell::new(None),
             // Exec stream + scratch/pinned pools (todo #33). Stream creation
             // needs the CUDA context, which the caller establishes before
             // building DecodeGpu (CLI: `Cuda::init()` first).
@@ -386,6 +432,30 @@ fn matvec_w(
 
 /// Device activations for this model. The `RefCell` borrow ends before the
 /// caller uses the copied pointers, so the trunk loop can borrow `weights`.
+fn gdn_dev_ptrs(gpu: &DecodeGpu, state: &DecodeState) -> Result<Vec<(CUdeviceptr, CUdeviceptr)>> {
+    let mut slot = gpu.gdn_dev.borrow_mut();
+    let ptr = state.gdn.as_ptr() as usize;
+    let needs_alloc = match slot.as_ref() {
+        Some(g) => {
+            g.ssm_states.len() != state.gdn.len()
+                || g.ssm_states.iter().zip(state.gdn.iter()).any(|(d, h)| d.len() != h.ssm_state.len())
+                || g.conv_hists.iter().zip(state.gdn.iter()).any(|(d, h)| d.len() != h.conv_hist.len())
+        }
+        None => true,
+    };
+    if needs_alloc {
+        *slot = Some(GdnDevState::alloc_from_host(&state.gdn, state.position)?);
+    } else {
+        let g = slot.as_mut().unwrap();
+        if state.position == 0 || g.state_ptr != ptr || g.next_pos != state.position {
+            g.sync_from_host(&state.gdn, state.position)?;
+        }
+    }
+    let g = slot.as_mut().unwrap();
+    g.next_pos = state.position + 1;
+    Ok(g.ssm_states.iter().zip(g.conv_hists.iter()).map(|(s, h)| (s.as_ptr(), h.as_ptr())).collect())
+}
+
 fn act_view(gpu: &DecodeGpu, cfg: &ModelConfig, vocab: usize) -> Result<ActView> {
     let mut slot = gpu.acts.borrow_mut();
     if slot.as_ref().map(|a| a.fits(cfg, vocab)) != Some(true) {
@@ -480,6 +550,7 @@ where
         }
     }
     let act = act_view(gpu, cfg, top.vocab_size)?;
+    let gdn_ptrs = gdn_dev_ptrs(gpu, state)?;
     let mut hold = StreamHold::new();
     h2d_into(&gpu.exec, act.res, act.res_bytes, &res_hc, &mut hold)?;
 
@@ -586,8 +657,9 @@ where
         let mut block_out = vec![0.0; dim];
 
         if cfg.layer_is_linear(bid) {
+            let (d_ssm, d_hist) = gdn_ptrs[lin_idx];
             gdn_block_gpu(
-                gpu, cfg, &blk, bw, act.ws.mixed, t, &mut block_out, &mut state.gdn[lin_idx], bd,
+                gpu, cfg, &blk, bw, act.ws.mixed, t, &mut block_out, d_ssm, d_hist, bd,
             )?;
             lin_idx += 1;
         } else if cfg.layer_is_full_attention(bid) {
@@ -891,7 +963,8 @@ fn gdn_block_gpu(
     x: CUdeviceptr,
     _t: usize,
     out: &mut [f32],
-    state: &mut GdnLayerState,
+    d_ssm: CUdeviceptr,
+    d_hist: CUdeviceptr,
     bd: u32,
 ) -> Result<()> {
     let dim = cfg.n_embd;
@@ -939,14 +1012,13 @@ fn gdn_block_gpu(
     let alpha_bias: Vec<f32> = (0..32)
         .map(|i| alpha[i] + blk.ssm_dt_bias.as_ref().unwrap()[i])
         .collect();
-    let hist = &state.conv_hist;
-    let (beta, sp, qkv_conv) = gpu_gdn_pre_group(
+    let (beta, sp, qkv_conv) = gpu_gdn_pre_group_dev(
         &gpu.sigmoid,
         &gpu.softplus,
-        &gpu.ssm_conv,
+        &gpu.ssm_conv_inplace,
         beta_raw,
         &alpha_bias,
-        hist,
+        d_hist,
         qkv,
         blk.ssm_conv1d.as_ref().unwrap(),
         cfg.ssm_conv_kernel as usize,
@@ -957,22 +1029,6 @@ fn gdn_block_gpu(
     let g: Vec<f32> = (0..32)
         .map(|i| sp[i] * blk.ssm_a.as_ref().unwrap()[i])
         .collect();
-
-    // Roll: per channel, drop the oldest tap, append the new token. The conv
-    // input (`new_tok`) is the raw qkv row, channel-fastest: new_tok[c]=qkv[c].
-    // (Host-side, after the pre-group's boundary sync — the conv kernel has
-    // already read `hist`; matching the CPU ssm_conv_decode_step's in-place
-    // roll.)
-    let ck = cfg.ssm_conv_kernel as usize;
-    for c in 0..8192 {
-        let base = c * (ck - 1);
-        for k in 0..ck.saturating_sub(2) {
-            state.conv_hist[base + k] = state.conv_hist[base + k + 1];
-        }
-        if ck >= 2 {
-            state.conv_hist[base + ck - 2] = qkv[c];
-        }
-    }
 
     // silu per channel.
     let qkv_conv = gpu_silu(&gpu.silu, &qkv_conv, bd, &gpu.exec)?;
@@ -1010,11 +1066,11 @@ fn gdn_block_gpu(
     // full tensor to each head's rmsnorm_plain); the group stages it once.
     let ssm_out_src = weight_src(blk.ssm_out.as_ref().unwrap(), bw.and_then(|b| b.ssm_out));
     let ssm_out_k = if matches!(ssm_out_src, WeightSrc::DevBf16 { .. }) { &gpu.matvec_bf16 } else { &gpu.matvec };
-    let proj = gpu_gdn_tail_group(
+    let proj = gpu_gdn_tail_group_dev(
         &gpu.gdn_decode,
         &gpu.gdn_ssm_gate,
         ssm_out_k,
-        &mut state.ssm_state,
+        d_ssm,
         &q,
         &k,
         v,

@@ -1067,6 +1067,37 @@ extern "C" __global__ void ssm_conv_decode_step(
 }
 "#;
 
+/// Device-resident depthwise causal-conv decode step (Stage 2b.2):
+/// computes `out[c]` and rolls `hist[c]` in place on GPU (zero H2D/host roll).
+pub const SSM_CONV_DECODE_INPLACE_KERNEL_SRC: &str = r#"
+extern "C" __global__ void ssm_conv_decode_step_inplace(
+    float* __restrict__ hist,
+    const float* __restrict__ new_tok,
+    const float* __restrict__ weight,
+    float* __restrict__ out,
+    int channels,
+    int kernel)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    float* h = hist + (size_t)c * (size_t)(kernel - 1);
+    const float* w = weight + (size_t)c * (size_t)kernel;
+    float nt = new_tok[c];
+    float sum = 0.0f;
+    for (int k = 0; k < kernel; ++k) {
+        float win = (k + 1 == kernel) ? nt : h[k];
+        sum = fmaf(win, w[k], sum);
+    }
+    out[c] = sum;
+    for (int k = 0; k + 1 < kernel - 1; ++k) {
+        h[k] = h[k + 1];
+    }
+    if (kernel >= 2) {
+        h[kernel - 2] = nt;
+    }
+}
+"#;
+
 /// GPU ssm_conv_decode_step (compute-only; history roll is the caller's job,
 /// mirroring the CPU fn's host-side roll). Parity-tested against
 /// `barellm_core::ops::ssm_conv::ssm_conv_decode_step` below.
@@ -3858,6 +3889,117 @@ pub fn gpu_gdn_pre_group(
 /// shared `qk` vector, 2 launches into ONE shared output region mirroring
 /// `qk`'s layout, ONE boundary sync, host slices. Same kernel + arithmetic
 /// as [`gpu_gdn_l2_norm`] per side.
+
+/// Device-resident variant of [`gpu_gdn_pre_group`] (Stage 2b.2):
+/// `d_hist` stays in VRAM and is rolled in-place by `ssm_conv_decode_step_inplace`.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_gdn_pre_group_dev(
+    sigmoid_k: &Kernel,
+    softplus_k: &Kernel,
+    conv_inplace_k: &Kernel,
+    beta_raw: &[f32],
+    alpha_bias: &[f32],
+    d_hist: CUdeviceptr,
+    qkv: &[f32],
+    conv_w: &[f32],
+    conv_kernel: usize,
+    channels: usize,
+    block_dim: u32,
+    ctx: &ExecCtx,
+) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), CudaError> {
+    assert_eq!(beta_raw.len(), alpha_bias.len(), "gpu_gdn_pre_group_dev: gate lengths");
+    let n_gate = beta_raw.len();
+    assert_eq!(qkv.len(), channels, "gpu_gdn_pre_group_dev: qkv length");
+    assert_eq!(conv_w.len(), channels * conv_kernel, "gpu_gdn_pre_group_dev: weight length");
+    assert!(conv_kernel >= 1, "gpu_gdn_pre_group_dev: kernel >= 1");
+    if n_gate == 0 && channels == 0 {
+        return Ok((vec![], vec![], vec![]));
+    }
+    let f4 = std::mem::size_of::<f32>();
+    let region_f = 2 * n_gate + channels;
+    let (nq, nw) = (qkv.len() * f4, conv_w.len() * f4);
+    let dbeta = ctx.scratch(n_gate * f4)?;
+    let dsp = ctx.scratch(n_gate * f4)?;
+    let dqkv = ctx.scratch(nq)?;
+    let dweight = ctx.scratch(nw)?;
+    let dout = ctx.scratch(region_f * f4)?;
+    let mut sbeta = ctx.stage(n_gate * f4)?;
+    let mut ssp = ctx.stage(n_gate * f4)?;
+    let mut sqkv = ctx.stage(nq)?;
+    let mut sweight = ctx.stage(nw)?;
+    sbeta.fill(beta_raw);
+    ssp.fill(alpha_bias);
+    sqkv.fill(qkv);
+    sweight.fill(conv_w);
+    ctx.h2d_async(&dbeta, &sbeta)?;
+    ctx.h2d_async(&dsp, &ssp)?;
+    ctx.h2d_async(&dqkv, &sqkv)?;
+    ctx.h2d_async(&dweight, &sweight)?;
+
+    let base = dout.ptr();
+    if n_gate > 0 {
+        let mut ax: CUdeviceptr = dbeta.ptr();
+        let mut ay: CUdeviceptr = base;
+        let mut an: i32 = n_gate as i32;
+        let arg_ptrs: [*mut std::ffi::c_void; 3] = [
+            &mut ax as *mut CUdeviceptr as *mut _,
+            &mut ay as *mut CUdeviceptr as *mut _,
+            &mut an as *mut i32 as *mut _,
+        ];
+        let grid_x = ((n_gate as u32) + block_dim - 1) / block_dim;
+        sigmoid_k.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+    }
+    if n_gate > 0 {
+        let mut ax: CUdeviceptr = dsp.ptr();
+        let mut ay: CUdeviceptr = base + n_gate * f4;
+        let mut an: i32 = n_gate as i32;
+        let arg_ptrs: [*mut std::ffi::c_void; 3] = [
+            &mut ax as *mut CUdeviceptr as *mut _,
+            &mut ay as *mut CUdeviceptr as *mut _,
+            &mut an as *mut i32 as *mut _,
+        ];
+        let grid_x = ((n_gate as u32) + block_dim - 1) / block_dim;
+        softplus_k.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+    }
+    if channels > 0 {
+        let mut ah: CUdeviceptr = d_hist;
+        let mut an: CUdeviceptr = dqkv.ptr();
+        let mut aw: CUdeviceptr = dweight.ptr();
+        let mut ao: CUdeviceptr = base + 2 * n_gate * f4;
+        let mut ac: i32 = channels as i32;
+        let mut ak: i32 = conv_kernel as i32;
+        let arg_ptrs: [*mut std::ffi::c_void; 6] = [
+            &mut ah as *mut CUdeviceptr as *mut _,
+            &mut an as *mut CUdeviceptr as *mut _,
+            &mut aw as *mut CUdeviceptr as *mut _,
+            &mut ao as *mut CUdeviceptr as *mut _,
+            &mut ac as *mut i32 as *mut _,
+            &mut ak as *mut i32 as *mut _,
+        ];
+        let grid_x = ((channels as u32) + block_dim - 1) / block_dim;
+        conv_inplace_k.launch((grid_x, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+    }
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError { code: last, message: "cudaGetLastError after launch".into(), context: "gpu_gdn_pre_group_dev" });
+    }
+    let mut flat = vec![0.0f32; region_f];
+    ctx.d2h_sync(&dout, &mut flat)?;
+    ctx.give(dbeta);
+    ctx.give(dsp);
+    ctx.give(dqkv);
+    ctx.give(dweight);
+    ctx.give(dout);
+    ctx.unstage(sbeta);
+    ctx.unstage(ssp);
+    ctx.unstage(sqkv);
+    ctx.unstage(sweight);
+    let beta = flat[..n_gate].to_vec();
+    let sp = flat[n_gate..2 * n_gate].to_vec();
+    let conv = flat[2 * n_gate..].to_vec();
+    Ok((beta, sp, conv))
+}
+
 pub fn gpu_gdn_l2_pair(
     kernel: &Kernel,
     qk: &[f32],
@@ -4176,6 +4318,174 @@ pub fn gpu_gdn_tail_group(
 /// tensors for the KV append / attention after). Same kernels + arithmetic
 /// as the single-op wrappers — see the section comment.
 #[allow(clippy::too_many_arguments)]
+
+/// Device-resident variant of [`gpu_gdn_tail_group`] (Stage 2b.2):
+/// `d_state` stays permanently in VRAM (eliminates 4 MiB H2D+D2H per layer
+/// = 120 MiB/token across 30 GDN layers) and downloads only `proj` (8 KiB).
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_gdn_tail_group_dev(
+    gdn_k: &Kernel,
+    gate_k: &Kernel,
+    matvec_k: &Kernel,
+    d_state: CUdeviceptr,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    g: &[f32],
+    beta: &[f32],
+    num_q_heads: usize,
+    num_k_heads: usize,
+    num_v_heads: usize,
+    head_dim: usize,
+    ssm_norm: &[f32],
+    z: &[f32],
+    eps: f32,
+    w_out: WeightSrc<'_>,
+    m_out: usize,
+    block_dim: u32,
+    ctx: &ExecCtx,
+) -> Result<Vec<f32>, CudaError> {
+    let n_attn = num_v_heads * head_dim;
+    assert_eq!(q.len(), num_q_heads * head_dim, "gpu_gdn_tail_dev: q length");
+    assert_eq!(k.len(), num_k_heads * head_dim, "gpu_gdn_tail_dev: k length");
+    assert_eq!(v.len(), num_v_heads * head_dim, "gpu_gdn_tail_dev: v length");
+    assert_eq!(g.len(), num_v_heads, "gpu_gdn_tail_dev: g length");
+    assert_eq!(beta.len(), num_v_heads, "gpu_gdn_tail_dev: beta length");
+    assert_eq!(ssm_norm.len(), head_dim, "gpu_gdn_tail_dev: gamma length");
+    assert_eq!(z.len(), n_attn, "gpu_gdn_tail_dev: z length");
+    let k_out = n_attn;
+    match w_out {
+        WeightSrc::Host(h) => assert_eq!(h.len(), m_out * k_out, "gpu_gdn_tail_dev: A length"),
+        WeightSrc::Dev { rows, cols, .. } | WeightSrc::DevBf16 { rows, cols, .. } => {
+            assert_eq!(rows, m_out, "gpu_gdn_tail_dev: resident rows");
+            assert_eq!(cols, k_out, "gpu_gdn_tail_dev: resident cols");
+        }
+    }
+    if num_v_heads == 0 {
+        return Ok(vec![]);
+    }
+    let f4 = std::mem::size_of::<f32>();
+    let n_attn4 = n_attn * f4;
+    let dattn = ctx.scratch(n_attn4)?;
+    let dgate = ctx.scratch(n_attn4)?;
+    let dproj = ctx.scratch(m_out * f4)?;
+    let (nq, nk, nv, ng, nbeta, ngamma, nz) = (
+        q.len() * f4, k.len() * f4, v.len() * f4, g.len() * f4,
+        beta.len() * f4, ssm_norm.len() * f4, z.len() * f4,
+    );
+    let dq = ctx.scratch(nq)?;
+    let dk = ctx.scratch(nk)?;
+    let dv = ctx.scratch(nv)?;
+    let dg = ctx.scratch(ng)?;
+    let dbeta = ctx.scratch(nbeta)?;
+    let dnorm = ctx.scratch(ngamma)?;
+    let dz = ctx.scratch(nz)?;
+    let mut sq = ctx.stage(nq)?;
+    let mut sk = ctx.stage(nk)?;
+    let mut sv = ctx.stage(nv)?;
+    let mut sg = ctx.stage(ng)?;
+    let mut sbeta = ctx.stage(nbeta)?;
+    let mut snorm = ctx.stage(ngamma)?;
+    let mut sz = ctx.stage(nz)?;
+    sq.fill(q);
+    sk.fill(k);
+    sv.fill(v);
+    sg.fill(g);
+    sbeta.fill(beta);
+    snorm.fill(ssm_norm);
+    sz.fill(z);
+    ctx.h2d_async(&dq, &sq)?;
+    ctx.h2d_async(&dk, &sk)?;
+    ctx.h2d_async(&dv, &sv)?;
+    ctx.h2d_async(&dg, &sg)?;
+    ctx.h2d_async(&dbeta, &sbeta)?;
+    ctx.h2d_async(&dnorm, &snorm)?;
+    ctx.h2d_async(&dz, &sz)?;
+
+    let mut sw: Option<Pinned> = None;
+    let mut dw: Option<Scratch> = None;
+    let w_ptr = match w_out {
+        WeightSrc::Host(h) => {
+            let nb = h.len() * f4;
+            let d = ctx.scratch(nb)?;
+            let mut s = ctx.stage(nb)?;
+            s.fill(h);
+            ctx.h2d_async(&d, &s)?;
+            let ptr = d.ptr();
+            dw = Some(d);
+            sw = Some(s);
+            ptr
+        }
+        WeightSrc::Dev { ptr, .. } | WeightSrc::DevBf16 { ptr, .. } => ptr,
+    };
+
+    launch_gdn_decode(
+        gdn_k, d_state, dq.ptr(), dk.ptr(), dv.ptr(), dg.ptr(), dbeta.ptr(),
+        dattn.ptr(), num_q_heads, num_k_heads, num_v_heads, head_dim, ctx, "gpu_gdn_tail_group_dev:gdn",
+    )?;
+    {
+        let mut ax: CUdeviceptr = dattn.ptr();
+        let mut aw: CUdeviceptr = dnorm.ptr();
+        let mut agate: CUdeviceptr = dz.ptr();
+        let mut ao: CUdeviceptr = dgate.ptr();
+        let mut ah: i32 = num_v_heads as i32;
+        let mut an: i32 = head_dim as i32;
+        let mut aeps: f32 = eps;
+        let arg_ptrs: [*mut std::ffi::c_void; 7] = [
+            &mut ax as *mut CUdeviceptr as *mut _,
+            &mut aw as *mut CUdeviceptr as *mut _,
+            &mut agate as *mut CUdeviceptr as *mut _,
+            &mut ao as *mut CUdeviceptr as *mut _,
+            &mut ah as *mut i32 as *mut _,
+            &mut an as *mut i32 as *mut _,
+            &mut aeps as *mut f32 as *mut _,
+        ];
+        gate_k.launch((num_v_heads as u32, 1, 1), (block_dim, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+    }
+    if m_out > 0 {
+        let mut aa: CUdeviceptr = w_ptr;
+        let mut ax: CUdeviceptr = dgate.ptr();
+        let mut ay: CUdeviceptr = dproj.ptr();
+        let mut am: i32 = m_out as i32;
+        let mut ak: i32 = k_out as i32;
+        let arg_ptrs: [*mut std::ffi::c_void; 5] = [
+            &mut aa as *mut CUdeviceptr as *mut _,
+            &mut ax as *mut CUdeviceptr as *mut _,
+            &mut ay as *mut CUdeviceptr as *mut _,
+            &mut am as *mut i32 as *mut _,
+            &mut ak as *mut i32 as *mut _,
+        ];
+        let (grid_x, bd) = warp_row_grid(m_out, block_dim);
+        matvec_k.launch((grid_x, 1, 1), (bd, 1, 1), &arg_ptrs, ctx.stream_handle())?;
+    }
+    let last = unsafe { cudaGetLastError() };
+    if last != CUDA_SUCCESS {
+        return Err(CudaError { code: last, message: "cudaGetLastError after launch".into(), context: "gpu_gdn_tail_group_dev" });
+    }
+    let mut proj = vec![0.0f32; m_out];
+    ctx.d2h_sync(&dproj, &mut proj)?;
+    ctx.give(dattn);
+    ctx.give(dgate);
+    ctx.give(dproj);
+    ctx.give(dq);
+    ctx.give(dk);
+    ctx.give(dv);
+    ctx.give(dg);
+    ctx.give(dbeta);
+    ctx.give(dnorm);
+    ctx.give(dz);
+    ctx.unstage(sq);
+    ctx.unstage(sk);
+    ctx.unstage(sv);
+    ctx.unstage(sg);
+    ctx.unstage(sbeta);
+    ctx.unstage(snorm);
+    ctx.unstage(sz);
+    if let Some(d) = dw { ctx.give(d); }
+    if let Some(s) = sw { ctx.unstage(s); }
+    Ok(proj)
+}
+
 pub fn gpu_qsa_norm_group(
     idx_k: &Kernel,
     qk_k: &Kernel,
