@@ -29,6 +29,7 @@ use barellm_core::model::loader::ModelConfig;
 
 use crate::decode::{BlockExperts, DecodeError, ExpertProvider, MoEReady, Result};
 use crate::device::{CudaError, DeviceBuf};
+use crate::sys::{cudaFreeHost, cudaHostAlloc, cudaMemcpyAsync, cudaStreamCreate, cudaStreamDestroy, cudaStreamSynchronize, CUDAStream, CUDA_SUCCESS, MEMCPY_HOST_TO_DEVICE};
 use crate::moe_forward::ExpertDev;
 
 fn cuda_err(e: CudaError) -> DecodeError {
@@ -203,6 +204,86 @@ struct VramExpert {
 /// LRU cache key: (block_id, expert_id).
 type ExpertKey = (usize, usize);
 
+/// Reusable pinned host staging buffer + dedicated CUDA stream for batched
+/// async H2D expert uploads (Stage 2a: eliminates per-miss cudaMalloc/cudaFree
+/// and blocking pageable cudaMemcpy stalls).
+struct ExpertUploadCtx {
+    stream: CUDAStream,
+    pinned: *mut u8,
+    pinned_cap: usize,
+}
+
+unsafe impl Send for ExpertUploadCtx {}
+
+impl ExpertUploadCtx {
+    fn new() -> std::result::Result<Self, CudaError> {
+        let mut stream: CUDAStream = std::ptr::null_mut();
+        let rc = unsafe { cudaStreamCreate(&mut stream) };
+        if rc != CUDA_SUCCESS {
+            return Err(CudaError { code: rc, message: "cudaStreamCreate failed".into(), context: "ExpertUploadCtx::new" });
+        }
+        Ok(Self { stream, pinned: std::ptr::null_mut(), pinned_cap: 0 })
+    }
+
+    fn ensure_pinned(&mut self, bytes: usize) -> std::result::Result<*mut u8, CudaError> {
+        if bytes <= self.pinned_cap && !self.pinned.is_null() {
+            return Ok(self.pinned);
+        }
+        if !self.pinned.is_null() {
+            unsafe { cudaFreeHost(self.pinned as *mut std::ffi::c_void) };
+            self.pinned = std::ptr::null_mut();
+            self.pinned_cap = 0;
+        }
+        let alloc = bytes.max(1);
+        let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let rc = unsafe { cudaHostAlloc(&mut ptr, alloc, 0) };
+        if rc != CUDA_SUCCESS {
+            return Err(CudaError { code: rc, message: "cudaHostAlloc failed".into(), context: "ExpertUploadCtx::ensure_pinned" });
+        }
+        self.pinned = ptr as *mut u8;
+        self.pinned_cap = alloc;
+        Ok(self.pinned)
+    }
+
+    fn h2d_async(&self, dst_dev: usize, src_pinned: *const u8, bytes: usize) -> std::result::Result<(), CudaError> {
+        let rc = unsafe {
+            cudaMemcpyAsync(
+                dst_dev as *mut std::ffi::c_void,
+                src_pinned as *const std::ffi::c_void,
+                bytes,
+                MEMCPY_HOST_TO_DEVICE,
+                self.stream,
+            )
+        };
+        if rc != CUDA_SUCCESS {
+            return Err(CudaError { code: rc, message: "cudaMemcpyAsync H2D failed".into(), context: "ExpertUploadCtx::h2d_async" });
+        }
+        Ok(())
+    }
+
+    fn sync(&self) -> std::result::Result<(), CudaError> {
+        let rc = unsafe { cudaStreamSynchronize(self.stream) };
+        if rc != CUDA_SUCCESS {
+            return Err(CudaError { code: rc, message: "cudaStreamSynchronize failed".into(), context: "ExpertUploadCtx::sync" });
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ExpertUploadCtx {
+    fn drop(&mut self) {
+        if !self.stream.is_null() {
+            unsafe { cudaStreamSynchronize(self.stream) };
+        }
+        if !self.pinned.is_null() {
+            unsafe { cudaFreeHost(self.pinned as *mut std::ffi::c_void) };
+        }
+        if !self.stream.is_null() {
+            unsafe { cudaStreamDestroy(self.stream) };
+        }
+    }
+}
+
 /// .barellm expert provider with VRAM LRU cache.
 pub struct BarellmExpertProvider {
     /// Open .barellm file (mmap would be better, but seek+read is simpler here).
@@ -219,6 +300,11 @@ pub struct BarellmExpertProvider {
 
     /// VRAM-resident experts (LRU cache).
     vram_cache: HashMap<ExpertKey, VramExpert>,
+    /// Recycled VRAM slots from evicted experts (Stage 2a: zero cudaMalloc/cudaFree
+    /// after warmup).
+    free_slots: Vec<VramExpert>,
+    /// Lazily initialized pinned staging buffer + async H2D stream.
+    upload_ctx: Option<ExpertUploadCtx>,
     lru_order: VecDeque<ExpertKey>,
     vram_capacity: usize,
 
@@ -268,6 +354,8 @@ impl BarellmExpertProvider {
             cfg,
             expert_ffn,
             vram_cache: HashMap::new(),
+            free_slots: Vec::new(),
+            upload_ctx: None,
             lru_order: VecDeque::new(),
             vram_capacity,
             hits_vram: 0,
@@ -388,49 +476,26 @@ impl BarellmExpertProvider {
         self.load_expert_cold(bid, eid)
     }
 
-    /// Upload one expert's NVFP4 blobs to VRAM — the packed bytes go up
-    /// VERBATIM (todo #74; the fused forward dequantizes in registers).
-    fn upload_expert(&self, gate: &[u8], up: &[u8], down: &[u8]) -> Result<VramExpert> {
-        let n_embd = self.cfg.n_embd;
-        let n_ff = self.expert_ffn;
-
-        let gate_buf = DeviceBuf::new(gate.len()).map_err(cuda_err)?;
-        let up_buf = DeviceBuf::new(up.len()).map_err(cuda_err)?;
-        let down_buf = DeviceBuf::new(down.len()).map_err(cuda_err)?;
-
-        gate_buf.upload(gate).map_err(cuda_err)?;
-        up_buf.upload(up).map_err(cuda_err)?;
-        down_buf.upload(down).map_err(cuda_err)?;
-
-        Ok(VramExpert {
-            gate: gate_buf,
-            up: up_buf,
-            down: down_buf,
-            n_ff,
-            n_embd,
-        })
-    }
-
     /// Evict LRU entries so that inserting one more expert still fits
     /// capacity (evict to `capacity - 1`, then the caller inserts one).
     /// Never evict the just-protected keys (they are about to be used by
     /// the current layer).
-    fn evict_lru(&mut self, protect: &HashSet<ExpertKey>) {
-        // Strictly less than capacity - 1 leaves room for exactly one insert.
-        while self.vram_cache.len() + 1 > self.vram_capacity {
-            // Find first non-protected entry.
+    fn evict_lru_for(&mut self, needed: usize, protect: &HashSet<ExpertKey>) {
+        while self.vram_cache.len() + needed > self.vram_capacity {
+            // LRU victim is at the back of lru_order (front is MRU).
             let to_evict = self
                 .lru_order
                 .iter()
-                .position(|k| !protect.contains(k))
+                .rposition(|k| !protect.contains(k))
                 .map(|pos| {
                     self.lru_order.remove(pos).expect("LRU order in sync with cache")
                 });
 
             if let Some(key) = to_evict {
-                self.vram_cache.remove(&key);
+                if let Some(slot) = self.vram_cache.remove(&key) {
+                    self.free_slots.push(slot);
+                }
             } else {
-                // All entries protected; can't evict.
                 break;
             }
         }
@@ -505,113 +570,126 @@ impl BarellmExpertProvider {
         let batch_start = Instant::now();
         let n_ff = self.expert_ffn;
         let n_embd = self.cfg.n_embd;
-        let per_expert_nvfp4_bytes = ((n_ff * n_embd) / 64) * 36; // NVFP4 size per matrix
+        let per_expert_nvfp4_bytes = ((n_ff * n_embd) / 64) * 36;
 
-        // Check for cold misses.
-        let mut cold_misses = Vec::new();
+        // Identify unique cold misses while preserving routing order.
+        let mut cold_misses: Vec<usize> = Vec::new();
         for &eid in ids {
             let key = (bid, eid);
-            if !self.vram_cache.contains_key(&key) {
+            if !self.vram_cache.contains_key(&key) && !cold_misses.contains(&eid) {
                 cold_misses.push(eid);
             }
         }
 
         if cold_misses.is_empty() {
-            // All hits; just promote in LRU.
             for &eid in ids {
                 let key = (bid, eid);
                 self.hits_vram += 1;
-                // Move to front of LRU.
-                let mut new_order = VecDeque::new();
-                for existing_key in self.lru_order.drain(..) {
-                    if existing_key != key {
-                        new_order.push_back(existing_key);
-                    }
+                if let Some(pos) = self.lru_order.iter().position(|k| *k == key) {
+                    self.lru_order.remove(pos);
                 }
-                self.lru_order = new_order;
                 self.lru_order.push_front(key);
             }
             return Ok(());
         }
 
-        // Evict once before loading the entire batch.
+        // Promote existing hits in LRU and protect the entire active batch.
         let protect: HashSet<ExpertKey> = ids.iter().map(|&e| (bid, e)).collect();
-        self.evict_lru(&protect);
+        for &eid in ids {
+            let key = (bid, eid);
+            if self.vram_cache.contains_key(&key) {
+                self.hits_vram += 1;
+                if let Some(pos) = self.lru_order.iter().position(|k| *k == key) {
+                    self.lru_order.remove(pos);
+                }
+                self.lru_order.push_front(key);
+            }
+        }
 
-        // Install cold misses SERIALLY in cold-miss order (todo #74):
-        // fetch the NVFP4 bytes VERBATIM (tier-resident → RAM slice copy;
-        // else the file read), upload, insert the LRU entry, render — all
-        // on THIS thread. The pre-#74 worker-pool pipelining (todo #69/#70)
-        // parallelized a CPU dequant that no longer exists (design §2.3:
-        // the GPU dequantizes in registers); what remains is fetch +
-        // upload — both memory movement — and M7 forbids cross-layer
-        // prefetch/speculation (routing dependency). Install order ==
-        // cold-miss order, so the LRU end-state is unchanged (C1).
-        for eid in cold_misses {
+        // Evict enough LRU slots up front into free_slots (zero cudaFree).
+        self.evict_lru_for(cold_misses.len(), &protect);
+
+        // Lazily initialize pinned staging buffer + async stream.
+        if self.upload_ctx.is_none() {
+            self.upload_ctx = Some(ExpertUploadCtx::new().map_err(cuda_err)?);
+        }
+        let expert_total_bytes = per_expert_nvfp4_bytes * 3;
+        let batch_bytes = cold_misses.len() * expert_total_bytes;
+        let pinned_base = self
+            .upload_ctx
+            .as_mut()
+            .expect("upload_ctx initialized")
+            .ensure_pinned(batch_bytes)
+            .map_err(cuda_err)?;
+
+        // Stage all misses into pinned RAM and enqueue async H2D into recycled
+        // VRAM slots (zero per-miss cudaMalloc/cudaFree, zero Vec<u8> copies on
+        // RAM-tier hits, and one single stream sync for the whole layer batch).
+        for (idx, &eid) in cold_misses.iter().enumerate() {
             let expert_start = Instant::now();
+            let slot_off = idx * expert_total_bytes;
+            let dst_gate = unsafe { pinned_base.add(slot_off) };
+            let dst_up = unsafe { pinned_base.add(slot_off + per_expert_nvfp4_bytes) };
+            let dst_down = unsafe { pinned_base.add(slot_off + per_expert_nvfp4_bytes * 2) };
 
-            // Fetch — tier routing first (the same decision the `fetch_cold`
-            // test seam pins), NVFP4 bytes verbatim from either source. A
-            // tier copy touches no file (the io counter stays put — G1).
             let tier_hit = match self.tier.as_ref() {
                 Some(t) => t.is_resident(bid, eid),
                 None => false,
             };
             let fetch_start = Instant::now();
-            let (gate, up, down) = if tier_hit {
+            let (g_len, u_len, d_len) = if tier_hit {
                 let tier = self.tier.as_ref().expect("tier_hit implies a tier");
-                (
-                    tier.nvfp4(bid, eid, PROJ_GATE).to_vec(),
-                    tier.nvfp4(bid, eid, PROJ_UP).to_vec(),
-                    tier.nvfp4(bid, eid, PROJ_DOWN).to_vec(),
-                )
+                let g = tier.nvfp4(bid, eid, PROJ_GATE);
+                let u = tier.nvfp4(bid, eid, PROJ_UP);
+                let d = tier.nvfp4(bid, eid, PROJ_DOWN);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(g.as_ptr(), dst_gate, g.len());
+                    std::ptr::copy_nonoverlapping(u.as_ptr(), dst_up, u.len());
+                    std::ptr::copy_nonoverlapping(d.as_ptr(), dst_down, d.len());
+                }
+                (g.len(), u.len(), d.len())
             } else {
-                self.load_expert_cold(bid, eid)?
+                let (g, u, d) = self.load_expert_cold(bid, eid)?;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(g.as_ptr(), dst_gate, g.len());
+                    std::ptr::copy_nonoverlapping(u.as_ptr(), dst_up, u.len());
+                    std::ptr::copy_nonoverlapping(d.as_ptr(), dst_down, d.len());
+                }
+                (g.len(), u.len(), d.len())
             };
             let fetch_ms = fetch_start.elapsed().as_secs_f64() * 1000.0;
 
-            // Install: time the GPU upload (packed bytes, verbatim).
+            // Recycle a VRAM slot from free_slots, or allocate once during warmup.
             let upload_start = Instant::now();
-            let vram_expert = self.upload_expert(&gate, &up, &down)?;
+            let slot = match self.free_slots.pop() {
+                Some(s) if s.gate.len() == g_len && s.up.len() == u_len && s.down.len() == d_len => s,
+                _ => VramExpert {
+                    gate: DeviceBuf::new(g_len).map_err(cuda_err)?,
+                    up: DeviceBuf::new(u_len).map_err(cuda_err)?,
+                    down: DeviceBuf::new(d_len).map_err(cuda_err)?,
+                    n_ff,
+                    n_embd,
+                },
+            };
+            let uctx = self.upload_ctx.as_ref().expect("upload_ctx initialized");
+            uctx.h2d_async(slot.gate.as_ptr(), dst_gate, g_len).map_err(cuda_err)?;
+            uctx.h2d_async(slot.up.as_ptr(), dst_up, u_len).map_err(cuda_err)?;
+            uctx.h2d_async(slot.down.as_ptr(), dst_down, d_len).map_err(cuda_err)?;
             let upload_ms = upload_start.elapsed().as_secs_f64() * 1000.0;
 
             let key = (bid, eid);
-            self.vram_cache.insert(key, vram_expert);
+            self.vram_cache.insert(key, slot);
             self.lru_order.push_front(key);
             self.hits_cold += 1;
-            // todo #74: charge the NVFP4 slot size (~1.7 MiB/expert at the
-            // real geometry — the pre-#74 f32 shape charged 12).
-            self.vram_used_mib += (per_expert_nvfp4_bytes as usize * 3) / 1_048_576;
+            self.vram_used_mib += expert_total_bytes / 1_048_576;
 
-            // Feed-health rates (operator display). Post-#74 every column
-            // is NVFP4 bytes/time — the dequant column's f32 bytes are
-            // gone: `disk_mbs` = the file-read rate, `ram_mbs` = the
-            // RAM-tier copy rate (a fetch is one or the other; the idle
-            // column reads 0), `pcie_mbs` = the upload rate. The
-            // io-accounting line stays the G1 signal. expert_ms is the
-            // marginal decode-thread cost (fetch + upload).
-            let expert_ms = expert_start.elapsed().as_secs_f64() * 1000.0;
-            let nvfp4_mib = (per_expert_nvfp4_bytes as f64 * 3.0) / 1_048_576.0;
-            let (disk_mbs, ram_mbs) = if fetch_ms > 0.0 {
-                if tier_hit {
-                    (0.0, nvfp4_mib / (fetch_ms / 1000.0))
-                } else {
-                    (nvfp4_mib / (fetch_ms / 1000.0), 0.0)
-                }
-            } else {
-                (0.0, 0.0)
-            };
-            let pcie_mbs = if upload_ms > 0.0 {
-                nvfp4_mib / (upload_ms / 1000.0)
-            } else {
-                0.0
-            };
-
-            // The per-miss bar (block, ms, disk/ram/pcie rates, a cumulative
-            // byte counter) flooded the token line. It is off unless
-            // BARELLM_DEBUG is set. `vram_used_mib` only increases, so it is
-            // not the card's resident memory.
             if std::env::var_os("BARELLM_DEBUG").is_some() {
+                let expert_ms = expert_start.elapsed().as_secs_f64() * 1000.0;
+                let nvfp4_mib = (expert_total_bytes as f64) / 1_048_576.0;
+                let (disk_mbs, ram_mbs) = if fetch_ms > 0.0 {
+                    if tier_hit { (0.0, nvfp4_mib / (fetch_ms / 1000.0)) } else { (nvfp4_mib / (fetch_ms / 1000.0), 0.0) }
+                } else { (0.0, 0.0) };
+                let pcie_mbs = if upload_ms > 0.0 { nvfp4_mib / (upload_ms / 1000.0) } else { 0.0 };
                 Self::render_progress(
                     self.vram_cache.len(),
                     self.vram_capacity,
@@ -625,6 +703,14 @@ impl BarellmExpertProvider {
                 );
             }
         }
+
+        // One single stream sync ensures all async H2D expert transfers in this
+        // layer are complete before the compute stream reads them.
+        self.upload_ctx
+            .as_ref()
+            .expect("upload_ctx initialized")
+            .sync()
+            .map_err(cuda_err)?;
 
         Ok(())
     }
