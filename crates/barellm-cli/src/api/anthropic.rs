@@ -57,8 +57,11 @@
 //! which content_block_start must carry). message_start usage is
 //! zeroes (prompt counts are unknown until generation ends);
 //! message_delta carries the final usage (ruling). Mid-stream failure
-//! closes gracefully: message_delta (end_turn, zero usage) +
-//! message_stop (chat-SSE precedent).
+//! (headers already out): a native `event: error` SSE error event
+//! (`type: api_error`), then the stream ends cleanly — no fake
+//! message_delta/message_stop. The request is prepared (rendered +
+//! tokenized) ONCE BEFORE the SSE 200 headers, so a client error is a
+//! real HTTP response instead of a broken stream.
 //!
 //! Errors (pin): `{"type":"error","error":{"type":"invalid_request_
 //! error","message":...}}` (400s); 500s use type `api_error` (ruling).
@@ -70,7 +73,7 @@ use std::io::Write;
 use std::net::TcpStream;
 use std::sync::Arc;
 
-use crate::api::core::{ApiRequest, ApiResponse, Engine, FinishReason};
+use crate::api::core::{ApiError, ApiRequest, ApiResponse, Engine, FinishReason};
 use crate::api::openai_chat::{id_hex, json_string, write_error, write_json, VISION_AUDIO_MSG};
 use crate::api::openai_responses::sse_event;
 use crate::chat_template::{ChatMessage, Role, StreamPiece, ToolCallMsg, ToolSpec};
@@ -409,6 +412,31 @@ fn anthropic_error_body(message: &str, error_type: &str) -> String {
     )
 }
 
+/// Map an engine error to its HTTP status + Anthropic error body: client-
+/// side [`ApiError::Config`] (prompt past the context window, template
+/// failure, empty tokenization) -> 400 `invalid_request_error`;
+/// server-side [`ApiError::Decode`] -> 500 `api_error`.
+fn anthropic_api_error(err: &ApiError) -> (u16, String) {
+    match err {
+        ApiError::Config(msg) => (400, anthropic_error_body(msg, "invalid_request_error")),
+        ApiError::Decode(msg) => (500, anthropic_error_body(msg, "api_error")),
+    }
+}
+
+/// Native Anthropic mid-stream SSE error event (headers already out):
+/// `event: error` with the Anthropic error payload shape — the terminal
+/// event when generation fails after the stream opened (NO fake
+/// message_delta/message_stop follows).
+fn anthropic_error_event(message: &str) -> String {
+    sse_event(
+        "error",
+        &format!(
+            r#"{{"type":"error","error":{{"type":"api_error","message":{}}}}}"#,
+            json_string(message)
+        ),
+    )
+}
+
 /// `stop_reason` wire string for a [`FinishReason`] (pin).
 fn stop_reason_str(finish: FinishReason) -> &'static str {
     match finish {
@@ -680,8 +708,10 @@ impl AnthropicStreamer {
     }
 
     /// `message_delta` (stop_reason + usage) + `message_stop`. `None`
-    /// resp = mid-stream failure (headers already sent): end_turn +
-    /// zero usage — graceful close (chat-SSE precedent).
+    /// resp: end_turn + zero usage — graceful close. (Handlers no longer
+    /// take this path — a mid-stream failure emits the native
+    /// `event: error` SSE event and ends the stream instead; the None
+    /// arm stays pinned by the streamer unit test as a defensive close.)
     fn finish(&mut self, resp: Option<&ApiResponse>) -> Vec<String> {
         let mut out = Vec::new();
         if let Some(i) = self.open_thinking.take() {
@@ -735,21 +765,34 @@ pub fn handle_messages(
                 crate::status_log::status(&format!(
                     "barellm serve: anthropic generation failed: {e}"
                 ));
-                write_error(stream, 500, &anthropic_error_body(&e.to_string(), "api_error"))
+                let (status, body) = anthropic_api_error(&e);
+                write_error(stream, status, &body)
             }
         }
     }
 }
 
 /// Stream a messages request as Server-Sent Events (Anthropic event
-/// framing; see module docs). Headers go out first, then the streamer's
-/// event lines; a mid-stream failure logs and closes gracefully
-/// (message_delta + message_stop, chat-SSE precedent).
+/// framing; see module docs). The request is prepared (rendered +
+/// tokenized) ONCE before the SSE 200 headers go out — a client error
+/// becomes a real HTTP response instead of a broken stream — then the
+/// streamer's event lines follow; a mid-stream failure logs and emits a
+/// native `event: error` SSE error event, ending the stream cleanly
+/// (no fake message_delta/message_stop).
 fn stream_messages_sse(
     stream: &mut TcpStream,
     engine: &Engine,
     req: &ApiRequest,
 ) -> std::io::Result<()> {
+    // Prepare + tokenize BEFORE any 200 headers go out.
+    let prompt_ids = match engine.prepare(req) {
+        Ok(ids) => ids,
+        Err(e) => {
+            let (status, body) = anthropic_api_error(&e);
+            return write_error(stream, status, &body);
+        }
+    };
+
     let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
     stream.write_all(headers.as_bytes())?;
     stream.flush()?;
@@ -768,11 +811,16 @@ fn stream_messages_sse(
             let _ = stream.write_all(line.as_bytes()).and_then(|_| stream.flush());
         }
     };
-    let resp = match engine.generate_stream(req, &mut on_event) {
+    let resp = match engine.generate_stream_prepared(&prompt_ids, req, &mut on_event) {
         Ok(r) => Some(r),
         Err(e) => {
+            // Headers are already out — log and emit a native Anthropic
+            // SSE error event, then end the stream cleanly (NO fake
+            // message_delta + message_stop).
             crate::status_log::status(&format!("barellm serve: anthropic stream failed: {e}"));
-            None
+            let err_ev = anthropic_error_event(&e.to_string());
+            let _ = stream.write_all(err_ev.as_bytes()).and_then(|_| stream.flush());
+            return Ok(());
         }
     };
     for line in streamer.finish(resp.as_ref()) {
@@ -789,9 +837,35 @@ fn stream_messages_sse(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::core::FinishReason;
+    use crate::api::core::{ApiError, FinishReason};
     use crate::api::openai_chat::id_hex;
     use crate::chat_template::ParsedToolCall;
+
+    #[test]
+    fn anthropic_api_error_maps_config_to_400_and_decode_to_500() {
+        let (status, body) = anthropic_api_error(&ApiError::Config("boom".to_string()));
+        assert_eq!(status, 400);
+        assert_eq!(
+            body,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"boom"}}"#
+        );
+        let (status, body) = anthropic_api_error(&ApiError::Decode("kaboom".to_string()));
+        assert_eq!(status, 500);
+        assert_eq!(
+            body,
+            r#"{"type":"error","error":{"type":"api_error","message":"kaboom"}}"#
+        );
+    }
+
+    #[test]
+    fn anthropic_error_event_pinned_shape() {
+        // event: error + the native Anthropic error payload, message
+        // JSON-escaped (newline + quote round-trip).
+        assert_eq!(
+            anthropic_error_event("kaboom\n\"x\""),
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"kaboom\\n\\\"x\\\"\"}}\n\n"
+        );
+    }
 
     /// Shorthand: parse a body, expect success, return the ParsedMessages.
     fn ok(body: &str) -> ParsedMessages {

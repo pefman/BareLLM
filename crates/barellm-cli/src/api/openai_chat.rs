@@ -706,13 +706,19 @@ fn stream_chat_sse(
     engine: &Engine,
     req: &ApiRequest,
 ) -> std::io::Result<()> {
-    // Validate BEFORE any 200 headers go out: a request that cannot be
-    // rendered / tokenized / fits the context window gets a real HTTP
-    // error response (400) instead of a broken SSE stream.
-    if let Err(e) = engine.validate(req) {
-        let (status, body) = api_error_response(&e);
-        return write_error(stream, status, &body);
-    }
+    // Validate + tokenize ONCE BEFORE any 200 headers go out: a request
+    // that cannot be rendered / tokenized / fits the context window gets
+    // a real HTTP error response (400) instead of a broken SSE stream —
+    // and the prompt is templated/tokenized exactly once (the ids feed
+    // generate_stream_prepared below; no second prepare inside the
+    // stream).
+    let prompt_ids = match engine.prepare(req) {
+        Ok(ids) => ids,
+        Err(e) => {
+            let (status, body) = api_error_response(&e);
+            return write_error(stream, status, &body);
+        }
+    };
 
     // Headers for SSE.
     let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
@@ -732,10 +738,6 @@ fn stream_chat_sse(
     // (the scanner emits Begin/Name/Args/End as four pieces at block
     // close, so the index is always known before the first delta).
     let mut current_tool: Option<usize> = None;
-    // Both match arms below assign `finish` before it is read (Ok -> the
-    // real reason; Err -> "error"), so no initializer: a dead `None`
-    // would trip the never-read lint.
-    let finish: Option<String>;
 
     let mut on_event = |piece: StreamPiece| {
         if let Some(delta) = sse_delta(&piece, &mut current_tool) {
@@ -749,28 +751,34 @@ fn stream_chat_sse(
         }
     };
 
-    match engine.generate_stream(req, &mut on_event) {
-        Ok(resp) => finish = Some(resp.finish_reason.as_str().to_string()),
+    match engine.generate_stream_prepared(&prompt_ids, req, &mut on_event) {
+        Ok(resp) => {
+            // Finish chunk carries the real finish_reason, then [DONE].
+            let fin = sse_chunk(
+                &id,
+                created,
+                &engine.model_id,
+                "{}",
+                Some(resp.finish_reason.as_str()),
+            );
+            let _ = stream.write_all(fin.as_bytes());
+            let _ = stream.write_all(b"\n\ndata: [DONE]\n\n");
+            let _ = stream.flush();
+        }
         Err(e) => {
-            // Headers are already out — log, emit ONE SSE error event,
-            // and close with a non-null finish_reason so OpenAI clients
-            // (e.g. OpenCode) see a terminal stream instead of looping
-            // on "stream ended without finish_reason".
+            // Headers are already out — log and emit ONE SSE error
+            // event, then end the stream cleanly with [DONE]. NO closing
+            // chat.completion.chunk with finish_reason "error": OpenAI's
+            // spec only allows stop / length / tool_calls /
+            // content_filter / function_call — never "error".
             crate::status_log::status(&format!("barellm serve: stream generation failed: {e}"));
             let err_ev = sse_error_event(&e.to_string());
             let _ = stream
                 .write_all(err_ev.as_bytes())
-                .and_then(|_| stream.write_all(b"\n\n"))
+                .and_then(|_| stream.write_all(b"\n\ndata: [DONE]\n\n"))
                 .and_then(|_| stream.flush());
-            finish = Some("error".to_string());
         }
     }
-
-    // Finish chunk + [DONE].
-    let fin = sse_chunk(&id, created, &engine.model_id, "{}", finish.as_deref());
-    let _ = stream.write_all(fin.as_bytes());
-    let _ = stream.write_all(b"\n\ndata: [DONE]\n\n");
-    let _ = stream.flush();
     Ok(())
 }
 

@@ -53,7 +53,7 @@ use std::io::Write;
 use std::net::TcpStream;
 use std::sync::Arc;
 
-use crate::api::core::{ApiRequest, ApiResponse, Engine};
+use crate::api::core::{ApiError, ApiRequest, ApiResponse, Engine};
 use crate::api::openai_chat::{
     error_body, id_hex, json_string, new_id, server_error_body, write_error, write_json,
     VISION_AUDIO_MSG,
@@ -395,6 +395,31 @@ pub(crate) fn sse_event(name: &str, data: &str) -> String {
     format!("event: {name}\ndata: {data}\n\n")
 }
 
+/// Map an engine error to its HTTP status + OpenAI error body: client-
+/// side [`ApiError::Config`] (prompt past the context window, template
+/// failure, empty tokenization) -> 400 `invalid_request_error`;
+/// server-side [`ApiError::Decode`] -> 500 `server_error`.
+fn responses_api_error(err: &ApiError) -> (u16, String) {
+    match err {
+        ApiError::Config(msg) => (400, error_body(msg)),
+        ApiError::Decode(msg) => (500, server_error_body(msg)),
+    }
+}
+
+/// Native Responses mid-stream SSE error event (headers already out):
+/// `event: error` with the OpenAI error payload shape — the terminal
+/// event when generation fails after the stream opened (NO fake
+/// `response.completed` follows).
+fn responses_error_event(message: &str) -> String {
+    sse_event(
+        "error",
+        &format!(
+            r#"{{"type":"error","error":{{"type":"server_error","message":{}}}}}"#,
+            json_string(message)
+        ),
+    )
+}
+
 /// Buffered `/v1/responses` body (pinned key order). function_call item
 /// ids synthesize `fc-<16hex>` per call; `call_id`s are `call_<n>` in
 /// order (chat precedent).
@@ -722,9 +747,11 @@ impl ResponsesStreamer {
     }
 
     /// Closing events: open part done + message item done + completed.
-    /// `None` resp = mid-stream failure (headers already sent): the
-    /// completed event carries `finish_reason: null` + zero usage
-    /// (chat-SSE precedent for post-header errors).
+    /// `None` resp: the completed event carries `finish_reason: null` +
+    /// zero usage. (Handlers no longer take this path — a mid-stream
+    /// failure emits the native `event: error` SSE event and ends the
+    /// stream instead; the None arm stays pinned by the streamer unit
+    /// test as a defensive close.)
     fn finish(&mut self, resp: Option<&ApiResponse>) -> Vec<String> {
         let mut out = self.close_part();
         // Message item done (spans the whole generation — closes last
@@ -791,21 +818,34 @@ pub fn handle_responses(
                 crate::status_log::status(&format!(
                     "barellm serve: responses generation failed: {e}"
                 ));
-                write_error(stream, 500, &server_error_body(&e.to_string()))
+                let (status, body) = responses_api_error(&e);
+                write_error(stream, status, &body)
             }
         }
     }
 }
 
 /// Stream a responses request as Server-Sent Events (Responses event
-/// framing; see module docs). Headers go out first, then the streamer's
-/// event lines; a mid-stream failure logs and closes with a null
-/// finish_reason (chat-SSE precedent).
+/// framing; see module docs). The request is prepared (rendered +
+/// tokenized) ONCE before the SSE 200 headers go out — a client error
+/// becomes a real HTTP response instead of a broken stream — then the
+/// streamer's event lines follow; a mid-stream failure logs and emits a
+/// native `event: error` SSE event, ending the stream cleanly (no fake
+/// `response.completed`).
 fn stream_responses_sse(
     stream: &mut TcpStream,
     engine: &Engine,
     req: &ApiRequest,
 ) -> std::io::Result<()> {
+    // Prepare + tokenize BEFORE any 200 headers go out.
+    let prompt_ids = match engine.prepare(req) {
+        Ok(ids) => ids,
+        Err(e) => {
+            let (status, body) = responses_api_error(&e);
+            return write_error(stream, status, &body);
+        }
+    };
+
     let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
     stream.write_all(headers.as_bytes())?;
     stream.flush()?;
@@ -827,11 +867,16 @@ fn stream_responses_sse(
             let _ = stream.write_all(line.as_bytes()).and_then(|_| stream.flush());
         }
     };
-    let resp = match engine.generate_stream(req, &mut on_event) {
+    let resp = match engine.generate_stream_prepared(&prompt_ids, req, &mut on_event) {
         Ok(r) => Some(r),
         Err(e) => {
+            // Headers are already out — log and emit a native Responses
+            // SSE error event, then end the stream cleanly (NO fake
+            // response.completed with a null finish_reason).
             crate::status_log::status(&format!("barellm serve: responses stream failed: {e}"));
-            None
+            let err_ev = responses_error_event(&e.to_string());
+            let _ = stream.write_all(err_ev.as_bytes()).and_then(|_| stream.flush());
+            return Ok(());
         }
     };
     for line in streamer.finish(resp.as_ref()) {
@@ -848,9 +893,35 @@ fn stream_responses_sse(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::core::FinishReason;
+    use crate::api::core::{ApiError, FinishReason};
     use crate::api::openai_chat::{id_hex, new_id};
     use crate::chat_template::ParsedToolCall;
+
+    #[test]
+    fn responses_api_error_maps_config_to_400_and_decode_to_500() {
+        let (status, body) = responses_api_error(&ApiError::Config("boom".to_string()));
+        assert_eq!(status, 400);
+        assert_eq!(
+            body,
+            r#"{"error":{"message":"boom","type":"invalid_request_error"}}"#
+        );
+        let (status, body) = responses_api_error(&ApiError::Decode("kaboom".to_string()));
+        assert_eq!(status, 500);
+        assert_eq!(
+            body,
+            r#"{"error":{"message":"kaboom","type":"server_error"}}"#
+        );
+    }
+
+    #[test]
+    fn responses_error_event_pinned_shape() {
+        // event: error + the native Responses error payload, message
+        // JSON-escaped (newline + quote round-trip).
+        assert_eq!(
+            responses_error_event("kaboom\n\"x\""),
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"server_error\",\"message\":\"kaboom\\n\\\"x\\\"\"}}\n\n"
+        );
+    }
 
     /// Shorthand: parse a body, expect success, return the ParsedResponses.
     fn ok(body: &str) -> ParsedResponses {

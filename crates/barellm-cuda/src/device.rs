@@ -128,14 +128,10 @@ impl<T> DeviceBuf<T> {
     pub fn new(len: usize) -> Result<DeviceBuf<T>, CudaError> {
         let bytes = len * std::mem::size_of::<T>();
         let mut p: CUdeviceptr = 0;
-        let rc = unsafe { cudaMalloc(&mut p, bytes) };
-        if rc != CUDA_SUCCESS {
-            // Clear the CUDA runtime sticky thread-local error so callers that
-            // recover from OOM (e.g. KV growth / expert cache reclaim) do not
-            // poison a subsequent kernel's cudaGetLastError() check.
-            let _ = unsafe { crate::sys::cudaGetLastError() };
-            check(rc, "cudaMalloc")?;
-        }
+        // No sticky-error clearing here: an unrelated earlier CUDA error
+        // must stay visible. OOM recovery clears it selectively via
+        // [`clear_cuda_oom`].
+        check(unsafe { cudaMalloc(&mut p, bytes) }, "cudaMalloc")?;
         Ok(DeviceBuf { ptr: p, len, _marker: PhantomData })
     }
 
@@ -270,6 +266,29 @@ impl<T> Drop for DeviceBuf<T> {
 // DeviceBuf is Send (device memory is not shared across threads by contract
 // unless streams say so); keep it so for now — single-threaded decode.
 unsafe impl<T> Send for DeviceBuf<T> {}
+
+/// `cudaError_t` code for out-of-memory (the CUDA runtime's error 2).
+pub(crate) const CUDA_ERROR_OUT_OF_MEMORY: i32 = 2;
+
+/// Clear the CUDA runtime sticky thread-local error — but ONLY for a
+/// confirmed out-of-memory. Callers that recover from an OOM (KV growth
+/// reclaim, expert cache eviction) must not leave the sticky error set,
+/// or the next kernel's `cudaGetLastError()` check would see a failure
+/// that already happened elsewhere. Non-OOM errors are NEVER cleared
+/// here: an unrelated earlier failure must stay visible to whatever
+/// checks the error state next. Returns `true` when `err` was an OOM
+/// (and the sticky error was cleared), `false` otherwise.
+pub(crate) fn clear_cuda_oom(err: &CudaError) -> bool {
+    if err.code == CUDA_ERROR_OUT_OF_MEMORY {
+        // SAFETY: cudaGetLastError reads and clears the per-thread sticky
+        // error; the value is discarded (the error is already captured in
+        // `err`).
+        let _ = unsafe { crate::sys::cudaGetLastError() };
+        true
+    } else {
+        false
+    }
+}
 
 /// Block until all device work finishes.
 pub fn device_sync() -> Result<(), CudaError> {

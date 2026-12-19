@@ -13,7 +13,11 @@
 //! kernel-consumed groups, within the same floor + headroom discipline: the
 //! GPU-resident subset (`Workload::trunk_vram_bytes`) takes VRAM when it fits
 //! after the reserve; otherwise the host arm pins the full block slices plus
-//! the eager top in RAM; otherwise the trunk streams from disk. The eager top
+//! the eager top in RAM; otherwise the trunk streams from disk. On the GPU
+//! consumer the working KV cache lives in VRAM too, so [`plan`] holds back a
+//! device-KV reserve ([`device_kv_vram_reserve`]) before sizing the VRAM
+//! expert slots; the CPU consumer's KV is host-RAM-only and reserves nothing.
+//! The eager top
 //! (`Workload::top_host_bytes`) is host-resident under every arm, and
 //! `trunk_bytes` is charged to host RAM in both resident arms — the host-side
 //! shared-FFN/norm slices stay host regardless of where the GPU-consumed
@@ -32,7 +36,9 @@
 //!    as host slices), then VRAM, otherwise streamed from disk. GPU consumer:
 //!    the VRAM-first rule above.
 //! 2. The n-gram table, same preference (RAM → VRAM → stream) for both.
-//! 3. Expert slots. Leftover VRAM becomes VRAM slots. Leftover RAM is split
+//! 3. Expert slots. GPU consumer: the working device KV cache is held back
+//!    first (`device_kv_vram_reserve`), then leftover VRAM becomes VRAM
+//!    slots. Leftover RAM is split
 //!    between the RAM expert tier and the KV cache; a slower measured NVMe
 //!    read keeps more experts in RAM, a faster read keeps one token's working
 //!    set and gives the rest to context.
@@ -363,6 +369,42 @@ fn place_trunk_gpu(w: &Workload, ram: &mut u64, vram: &mut u64) -> Placement {
     Placement::Stream
 }
 
+/// Initial KV window (cells per attention layer) allocated on Turn 1 by
+/// barellm-cuda's `KvCacheManager` (which re-exports this constant as
+/// `INITIAL_CELLS`). Reserving this exact window in the memory planner
+/// ensures Turn-1 KV allocation fits in VRAM without immediate expert
+/// eviction.
+pub const KV_INITIAL_CELLS: usize = 1024;
+
+/// Maximum fraction of VRAM (1 / `KV_VRAM_BUDGET_DIVISOR`, i.e., 25%) that
+/// may be allocated/reserved for the device KV cache, shared between the
+/// memory planner and `KvCacheManager::init` so KV never starves the expert
+/// cache.
+pub const KV_VRAM_BUDGET_DIVISOR: usize = 4;
+
+/// VRAM to hold back for the GPU's working KV cache before sizing the VRAM
+/// expert slots — only the GPU consumer pays this (on the CPU consumer the
+/// KV cache is host-RAM-only).
+///
+/// The working set is `context_limit.min(KV_INITIAL_CELLS)` tokens: that
+/// covers the initial Turn-1 allocation (the exact window `KvCacheManager`
+/// allocates) growing through multi-turn prompts without runtime expert
+/// eviction; larger contexts (up to the model's limit) still grow on
+/// demand, paid for by the expert cache's own eviction. The reserve is
+/// capped at `remaining_vram / KV_VRAM_BUDGET_DIVISOR` so KV never starves
+/// the expert cache on any GPU size: on a 16 GB card with ~8.2 GiB
+/// remaining and 47,400 B/token the 1024-token want (~46 MiB) is far below
+/// the ~2.05 GiB cap — about 0.6% of the expert slots, no hit-rate impact.
+pub fn device_kv_vram_reserve(
+    bytes_per_context_token: usize,
+    context_limit: usize,
+    remaining_vram: usize,
+) -> usize {
+    let working_tokens = context_limit.min(KV_INITIAL_CELLS);
+    let want = bytes_per_context_token.saturating_mul(working_tokens);
+    want.min(remaining_vram / KV_VRAM_BUDGET_DIVISOR)
+}
+
 /// Build the plan. Same function for every card; only `input` changes.
 pub fn plan(input: &PlanInput<'_>) -> Result<MemoryPlan, BudgetError> {
     if let Some(msg) = floor_error(input.machine) {
@@ -399,6 +441,20 @@ pub fn plan(input: &PlanInput<'_>) -> Result<MemoryPlan, BudgetError> {
     } else {
         w.expert_bytes
     };
+    // The GPU consumer's KV cache (`KvCacheManager`) lives in VRAM, so hold
+    // back its working set before the leftover is sized as expert cache —
+    // otherwise KV growth evicts every VRAM expert. The CPU consumer's KV is
+    // host-RAM-only: no hold-back.
+    let kv_vram = if input.consumer == Consumer::Gpu {
+        device_kv_vram_reserve(
+            w.bytes_per_context_token as usize,
+            w.context_limit as usize,
+            vram as usize,
+        ) as u64
+    } else {
+        0
+    };
+    vram = vram.saturating_sub(kv_vram);
     let vram_expert_slots = (vram / w.expert_bytes).min(w.expert_count);
     let max_by_ram = ram / tier_bytes;
     let fast_slots = w.experts_per_token.min(max_by_ram);
@@ -937,9 +993,11 @@ mod tests {
     #[test]
     fn gpu_consumer_places_trunk_in_vram_when_it_fits() {
         // usable vram 1700 − 700 = 1000 ≥ padded(trunk_vram_bytes) 900 →
-        // Vram, 900 charged to VRAM (100 left → 10 expert slots at 10 B).
-        // The host still pays the accountings-table sets: padded(500 + 200)
-        // = 787 of the 7000 usable RAM.
+        // Vram, 900 charged to VRAM. 100 left, minus the device-KV hold-back
+        // min(1 B/tok × KV_INITIAL_CELLS, 100/KV_VRAM_BUDGET_DIVISOR) = 25 →
+        // 75 → 7 expert slots at 10 B. The host still pays the
+        // accountings-table sets: padded(500 + 200) = 787 of the 7000 usable
+        // RAM.
         let m = machine(16 << 30, 1_700, 64 << 30, 8_000, NVME_SLOW_BPS);
         let mut w = workload();
         w.trunk_bytes = 500;
@@ -950,7 +1008,7 @@ mod tests {
         w.bytes_per_context_token = 1;
         let p = run_gpu(&m, &w, 700, None);
         assert_eq!(p.trunk, Placement::Vram, "{p}");
-        assert_eq!(p.vram_expert_slots, 10, "{p}");
+        assert_eq!(p.vram_expert_slots, 7, "{p}");
         assert_eq!(p.ram_after_weights, 7_000 - 787, "{p}");
         // Slow disk tier: max 621, working set 2, half 310 → 310 slots;
         // context = (6213 − 310 × 10) / 1.
@@ -969,11 +1027,13 @@ mod tests {
 
         // Sub-case 1: usable vram 1000 − 700 = 300 < 900 → not Vram. The
         // host charge padded(700) = 787 ≤ usable ram 7000 → Ram, charged.
+        // VRAM: 300 − device-KV hold-back min(KV_INITIAL_CELLS,
+        // 300/KV_VRAM_BUDGET_DIVISOR) = 75 → 225 → 22 slots at 10 B.
         let m = machine(16 << 30, 1_000, 64 << 30, 8_000, NVME_SLOW_BPS);
         let in_ram = run_gpu(&m, &w, 700, None);
         assert_eq!(in_ram.trunk, Placement::Ram, "{in_ram}");
         assert_eq!(in_ram.ram_after_weights, 7_000 - 787, "{in_ram}");
-        assert_eq!(in_ram.vram_expert_slots, 30, "{in_ram}"); // 300 / 10, nothing charged
+        assert_eq!(in_ram.vram_expert_slots, 22, "{in_ram}");
 
         // Sub-case 2: usable ram 800 − 100 = 700 < 787 → Stream. Only the
         // eager top is charged: padded(200) = 225.
@@ -1011,6 +1071,56 @@ mod tests {
         assert_eq!(s.trunk, Placement::Stream, "{s}");
         assert_eq!(s.vram_expert_slots, 0, "{s}");
         assert_eq!(s.ram_after_weights, 7_000 - 225, "{s}");
+    }
+
+    #[test]
+    fn gpu_plan_reserves_device_kv_in_vram() {
+        // Pure hold-back: the KV_INITIAL_CELLS-token working set, capped at
+        // one KV_VRAM_BUDGET_DIVISOR-th of the remaining VRAM so KV never
+        // starves the expert cache. Dev-box-like: 47,400 B/tok ×
+        // KV_INITIAL_CELLS ≈ 46 MiB want, under the 2 GiB cap of an 8 GiB
+        // remainder → the want binds.
+        assert_eq!(
+            device_kv_vram_reserve(47_400, 1_048_576, 8 << 30),
+            47_400 * KV_INITIAL_CELLS
+        );
+        // A short context limit shrinks the working set.
+        assert_eq!(device_kv_vram_reserve(47_400, 100, 8 << 30), 47_400 * 100);
+        // The cap binds when the remainder is small: 64 MiB /
+        // KV_VRAM_BUDGET_DIVISOR = 16 MiB, under the ~46 MiB want.
+        assert_eq!(
+            device_kv_vram_reserve(47_400, 1_048_576, 64 << 20),
+            (64 << 20) / KV_VRAM_BUDGET_DIVISOR
+        );
+        // A remainder too small to fund even 1/4 of a byte reserves nothing.
+        assert_eq!(device_kv_vram_reserve(100, KV_INITIAL_CELLS, 3), 0);
+
+        // plan(): the GPU consumer holds the reserve back; the CPU consumer
+        // (KV host-only) does not — same measurements, same workload.
+        let m = machine(16 << 30, 500_000, 64 << 30, 48 << 30, NVME_SLOW_BPS);
+        let mut w = workload();
+        w.expert_bytes = 10;
+        w.expert_count = 100_000;
+        // usable vram 500_000; want = 10 B/tok × min(1_000_000,
+        // KV_INITIAL_CELLS) = 10,240 ≤ 500_000/4 = 125,000 → the want binds.
+        assert_eq!(
+            device_kv_vram_reserve(
+                w.bytes_per_context_token as usize,
+                w.context_limit as usize,
+                500_000,
+            ),
+            10 * KV_INITIAL_CELLS
+        );
+        let reserve_bytes = 10 * KV_INITIAL_CELLS as u64;
+        let cpu = run(&m, &w, 0, None);
+        let gpu = run_gpu(&m, &w, 0, None);
+        assert_eq!(cpu.vram_expert_slots, 500_000 / 10);
+        assert_eq!(gpu.vram_expert_slots, (500_000 - reserve_bytes) / 10);
+        assert_eq!(
+            cpu.vram_expert_slots - gpu.vram_expert_slots,
+            reserve_bytes / 10,
+            "the GPU plan must reserve exactly the device-KV bytes"
+        );
     }
 
     #[test]

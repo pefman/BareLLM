@@ -270,9 +270,10 @@ mod tests {
     /// slot count ~7× (12,582,912 → 1,769,472 B/slot at the Qwen4
     /// geometry), while the RAM tier side is untouched. Slot counts are
     /// GENERATED values (run, not hand-computed): usable VRAM = 14 GiB
-    /// (reserve 0, trunk/ngram 0 — the planner charges nothing before the
-    /// expert cache), slots = floor(usable / expert_bytes) capped by
-    /// expert_count.
+    /// (reserve 0, trunk/ngram 0), minus the GPU device-KV hold-back
+    /// (47,400 B/tok × 1024 working tokens (`KV_INITIAL_CELLS`) =
+    /// 48,537,600 B, under the 14 GiB/`KV_VRAM_BUDGET_DIVISOR` (4) cap),
+    /// slots = floor(remainder / expert_bytes) capped by expert_count.
     #[test]
     fn expert_bytes_switch_grows_plan_vram_slots() {
         use barellm_core::model::budget::{plan, Consumer, MachineSample, NVME_SLOW_BPS, PlanInput};
@@ -326,10 +327,11 @@ mod tests {
         let plan_f32 = run(expert_f32_bytes(512, 2048));
         let plan_nvfp4 = run(expert_nvfp4_bytes(512, 2048));
 
-        // GENERATED pins (floor(14 GiB / bytes-per-slot), uncapped at this
-        // geometry): the NVFP4 cache fits ~7.1× more slots on the same VRAM.
-        assert_eq!(plan_f32.vram_expert_slots, 1194);
-        assert_eq!(plan_nvfp4.vram_expert_slots, 8495);
+        // GENERATED pins (floor((14 GiB − 48,537,600 device-KV hold-back)
+        // / bytes-per-slot), uncapped at this geometry): the NVFP4 cache
+        // fits ~7.1× more slots on the same VRAM.
+        assert_eq!(plan_f32.vram_expert_slots, 1190);
+        assert_eq!(plan_nvfp4.vram_expert_slots, 8467);
         assert!(
             plan_nvfp4.vram_expert_slots > plan_f32.vram_expert_slots * 6,
             "expected ~7× growth: {} vs {}",

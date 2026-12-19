@@ -1233,17 +1233,15 @@ impl Engine {
         Self::new_barellm(model_id, model, vocab, context_tokens as usize)
     }
 
-    /// Validate a request WITHOUT generating: template rendering,
+    /// Render + tokenize a request's messages: template rendering,
     /// non-empty tokenization, and context-window bounds
-    /// (`generation_room`). Lets HTTP handlers reject client errors
-    /// (HTTP 400) BEFORE any SSE 200 headers go out.
-    pub fn validate(&self, req: &ApiRequest) -> Result<(), ApiError> {
-        self.prepare(req).map(|_| ())
-    }
-
-    /// Render + tokenize a request's messages. `ApiError::Config` on
-    /// template failure or an empty tokenization (client-side problem).
-    fn prepare(&self, req: &ApiRequest) -> Result<Vec<i32>, ApiError> {
+    /// (`generation_room`). `ApiError::Config` on template failure or an
+    /// empty tokenization (client-side problem). Lets HTTP handlers
+    /// reject client errors (HTTP 400) BEFORE any SSE 200 headers go
+    /// out — and `pub(crate)` so the streaming handlers can validate +
+    /// tokenize ONCE, then stream via [`generate_stream_prepared`]
+    /// (the prompt is never templated or tokenized twice).
+    pub(crate) fn prepare(&self, req: &ApiRequest) -> Result<Vec<i32>, ApiError> {
         let prompt = if req.raw_prompt {
             // Completions = raw prompt path (pin, Task 4): the single
             // user message's content is tokenized directly — no template
@@ -1418,26 +1416,56 @@ impl Engine {
     /// `ApiResponse` is built from the buffered parse of the final text
     /// (Task 1 agreement: streamed pieces and buffered parse never
     /// disagree).
+    ///
+    /// Thin convenience wrapper over [`generate_stream_prepared`]: every
+    /// in-tree streaming handler prepares the request itself BEFORE the
+    /// SSE 200 headers go out (so a client error is a real HTTP response)
+    /// and streams through [`generate_stream_prepared`], so this method is
+    /// the public entrypoint for callers that have already decided to
+    /// stream an unprepared request.
+    #[allow(
+        dead_code,
+        reason = "public Engine entrypoint kept for callers that stream an unprepared request; the in-tree HTTP handlers use prepare + generate_stream_prepared so the prompt is tokenized once, before the SSE 200 headers"
+    )]
     pub fn generate_stream(
         &self,
         req: &ApiRequest,
         on_event: &mut dyn FnMut(StreamPiece),
     ) -> Result<ApiResponse, ApiError> {
         let prompt_ids = self.prepare(req)?;
+        self.generate_stream_prepared(&prompt_ids, req, on_event)
+    }
+
+    /// Streaming generation with ALREADY-prepared prompt ids: same loop
+    /// as [`generate_stream`], minus the second `prepare`. The HTTP
+    /// streaming handlers call [`prepare`] once before the SSE 200
+    /// headers go out (a client error becomes a real HTTP 400, and the
+    /// prompt is templated/tokenized exactly once), then stream through
+    /// here: every decoded piece is fed through a [`ToolCallScanner`]
+    /// and the resulting [`StreamPiece`]s are pushed to `on_event` as
+    /// they are produced. The returned `ApiResponse` is built from the
+    /// buffered parse of the final text (Task 1 agreement: streamed
+    /// pieces and buffered parse never disagree).
+    pub fn generate_stream_prepared(
+        &self,
+        prompt_ids: &[i32],
+        req: &ApiRequest,
+        on_event: &mut dyn FnMut(StreamPiece),
+    ) -> Result<ApiResponse, ApiError> {
         let mut scanner = ToolCallScanner::new();
         let feed = |piece: &str| {
             for sp in scanner.feed(piece) {
                 on_event(sp);
             }
         };
-        let outcome = self.decode_request(&prompt_ids, req, feed)?;
+        let outcome = self.decode_request(prompt_ids, req, feed)?;
         // Flush held marker-prefix tails and any open block as literal
         // content (Task 1 contract: finish() flushes; the streamed pieces
         // and the buffered parse of the final text never disagree).
         for sp in scanner.finish() {
             on_event(sp);
         }
-        Ok(self.finalize(&prompt_ids, req, outcome))
+        Ok(self.finalize(prompt_ids, req, outcome))
     }
 
     /// Build the [`ApiResponse`] from a finished decode: think split +
