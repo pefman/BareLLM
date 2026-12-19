@@ -788,7 +788,9 @@ pub fn handle_responses(
                 write_json(stream, 200, &json)
             }
             Err(e) => {
-                eprintln!("barellm serve: responses generation failed: {e}");
+                crate::status_log::status(&format!(
+                    "barellm serve: responses generation failed: {e}"
+                ));
                 write_error(stream, 500, &server_error_body(&e.to_string()))
             }
         }
@@ -828,7 +830,7 @@ fn stream_responses_sse(
     let resp = match engine.generate_stream(req, &mut on_event) {
         Ok(r) => Some(r),
         Err(e) => {
-            eprintln!("barellm serve: responses stream failed: {e}");
+            crate::status_log::status(&format!("barellm serve: responses stream failed: {e}"));
             None
         }
     };

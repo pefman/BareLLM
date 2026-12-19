@@ -3330,7 +3330,31 @@ pub fn gpu_matvec_group(
     block_dim: u32,
     ctx: &ExecCtx,
 ) -> Result<Vec<Vec<f32>>, CudaError> {
-    let k = x.len();
+    gpu_matvec_group_inner(kernel, x.len(), Some(x), None, ops, block_dim, ctx)
+}
+
+/// [`gpu_matvec_group`] with the activation already on the device. Same
+/// launches and the same one boundary D2H. `k` is `x`'s length.
+pub fn gpu_matvec_group_xdev(
+    kernel: &Kernel,
+    x: crate::sys::CUdeviceptr,
+    k: usize,
+    ops: &[MatvecOp<'_>],
+    block_dim: u32,
+    ctx: &ExecCtx,
+) -> Result<Vec<Vec<f32>>, CudaError> {
+    gpu_matvec_group_inner(kernel, k, None, Some(x), ops, block_dim, ctx)
+}
+
+fn gpu_matvec_group_inner(
+    kernel: &Kernel,
+    k: usize,
+    x_host: Option<&[f32]>,
+    x_dev: Option<crate::sys::CUdeviceptr>,
+    ops: &[MatvecOp<'_>],
+    block_dim: u32,
+    ctx: &ExecCtx,
+) -> Result<Vec<Vec<f32>>, CudaError> {
     if ops.is_empty() {
         return Ok(vec![]);
     }
@@ -3357,10 +3381,18 @@ pub fn gpu_matvec_group(
     // output region once.
     let f4 = std::mem::size_of::<f32>();
     let nk = k * f4;
-    let dx = ctx.scratch(nk)?;
-    let mut sx = ctx.stage(nk)?;
-    sx.fill(x);
-    ctx.h2d_async(&dx, &sx)?;
+    let (dx_ptr, dx_guard, sx_guard) = if let Some(p) = x_dev {
+        (p, None, None)
+    } else {
+        let x = x_host.expect("gpu_matvec_group: host activation");
+        assert_eq!(x.len(), k, "gpu_matvec_group: x length");
+        let dx = ctx.scratch(nk)?;
+        let mut sx = ctx.stage(nk)?;
+        sx.fill(x);
+        ctx.h2d_async(&dx, &sx)?;
+        let p = dx.ptr();
+        (p, Some(dx), Some(sx))
+    };
     let dout = ctx.scratch(total_m * f4)?;
 
     // Per-op weight device pointers (+ the guards of the host-staged ones).
@@ -3391,7 +3423,7 @@ pub fn gpu_matvec_group(
             continue; // grid 0 is an invalid launch; the slice stays empty
         }
         let mut aa: CUdeviceptr = w_ptrs[i];
-        let mut ax: CUdeviceptr = dx.ptr();
+        let mut ax: CUdeviceptr = dx_ptr;
         let mut ay: CUdeviceptr = dout.ptr() + off * f4;
         let mut am: i32 = op.m as i32;
         let mut ak: i32 = k as i32;
@@ -3429,9 +3461,13 @@ pub fn gpu_matvec_group(
         off += op.m;
     }
 
-    ctx.give(dx);
+    if let Some(dx) = dx_guard {
+        ctx.give(dx);
+    }
     ctx.give(dout);
-    ctx.unstage(sx);
+    if let Some(sx) = sx_guard {
+        ctx.unstage(sx);
+    }
     for s in keep_s {
         ctx.give(s);
     }

@@ -5,6 +5,7 @@
 //! paths must match its bytes bit-for-bit. Deterministic-first: f32
 //! accumulation, ascending-k matmuls, strict-`<` tie-breaks to lower index.
 
+pub mod debug_log;
 pub mod dtype;
 pub mod model;
 pub mod ops;

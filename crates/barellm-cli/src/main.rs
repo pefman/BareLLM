@@ -19,6 +19,7 @@ mod json;
 mod quantize;
 mod quantize_trunk;
 mod server;
+mod status_log;
 
 use std::env;
 use std::fs;
@@ -46,11 +47,13 @@ Commands:
   tok vocab <model.gguf>                Print vocabulary size
   tok checktok <model.gguf> <fixture.json>
                                        Cross-check tokenizer against a fixture
-  gen <model.barellm> <prompt> [--max-tokens N] [--seed N] [--temp T] [--chat]
+  gen <model.barellm> <prompt> [--max-tokens N] [--seed N] [--temp T]
+                    [--chat] [--context N]
                                        Greedy/temperature decode (CPU reference)
-                                       --chat: render through the Qwen4 chat template
-  serve <model.barellm> [--host H] [--port P] [--model ID]
+                                       --chat: Qwen4 chat template; --context N tokens (default 65536)
+  serve <model.barellm> [--host H] [--port P] [--model ID] [--context N]
                                        OpenAI-compatible /v1 HTTP server
+                                       --context N: context window in tokens (default 65536)
   quantize <in.gguf> --type q4_k|nvfp4 --output <out.gguf> [--skip n1,n2]
                                        Re-emit a single GGUF with tensors
                                        re-quantized (q4_k or nvfp4); owns the artifact
@@ -327,7 +330,7 @@ fn tok_cmd(args: &[String]) -> i32 {
 /// `gen --help` usage.
 const GEN_USAGE: &str = "\
 usage: barellm gen <model.barellm> <prompt> [--max-tokens N] [--seed N] [--temp T]
-                   [--chat]
+                   [--chat] [--context N]
 
   <model.barellm>   path to the .barellm container (self-contained: weights +
                     config + tokenizer)
@@ -338,6 +341,8 @@ Options:
   --seed N          RNG seed for temperature sampling (default 0)
   --temp T          sampling temperature; 0 = greedy argmax (default 0)
   --chat            render through the Qwen4 chat template (single user turn)
+  --context N       context window in tokens (default 65536). Capped by the
+                    model's context length, and by host RAM on the GPU path.
 ";
 
 /// Expand a shard-1 path to the full ordered shard set by scanning the
@@ -440,6 +445,7 @@ fn gen_cmd(args: &[String]) -> i32 {
     let mut max_tokens: usize = 32;
     let mut seed: u64 = 0;
     let mut temp: f32 = 0.0;
+    let mut context_request: u64 = crate::api::core::DEFAULT_CONTEXT_TOKENS;
     let mut use_gpu: Option<bool> = None; // None = auto-detect
     let mut expert_cache: Option<usize> = None; // None = memory budget
     let mut use_chat_template = false;
@@ -518,6 +524,16 @@ fn gen_cmd(args: &[String]) -> i32 {
             "--chat" => {
                 use_chat_template = true;
                 i += 1;
+            }
+            "--context" => {
+                match rest.get(i + 1).and_then(|s| s.parse::<u64>().ok()).filter(|n| *n > 0) {
+                    Some(n) => context_request = n,
+                    None => {
+                        eprintln!("barellm gen: --context needs a positive number of tokens");
+                        return 1;
+                    }
+                }
+                i += 2;
             }
             other if other.starts_with("--") => {
                 eprintln!("barellm gen: unknown option '{other}'");
@@ -599,6 +615,8 @@ fn gen_cmd(args: &[String]) -> i32 {
     // deref; nothing else changes.
     let model = Arc::new(model);
     eprintln!("  loaded model config ({} layers, {} experts/layer)", model.config.trunk_layers, model.config.n_experts);
+    let model_limit = model.config.context_length as u64;
+    let configured = crate::api::core::resolve_context_tokens(context_request, model_limit);
 
     // Tokenize the prompt — from embedded .barellm metadata.
     let vocab = match barellm_loader::load_vocab_from_barellm(shard1) {
@@ -626,6 +644,13 @@ fn gen_cmd(args: &[String]) -> i32 {
     let prompt_ids = vocab.encode(&final_prompt);
     if prompt_ids.is_empty() {
         eprintln!("barellm gen: prompt tokenized to zero tokens");
+        return 1;
+    }
+    if prompt_ids.len() > configured as usize {
+        eprintln!(
+            "barellm gen: prompt is {} tokens, past the context window of {configured}",
+            prompt_ids.len()
+        );
         return 1;
     }
 
@@ -683,13 +708,23 @@ fn gen_cmd(args: &[String]) -> i32 {
             // uses). gen hard-fails on any GPU error: the user asked for
             // GPU, so a silent CPU fallback would misreport the run.
             eprintln!("barellm gen: initializing GPU decode...");
-            let ctx = match crate::api::core::GpuCtx::new(&model, Path::new(shard1), expert_cache) {
+            let ctx = match crate::api::core::GpuCtx::new(
+                &model,
+                Path::new(shard1),
+                expert_cache,
+                configured,
+            ) {
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!("barellm gen: GPU init failed: {e}");
                     return 1;
                 }
             };
+            let window = ctx.context_tokens;
+            crate::status_log::status(&format!(
+                "barellm gen: {}",
+                crate::api::core::format_context_window(window as u64, context_request, model_limit)
+            ));
             eprintln!(
                 "  preparing expert provider ({} expert cache, NVFP4 dequant)",
                 ctx.vram_experts
@@ -727,6 +762,7 @@ fn gen_cmd(args: &[String]) -> i32 {
                 &vocab,
                 &mut state,
                 max_tokens,
+                window,
                 temp,
                 seed,
                 &[], // gen has no stop sequences
@@ -742,6 +778,11 @@ fn gen_cmd(args: &[String]) -> i32 {
             // host-LRU cache is sized from `--expert-cache N` (slots) or a
             // conservative provisional budget; task 1.4 replaces the sizing
             // with budget::plan().
+            let window = configured as usize;
+            crate::status_log::status(&format!(
+                "barellm gen: {}",
+                crate::api::core::format_context_window(window as u64, context_request, model_limit)
+            ));
             let expert_slots = match expert_cache {
                 Some(n) => n,
                 None => {
@@ -775,6 +816,7 @@ fn gen_cmd(args: &[String]) -> i32 {
                 &vocab,
                 &mut state,
                 max_tokens,
+                window,
                 temp,
                 seed,
                 &[], // gen has no stop sequences
@@ -790,6 +832,11 @@ fn gen_cmd(args: &[String]) -> i32 {
             // host-LRU cache is sized from `--expert-cache N` (slots) or a
             // conservative provisional budget; task 1.4 replaces the sizing
             // with budget::plan().
+            let window = configured as usize;
+            crate::status_log::status(&format!(
+                "barellm gen: {}",
+                crate::api::core::format_context_window(window as u64, context_request, model_limit)
+            ));
             let expert_slots = match expert_cache {
                 Some(n) => n,
                 None => {
@@ -823,6 +870,7 @@ fn gen_cmd(args: &[String]) -> i32 {
                 &vocab,
                 &mut state,
                 max_tokens,
+                window,
                 temp,
                 seed,
                 &[], // gen has no stop sequences
@@ -857,6 +905,7 @@ fn gen_cmd(args: &[String]) -> i32 {
 /// `serve --help` usage.
 const SERVE_USAGE: &str = "\
 usage: barellm serve <model.barellm> [--host H] [--port P] [--model ID]
+                          [--context N]
 
   <model.barellm>   path to the .barellm container
 
@@ -864,6 +913,9 @@ Options:
   --host H        bind address (default 127.0.0.1)
   --port P        bind port (default 8080)
   --model ID      model id advertised by /v1/models (default: file stem)
+  --context N     context window in tokens (default 65536). Capped by the
+                  model's context length, and by host RAM on the GPU path.
+                  Advertised as context_length on GET /v1/models.
 
 Endpoints (OpenAI-compatible):
   GET  /health
@@ -890,6 +942,7 @@ fn serve_cmd(args: &[String]) -> i32 {
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
     let mut model_id: Option<String> = None;
+    let mut context_request: u64 = api::core::DEFAULT_CONTEXT_TOKENS;
 
     let mut i = 0;
     while i < rest.len() {
@@ -905,6 +958,10 @@ fn serve_cmd(args: &[String]) -> i32 {
             "--model" => match rest.get(i + 1) {
                 Some(m) => { model_id = Some(m.clone()); i += 2; }
                 None => { eprintln!("barellm serve: --model needs a value"); return 1; }
+            },
+            "--context" => match rest.get(i + 1).and_then(|s| s.parse::<u64>().ok()).filter(|n| *n > 0) {
+                Some(n) => { context_request = n; i += 2; }
+                None => { eprintln!("barellm serve: --context needs a positive number of tokens"); return 1; }
             },
             "-h" | "--help" => { print!("{SERVE_USAGE}"); return 0; }
             other if other.starts_with("--") => {
@@ -930,29 +987,66 @@ fn serve_cmd(args: &[String]) -> i32 {
         eprintln!("barellm serve: only .barellm files are supported (got '{shard1}')");
         return 1;
     }
-    eprintln!("barellm serve: loading .barellm file…");
+    // Listen before the load. Clients that connect during it are parked
+    // on a channel and answered once the engine exists.
+    let bind = format!("{host}:{port}");
+    let loading = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let incoming = match server::bind_held(&bind, loading.clone()) {
+        Ok((_addr, rx)) => rx,
+        Err(e) => {
+            crate::status_log::status(&format!("barellm serve: failed to bind {bind}: {e}"));
+            return 1;
+        }
+    };
+    crate::status_log::status(&format!(
+        "barellm serve: holding connections on http://{bind}/v1 until the model is ready"
+    ));
+    crate::status_log::status("barellm serve: loading .barellm file…");
     let model = match barellm_loader::load_barellm_model(shard1) {
         Ok(m) => m,
-        Err(e) => { eprintln!("barellm serve: failed to load model: {e}"); return 1; }
+        Err(e) => {
+            crate::status_log::status(&format!("barellm serve: failed to load model: {e}"));
+            return 1;
+        }
     };
     let vocab = match barellm_loader::load_vocab_from_barellm(shard1) {
         Ok(v) => v,
-        Err(e) => { eprintln!("barellm serve: {e}"); return 1; }
+        Err(e) => {
+            crate::status_log::status(&format!("barellm serve: failed to load tokenizer: {e}"));
+            return 1;
+        }
     };
 
     // GPU auto-detect (gen precedent): any GPU failure logs and falls back
-    // to CPU decode — the server stays up either way.
+    // to CPU decode — the server stays up either way. `configured` is the
+    // flag (default 65,536) already capped by the model's context length.
+    // The GPU plan may lower it further; Engine keeps that number.
+    let model_limit = model.config.context_length as u64;
+    let configured = api::core::resolve_context_tokens(context_request, model_limit);
     let engine = Arc::new(api::core::Engine::try_new_gpu(
         model_id,
         model,
         vocab,
         Path::new(shard1),
         None,
+        configured,
     ));
 
-    let bind = format!("{host}:{port}");
-    if let Err(e) = server::run(&bind, engine) {
-        eprintln!("barellm serve: server error: {e}");
+    loading.store(false, std::sync::atomic::Ordering::Release);
+    crate::status_log::status(&format!("barellm serve: model '{}'", engine.model_id));
+    crate::status_log::status(&format!(
+        "barellm serve: {}",
+        api::core::format_context_window(
+            engine.context_tokens as u64,
+            context_request,
+            model_limit
+        )
+    ));
+    crate::status_log::status(&format!(
+        "barellm serve: ready for incoming connections on http://{bind}/v1"
+    ));
+    if let Err(e) = server::serve_held(incoming, engine) {
+        crate::status_log::status(&format!("barellm serve: server error: {e}"));
         return 1;
     }
     0

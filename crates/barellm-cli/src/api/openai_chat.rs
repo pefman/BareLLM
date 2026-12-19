@@ -614,7 +614,7 @@ pub fn handle_chat_completions(
                 write_json(stream, 200, &json)
             }
             Err(e) => {
-                eprintln!("barellm serve: generation failed: {e}");
+                crate::status_log::status(&format!("barellm serve: generation failed: {e}"));
                 write_error(stream, 500, &server_error_body(&e.to_string()))
             }
         }
@@ -670,7 +670,7 @@ pub fn handle_completions(
             write_json(stream, 200, &json)
         }
         Err(e) => {
-            eprintln!("barellm serve: completion failed: {e}");
+            crate::status_log::status(&format!("barellm serve: completion failed: {e}"));
             write_error(stream, 500, &server_error_body(&e.to_string()))
         }
     }
@@ -722,7 +722,7 @@ fn stream_chat_sse(
         Err(e) => {
             // Headers are already out — the best we can do is log and
             // close the stream with a null finish_reason.
-            eprintln!("barellm serve: stream generation failed: {e}");
+            crate::status_log::status(&format!("barellm serve: stream generation failed: {e}"));
         }
     }
 

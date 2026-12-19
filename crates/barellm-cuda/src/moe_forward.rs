@@ -281,7 +281,7 @@ fn launch_checked(kernel: &Kernel, grid_x: u32, block_dim: u32, args: &[*mut std
 /// mirror [`gpu_matvec_f32`](crate::kernels::gpu_matvec_f32) exactly — same
 /// kernel, same launch shape; only the operand residence differs.
 #[allow(clippy::too_many_arguments)]
-fn launch_matvec(
+pub(crate) fn launch_matvec(
     kern: &Kernel,
     a: CUdeviceptr,
     m: usize,
@@ -491,7 +491,9 @@ fn launch_accumulate(
 #[allow(clippy::too_many_arguments)]
 fn moe_forward_fused(
     kern: &MoeKernels,
-    x: &[f32],
+    n_embd: usize,
+    x_host: &[f32],
+    x_dev: Option<CUdeviceptr>,
     slots: &[SlotWeights],
     weights: &[f32],
     ctx: &ExecCtx,
@@ -499,20 +501,27 @@ fn moe_forward_fused(
     mut keep_pinned: Vec<Pinned>,
     op: &'static str,
 ) -> Result<Vec<f32>, CudaError> {
-    let n_embd = x.len();
     let k = slots.len();
     let bd = kern.block_dim;
     let nf4 = std::mem::size_of::<f32>();
     let ne4 = n_embd * nf4;
 
-    // 1. Stage x once (shared by every gate/up matvec of every slot).
-    let dx = ctx.scratch(ne4)?;
-    let dx_ptr = dx.ptr();
-    let mut sx = ctx.stage(ne4)?;
-    sx.fill(x);
-    ctx.h2d_async(&dx, &sx)?;
-    keep_scratch.push(dx);
-    keep_pinned.push(sx);
+    // 1. Activation `x`. A device pointer (the decode stream's mixed
+    // buffer) is read in place. Otherwise stage the host slice once —
+    // every gate/up matvec reads the same device copy.
+    let dx_ptr = if let Some(p) = x_dev {
+        p
+    } else {
+        assert_eq!(x_host.len(), n_embd, "moe_forward_fused: x length");
+        let dx = ctx.scratch(ne4)?;
+        let dx_ptr = dx.ptr();
+        let mut sx = ctx.stage(ne4)?;
+        sx.fill(x_host);
+        ctx.h2d_async(&dx, &sx)?;
+        keep_scratch.push(dx);
+        keep_pinned.push(sx);
+        dx_ptr
+    };
 
     // 2. Per-slot stages + launches (ascending slot order — the CPU golden's
     //    `for (j, &id) in ids.iter().enumerate()` order).
@@ -695,15 +704,22 @@ pub fn moe_forward_gpu(
     ids: &[usize],
     weights: &[f32],
     ctx: &ExecCtx,
+    x_dev: Option<(CUdeviceptr, usize)>,
 ) -> Result<Vec<f32>, CudaError> {
-    if x.is_empty() {
+    // `x_dev` is `(ptr, n_embd)` when the activation is already on device
+    // (decode's mixed buffer). The host slice is then unused and may be
+    // empty. Otherwise `n_embd` is `x.len()`.
+    let n_embd = if let Some((_, n)) = x_dev {
+        n
+    } else if x.is_empty() {
         return Err(CudaError {
             code: -1,
             message: "moe_forward_gpu: x is empty".into(),
             context: "moe_forward_gpu",
         });
-    }
-    let n_embd = x.len();
+    } else {
+        x.len()
+    };
     // No slots → zero-accumulate, no GPU work: the pre-#36 host loop's
     // behavior for empty ids (out stays 0.0, matching the C `cur_experts[0]`
     // start).
@@ -751,7 +767,9 @@ pub fn moe_forward_gpu(
 
     moe_forward_fused(
         kern,
+        n_embd,
         x,
+        x_dev.map(|(p, _)| p),
         &slots,
         weights,
         ctx,
@@ -795,15 +813,19 @@ pub fn moe_forward_gpu_dev(
     ids: &[usize],
     weights: &[f32],
     ctx: &ExecCtx,
+    x_dev: Option<(CUdeviceptr, usize)>,
 ) -> Result<Vec<f32>, CudaError> {
-    if x.is_empty() {
+    let n_embd = if let Some((_, n)) = x_dev {
+        n
+    } else if x.is_empty() {
         return Err(CudaError {
             code: -1,
             message: "moe_forward_gpu_dev: x is empty".into(),
             context: "moe_forward_gpu_dev",
         });
-    }
-    let n_embd = x.len();
+    } else {
+        x.len()
+    };
     if ids.is_empty() {
         return Ok(vec![0.0f32; n_embd]);
     }
@@ -855,7 +877,9 @@ pub fn moe_forward_gpu_dev(
 
     moe_forward_fused(
         kern,
+        n_embd,
         x,
+        x_dev.map(|(p, _)| p),
         &slots,
         weights,
         ctx,
@@ -884,12 +908,10 @@ pub fn moe_forward_gpu_dev(
 /// the CPU golden's host-side tail does. Launch sequence mirrors the CPU
 /// golden's shared-tail order (score, sigmoid, gate, up, swiglu, down).
 ///
-/// The shared weights are host slices: they are NOT in the resident weight
-/// set (`weights.rs` keeps `sh_gate`/`sh_up`/`sh_down`/`ffn_gate_inp_shexp`
-/// host-side in both residency modes — T2.3-verified), so they stage per call
-/// (12 MiB + 8 KiB per block on the verified geometry). This is the
-/// WeightSrc-Host discipline — there is no Dev variant to mirror because no
-/// resident copy exists.
+/// This entry stages the shared weights from host slices (12 MiB + 8 KiB per
+/// block on the verified geometry). The resident path is
+/// [`shared_expert_ffn_gpu_dev`]: the same six launches and one D2H, with
+/// the weights already on the device.
 ///
 /// # Determinism (task 2.8 risk (b))
 /// The matvecs are the Tier-1 bit-exact kernels (same source + operand bytes
@@ -982,6 +1004,70 @@ pub fn shared_expert_ffn_gpu(
     }
     for pk in kp {
         ctx.unstage(pk);
+    }
+    Ok((s, e2))
+}
+
+/// Shared-expert FFN when `x` and the four weight tensors are already on
+/// the device. Same six launches and one D2H as [`shared_expert_ffn_gpu`];
+/// the per-call H2D of the ~12 MiB weights is skipped.
+#[allow(clippy::too_many_arguments)]
+pub fn shared_expert_ffn_gpu_dev(
+    kern: &MoeKernels,
+    sigmoid: &Kernel,
+    x_ptr: CUdeviceptr,
+    score: CUdeviceptr,
+    gate: CUdeviceptr,
+    up: CUdeviceptr,
+    down: CUdeviceptr,
+    n_embd: usize,
+    n_ff: usize,
+    block_dim: u32,
+    ctx: &ExecCtx,
+) -> Result<(f32, Vec<f32>), CudaError> {
+    if n_ff == 0 || n_embd == 0 {
+        return Err(CudaError {
+            code: -1,
+            message: "shared_expert_ffn_gpu_dev: empty shape".into(),
+            context: "shared_expert_ffn_gpu_dev",
+        });
+    }
+    let bd = block_dim;
+    let nf4 = std::mem::size_of::<f32>();
+    let ne4 = n_embd * nf4;
+    let nff4 = n_ff * nf4;
+    let op = "shared_expert_ffn_gpu_dev";
+    let mut ks: Vec<Scratch> = Vec::with_capacity(5);
+
+    let dg = ctx.scratch(nff4)?;
+    let dg_ptr = dg.ptr();
+    ks.push(dg);
+    let du = ctx.scratch(nff4)?;
+    let du_ptr = du.ptr();
+    ks.push(du);
+    let dh = ctx.scratch(nff4)?;
+    let dh_ptr = dh.ptr();
+    ks.push(dh);
+    let ddot = ctx.scratch(nf4)?;
+    let ddot_ptr = ddot.ptr();
+    ks.push(ddot);
+    let dacc = ctx.scratch(ne4 + nf4)?;
+    let dacc_ptr = dacc.ptr();
+
+    launch_matvec(&kern.matvec, score, 1, n_embd, x_ptr, ddot_ptr, bd, ctx, op)?;
+    launch_sigmoid(sigmoid, ddot_ptr, dacc_ptr + ne4, 1, bd, ctx, op)?;
+    launch_matvec(&kern.matvec, gate, n_ff, n_embd, x_ptr, dg_ptr, bd, ctx, op)?;
+    launch_matvec(&kern.matvec, up, n_ff, n_embd, x_ptr, du_ptr, bd, ctx, op)?;
+    launch_swiglu(&kern.swiglu, dg_ptr, du_ptr, dh_ptr, n_ff, bd, ctx, op)?;
+    launch_matvec(&kern.matvec, down, n_embd, n_ff, dh_ptr, dacc_ptr, bd, ctx, op)?;
+
+    let mut v = vec![0.0f32; n_embd + 1];
+    ctx.d2h_sync(&dacc, &mut v)?;
+    ks.push(dacc);
+    let s = v[n_embd];
+    let e2 = v[..n_embd].to_vec();
+    for sk in ks {
+        ctx.give(sk);
     }
     Ok((s, e2))
 }
@@ -1209,6 +1295,7 @@ mod tests {
             &id_list,
             &weights,
             &ExecCtx::new().expect("exec ctx"),
+            None,
         )
         .expect("gpu moe_forward");
 
@@ -1240,6 +1327,7 @@ mod tests {
             &[1],
             &[1.0],
             &ExecCtx::new().expect("exec ctx"),
+            None,
         );
         assert!(r.is_err(), "missing expert must error");
     }
@@ -1326,6 +1414,7 @@ mod tests {
             &id_list,
             &weights,
             &ExecCtx::new().expect("exec ctx"),
+            None,
         )
         .expect("gpu moe_forward_dev");
 
@@ -1374,7 +1463,7 @@ mod tests {
         let ctx = ExecCtx::new().expect("exec ctx");
 
         // (1) Host-residence fused entry vs the pre-#36 host-orchestrated loop.
-        let fused = moe_forward_gpu(&kern, &x, &host_experts, &id_list, &weights, &ctx)
+        let fused = moe_forward_gpu(&kern, &x, &host_experts, &id_list, &weights, &ctx, None)
             .expect("fused host-residence");
         let reference =
             host_orchestrated_reference(&kern, &x, &host_experts, &id_list, &weights, &ctx)
@@ -1412,7 +1501,7 @@ mod tests {
                 n_embd,
             }));
         }
-        let fused_dev = moe_forward_gpu_dev(&kern, &x, &dev_experts, &id_list, &weights, &ctx)
+        let fused_dev = moe_forward_gpu_dev(&kern, &x, &dev_experts, &id_list, &weights, &ctx, None)
             .expect("fused dev-residence");
         for (i, (&a, &b)) in fused_dev.iter().zip(reference.iter()).enumerate() {
             assert_eq!(
@@ -1956,10 +2045,10 @@ mod tests {
             }
 
             let f32_out =
-                moe_forward_gpu_dev(&kern, &x, &f32_experts, &id_list, &weights, &ctx)
+                moe_forward_gpu_dev(&kern, &x, &f32_experts, &id_list, &weights, &ctx, None)
                     .expect("f32 dev-resident fused");
             let packed_out =
-                moe_forward_gpu_dev(&kern, &x, &packed_experts, &id_list, &weights, &ctx)
+                moe_forward_gpu_dev(&kern, &x, &packed_experts, &id_list, &weights, &ctx, None)
                     .expect("packed dev-resident fused");
 
             // (1) Bit-exact vs the f32 dev-resident path: the format

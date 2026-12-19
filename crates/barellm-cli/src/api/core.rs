@@ -142,6 +142,62 @@ pub fn finish_reason(hit_stop: bool, n_calls: usize, at_max: bool) -> FinishReas
     }
 }
 
+/// Context window used when `gen` / `serve` are started without `--context`.
+/// 65,536 tokens (2^16). A positive `--context N` replaces it. The model's
+/// own `context_length` is still a hard ceiling, and on the GPU path the
+/// memory plan can lower the window further when host RAM cannot hold the
+/// KV for the requested length.
+pub const DEFAULT_CONTEXT_TOKENS: u64 = 65_536;
+
+/// Window to plan and decode with. `requested == 0` means "the default".
+/// A model limit of 0 (a synthetic config with no trained length) does not
+/// shrink the request. The result is always at least 1.
+pub fn resolve_context_tokens(requested: u64, model_limit: u64) -> u64 {
+    let requested = if requested == 0 {
+        DEFAULT_CONTEXT_TOKENS
+    } else {
+        requested
+    };
+    if model_limit == 0 {
+        return requested;
+    }
+    requested.min(model_limit)
+}
+
+/// How many new tokens fit after `prompt_tokens` inside `context_tokens`.
+/// `Err` when the prompt itself is already past the window. A prompt that
+/// fills the window exactly yields `Ok(0)`: nothing may be generated.
+pub fn generation_room(
+    prompt_tokens: usize,
+    max_tokens: usize,
+    context_tokens: usize,
+) -> Result<usize, String> {
+    if prompt_tokens > context_tokens {
+        return Err(format!(
+            "prompt is {prompt_tokens} tokens, past the context window of {context_tokens}"
+        ));
+    }
+    Ok(max_tokens.min(context_tokens - prompt_tokens))
+}
+
+/// One startup line. `effective` is the window decode will enforce (after
+/// the model ceiling and, on GPU, the memory plan). `requested` is the flag
+/// value, or [`DEFAULT_CONTEXT_TOKENS`] when the flag was omitted.
+pub fn format_context_window(effective: u64, requested: u64, model_limit: u64) -> String {
+    let configured = resolve_context_tokens(requested, model_limit);
+    if requested != configured && effective < configured {
+        format!(
+            "context window {effective} tokens (requested {requested}, model limit {model_limit}; memory fits {effective})"
+        )
+    } else if requested != configured {
+        format!("context window {effective} tokens (requested {requested}, model limit {model_limit})")
+    } else if effective < configured {
+        format!("context window {effective} tokens (memory fits {effective})")
+    } else {
+        format!("context window {effective} tokens")
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Sampling + decode foundation (moved from main.rs — single source of truth)
 // ---------------------------------------------------------------------------
@@ -246,10 +302,20 @@ pub(crate) fn emit_io_accounting(stats: &IoStats) {
 /// One `[progress] X/Y tokens (R tok/s, T s elapsed)` line (todo #64):
 /// extracted from [`run_decode`] so the bench harness's parse contract
 /// (`tools/bench_decode.sh`) is pinned by a unit test instead of drifting
-/// with the reporter. `T` carries millisecond precision — per-token delta
-/// parsing needs it at GPU speeds.
+/// with the reporter. `T` stays at millisecond precision — per-token delta
+/// parsing needs it. `R` is two decimals, which is what you can see.
 fn progress_line(tokens: usize, max_tokens: usize, tps: f64, elapsed: f64) -> String {
-    format!("[progress] {tokens}/{max_tokens} tokens ({tps} tok/s, {elapsed:.3}s elapsed)")
+    format!("[progress] {tokens}/{max_tokens} tokens ({tps:.2} tok/s, {elapsed:.3}s elapsed)")
+}
+
+/// One `[sync]` line for a GPU token. Separate from [`progress_line`] so the
+/// bench harness, which searches for `[progress]`, never sees these fields.
+/// Printed only when `BARELLM_DEBUG` is set. The GPU decoder is the only
+/// caller; the CPU build keeps the formatter so the line shape stays pinned.
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+fn sync_account_line(launches: u64, syncs: u64, sync_ns: u64, h2d_bytes: u64) -> String {
+    let wait = sync_ns as f64 / 1_000_000_000.0;
+    format!("[sync] launches={launches} syncs={syncs} sync_wait={wait:.3}s h2d_bytes={h2d_bytes}")
 }
 
 /// A backend that can advance the decode state one token and produce the
@@ -350,7 +416,13 @@ impl<'a> Decoder for GpuDecoder<'a> {
         // shared loop treats both backends identically. `moe_ready` returns
         // device pointers when the routed batch fits in VRAM and host slices
         // otherwise. The kernels are the parity kernels either way.
-        barellm_cuda::decode_token_gpu(
+        // `BARELLM_DEBUG` counts this token's launches and the time blocked
+        // in device-to-host copies. Off, the counter stays disabled.
+        let debug = std::env::var_os("BARELLM_DEBUG").is_some();
+        if debug {
+            barellm_cuda::device::launch_stats_enable();
+        }
+        let logits = barellm_cuda::decode_token_gpu(
             self.gpu,
             self.config,
             self.ple,
@@ -361,7 +433,18 @@ impl<'a> Decoder for GpuDecoder<'a> {
             token,
             &mut *self.experts.borrow_mut(),
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        if debug {
+            let stats = barellm_cuda::device::launch_stats_snapshot();
+            barellm_cuda::device::launch_stats_disable();
+            crate::status_log::status(&sync_account_line(
+                stats.launches,
+                stats.syncs,
+                stats.sync_ns,
+                stats.h2d_bytes,
+            ));
+        }
+        Ok(logits)
     }
 }
 
@@ -385,12 +468,16 @@ pub(crate) fn run_decode<D: Decoder>(
     vocab: &Vocab,
     state: &mut barellm_core::model::graph::DecodeState,
     max_tokens: usize,
+    context_tokens: usize,
     temp: f32,
     seed: u64,
     stop: &[String],
     mut emit: impl FnMut(&str),
 ) -> std::result::Result<DecodeOutcome, String> {
     use std::io::Write;
+    // The window is prompt + generated. A prompt past it never enters the
+    // KV. A prompt that fills it generates nothing.
+    let max_tokens = generation_room(prompt_ids.len(), max_tokens, context_tokens)?;
     // Prefill: every prompt token except the last advances the state; the last
     // token's logits seed generation.
     for &id in prompt_ids.iter().take(prompt_ids.len().saturating_sub(1)) {
@@ -451,50 +538,40 @@ pub(crate) fn run_decode<D: Decoder>(
         // lines). The CPU/RSS/GPU stats block stays 10 s-gated.
         let elapsed = start_time.elapsed().as_secs_f64();
         let tps = tokens_generated as f64 / elapsed;
-        eprintln!("{}", progress_line(tokens_generated, max_tokens, tps, elapsed));
+        // Wipe a leftover expert-cache bar (`\r` with no newline) so the
+        // token line is not glued onto it.
+        eprint!("\r\x1b[K");
+        crate::status_log::status(&progress_line(
+            tokens_generated,
+            max_tokens,
+            tps,
+            elapsed,
+        ));
         if last_status.elapsed() >= Duration::from_secs(10) {
-            // Get CPU/GPU stats for this process (Linux only).
             #[cfg(target_os = "linux")]
             {
-                let pid = std::process::id();
-                if let Ok(status) = std::fs::read_to_string(format!("/proc/{}/status", pid)) {
-                    let mut vm_rss_kb = 0;
-                    let mut threads = 0;
-                    for line in status.lines() {
-                        if line.starts_with("VmRSS:") {
-                            vm_rss_kb = line
-                                .split_whitespace()
-                                .nth(1)
-                                .and_then(|s| s.parse().ok())
-                                .unwrap_or(0);
-                        } else if line.starts_with("Threads:") {
-                            threads = line
-                                .split_whitespace()
-                                .nth(1)
-                                .and_then(|s| s.parse().ok())
-                                .unwrap_or(0);
-                        }
+                let host = std::fs::read_to_string(format!("/proc/{}/status", std::process::id()))
+                    .ok()
+                    .and_then(|status| {
+                        status.lines().find_map(|line| {
+                            let rest = line.strip_prefix("VmRSS:")?;
+                            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                            Some(kb as f64 / (1024.0 * 1024.0))
+                        })
+                    });
+                let gpu = gpu_card_gib();
+                let line = match (host, gpu) {
+                    (Some(h), Some((used, total))) => {
+                        format!("host {h:.1} GiB   gpu {used:.1}/{total:.1} GiB")
                     }
-                    let vm_rss_mb = vm_rss_kb as f64 / 1024.0;
-                    eprintln!("  CPU/RSS: {:.0} MiB RAM, {} threads", vm_rss_mb, threads);
-                }
-                // Try to get GPU memory from nvidia-smi (if available).
-                if let Ok(output) = std::process::Command::new("nvidia-smi")
-                    .args(&[
-                        "--query-compute-apps=pid,used_memory",
-                        "--format=csv,noheader,nounits",
-                    ])
-                    .output()
-                {
-                    if output.status.success() {
-                        let stdout = String::from_utf8_lossy(&output.stdout);
-                        for line in stdout.lines() {
-                            if let Some(gpu_mem) = line.split(',').nth(1) {
-                                eprintln!("  GPU: {} MiB", gpu_mem.trim());
-                                break;
-                            }
-                        }
+                    (Some(h), None) => format!("host {h:.1} GiB"),
+                    (None, Some((used, total))) => {
+                        format!("gpu {used:.1}/{total:.1} GiB")
                     }
+                    (None, None) => String::new(),
+                };
+                if !line.is_empty() {
+                    crate::status_log::status(&line);
                 }
             }
 
@@ -507,6 +584,26 @@ pub(crate) fn run_decode<D: Decoder>(
         tokens: tokens_generated,
         hit_stop,
     })
+}
+
+/// Card memory from `nvidia-smi`, in GiB: `(used, total)`.
+/// This is the whole card, so it shows whether the model landed in VRAM.
+fn gpu_card_gib() -> Option<(f64, f64)> {
+    let output = std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let mut parts = text.lines().next()?.split(',');
+    let used_mib: f64 = parts.next()?.trim().parse().ok()?;
+    let total_mib: f64 = parts.next()?.trim().parse().ok()?;
+    Some((used_mib / 1024.0, total_mib / 1024.0))
 }
 
 /// Refuse a GPU run when total VRAM or total RAM is under the floor.
@@ -549,6 +646,11 @@ pub struct GpuCtx {
     pub(crate) experts: std::cell::RefCell<barellm_cuda::BarellmExpertProvider>,
     /// Resident expert slots (planner-sized, [`size_run`]) — gen logs it.
     pub(crate) vram_experts: usize,
+    /// Tokens decode will accept. The planner's `max_context_tokens` after
+    /// the requested window is applied as `Workload::context_limit`: the
+    /// model ceiling and leftover host RAM both apply, expert slot counts
+    /// do not move.
+    pub(crate) context_tokens: usize,
     /// The ONE trunk-block source for this context (todo #67, SF3): both
     /// decode closures (`gen` main + `serve` decode_request) read from this
     /// instance. Arm chosen by [`trunk_source_arm`] (planner-driven by
@@ -735,6 +837,7 @@ impl GpuCtx {
         model: &Arc<BarellmLoadedModel>,
         model_path: &Path,
         expert_cache: Option<usize>,
+        context_tokens: u64,
     ) -> std::result::Result<Self, String> {
         use barellm_core::model::budget::{measure_sequential_read_bps, read_linux_meminfo};
 
@@ -764,12 +867,17 @@ impl GpuCtx {
         // Size the run: workload derived from the loaded structs, plan from
         // budget::plan. Log the plan once — gen and serve share this
         // constructor, so both report identically.
-        let workload = crate::api::accounting::build_workload(model);
+        let mut workload = crate::api::accounting::build_workload(model);
+        // Cap the planner's displayed (and returned) window. Slot counts are
+        // chosen before this limit is applied, so a shorter context does not
+        // resize the expert tiers.
+        workload.context_limit =
+            resolve_context_tokens(context_tokens, workload.context_limit);
         let (plan_out, vram_experts, ram_tier) = size_run(&machine, &workload, expert_cache)?;
-        eprintln!("barellm gpu: {plan_out}");
-        eprintln!(
+        crate::status_log::status(&format!("barellm gpu: {plan_out}"));
+        crate::status_log::status(&format!(
             "barellm gpu: expert sizing: {vram_experts} VRAM slots, {ram_tier} RAM tier slots"
-        );
+        ));
 
         // todo #67: trunk block source arm — planner-driven by default,
         // BARELLM_TRUNK_PLACEMENT override (Task 8's A/B). Read HERE: this
@@ -784,16 +892,16 @@ impl GpuCtx {
             .filter(|v| !v.is_empty() && *v != "auto");
         let (blocks, source) = match arm {
             TrunkArm::Preload => {
-                eprintln!(
+                crate::status_log::status(&format!(
                     "barellm gpu: preloading {} trunk blocks (streaming shape — no routed experts)…",
                     model.config.trunk_layers
-                );
+                ));
                 let t0 = std::time::Instant::now();
                 let pre = crate::barellm_loader::PreloadedBlocks::preload_all(model)?;
-                eprintln!(
+                crate::status_log::status(&format!(
                     "barellm gpu: trunk preload done in {:.1}s",
                     t0.elapsed().as_secs_f64()
-                );
+                ));
                 let source = match explicit {
                     Some(k) => format!("knob '{k}' forces preload"),
                     None => format!("plan trunk={}", plan_out.trunk),
@@ -816,13 +924,13 @@ impl GpuCtx {
                 )
             }
         };
-        eprintln!(
+        crate::status_log::status(&format!(
             "barellm gpu: trunk source: {} ({source})",
             match arm {
                 TrunkArm::Preload => "preload",
                 TrunkArm::Stream => "stream",
             }
-        );
+        ));
 
         // todo #68: weight-residency policy — mirrors [`trunk_source_arm`]'s
         // derivation exactly (explicit knob value if set, else the plan's
@@ -842,7 +950,59 @@ impl GpuCtx {
                 TrunkArm::Preload => "preload",
                 TrunkArm::Stream => "disk",
             };
-            eprintln!("barellm gpu: trunk placement: {placement} — per-token upload from {from}");
+            crate::status_log::status(&format!(
+                "barellm gpu: trunk placement: {placement} — per-token upload from {from}"
+            ));
+        }
+
+        // Kernels and the resident trunk go to the GPU before the expert
+        // RAM tier. That tier is ~17 GiB of experts that stay in host RAM;
+        // loading it first left the card empty for the whole read.
+        crate::status_log::status("barellm gpu: compiling GPU kernels…");
+        let t_kern = std::time::Instant::now();
+        let mut gpu =
+            barellm_cuda::DecodeGpu::new("sm_120", 256).map_err(|e| format!("GPU initialization failed: {e}"))?;
+        crate::status_log::status(&format!(
+            "barellm gpu: GPU kernels ready in {:.1}s",
+            t_kern.elapsed().as_secs_f64()
+        ));
+        // todo #68: the residency policy the decode mirror gates on — same
+        // knob/plan derivation as the trunk-source arm above.
+        gpu.want_vram = want_vram;
+
+        // Resident trunk + top weights. Routed experts stay on the VRAM
+        // LRU: the plan's slot cap is smaller than the full table, and
+        // which experts a prompt needs is only known once it is routed.
+        if want_vram {
+            let n = model.config.trunk_layers;
+            crate::status_log::status(&format!(
+                "barellm gpu: uploading resident weights to VRAM (top + {n} trunk blocks)…"
+            ));
+            let t0 = std::time::Instant::now();
+            let mut weights = gpu.weights.borrow_mut();
+            weights.sync_model(&model.config, &model.top, true);
+            let mut resident = weights.top().is_some();
+            if resident {
+                for bid in 0..n {
+                    let blk = blocks.block(bid)?;
+                    weights.ensure_block(bid, &blk, &model.config);
+                    if weights.top().is_none() {
+                        resident = false;
+                        break;
+                    }
+                }
+            }
+            drop(weights);
+            if resident {
+                crate::status_log::status(&format!(
+                    "barellm gpu: resident weights in VRAM in {:.1}s",
+                    t0.elapsed().as_secs_f64()
+                ));
+            } else {
+                crate::status_log::status(
+                    "barellm gpu: resident upload fell back to per-token uploads",
+                );
+            }
         }
 
         // Open file for expert provider (needs direct file access). The
@@ -862,7 +1022,9 @@ impl GpuCtx {
         // decode-phase discipline — gen's post-construction expert
         // snapshot excludes them from the decode delta).
         let tier = if ram_tier > 0 {
-            eprintln!("barellm gpu: loading expert RAM tier ({ram_tier} slots)…");
+            crate::status_log::status(&format!(
+                "barellm gpu: loading expert RAM tier ({ram_tier} slots)…"
+            ));
             let t0 = std::time::Instant::now();
             let t = barellm_cuda::RamExpertTier::load(
                 &mut expert_file,
@@ -872,14 +1034,14 @@ impl GpuCtx {
                 ram_tier,
             )
             .map_err(|e| format!("expert RAM tier load failed: {e}"))?;
-            eprintln!(
+            crate::status_log::status(&format!(
                 "barellm gpu: expert RAM tier loaded: {:.1} GiB in {:.1}s",
                 t.bytes_read() as f64 / (1u64 << 30) as f64,
                 t0.elapsed().as_secs_f64()
-            );
+            ));
             Some(t)
         } else {
-            eprintln!("barellm gpu: expert RAM tier disabled (plan sized 0 slots)");
+            crate::status_log::status("barellm gpu: expert RAM tier disabled (plan sized 0 slots)");
             None
         };
 
@@ -891,18 +1053,15 @@ impl GpuCtx {
             expert_ffn,
             tier,
         );
-
-        // Initialize GPU kernels. RTX 5080 has compute capability 12.0 (sm_120).
-        let mut gpu =
-            barellm_cuda::DecodeGpu::new("sm_120", 256).map_err(|e| format!("GPU initialization failed: {e}"))?;
-        // todo #68: the residency policy the decode mirror gates on — same
-        // knob/plan derivation as the trunk-source arm above.
-        gpu.want_vram = want_vram;
+        crate::status_log::status(&format!(
+            "barellm gpu: expert VRAM cache fills when a request routes experts ({vram_experts} slots)"
+        ));
 
         Ok(Self {
             gpu,
             experts: std::cell::RefCell::new(experts),
             vram_experts,
+            context_tokens: plan_out.max_context_tokens as usize,
             blocks,
         })
     }
@@ -925,6 +1084,12 @@ pub struct Engine {
     pub model: Arc<BarellmLoadedModel>,
     /// The Qwen4 BPE vocab (encode prompt -> ids, decode ids -> text).
     pub vocab: Arc<Vocab>,
+    /// Context window in tokens. Decode refuses a longer prompt and stops
+    /// generation at this length. On the GPU path this is the memory plan's
+    /// `max_context_tokens` (requested window, model ceiling, and leftover
+    /// host RAM). On the CPU path it is the requested window capped by the
+    /// model's `context_length`.
+    pub context_tokens: usize,
     #[cfg(feature = "gpu")]
     pub gpu: Option<GpuCtx>,
 }
@@ -935,11 +1100,13 @@ impl Engine {
         model_id: String,
         model: BarellmLoadedModel,
         vocab: Vocab,
+        context_tokens: usize,
     ) -> Self {
         Self {
             model_id,
             model: Arc::new(model),
             vocab: Arc::new(vocab),
+            context_tokens,
             #[cfg(feature = "gpu")]
             gpu: None,
         }
@@ -957,12 +1124,19 @@ impl Engine {
         vocab: Vocab,
         model_path: &Path,
         expert_cache: Option<usize>,
+        context_tokens: u64,
     ) -> Self {
         // Engine FIRST (it owns the model behind an Arc), then the GPU
         // context reads the trunk source from THAT Arc (todo #67 SF3: the
         // disk arm owns a model handle — no borrow of a value being moved).
-        let mut engine = Self::new_barellm(model_id, model, vocab);
-        engine.gpu = Self::gpu_context(&engine.model, model_path, expert_cache);
+        let mut engine = Self::new_barellm(model_id, model, vocab, context_tokens as usize);
+        engine.gpu = Self::gpu_context(&engine.model, model_path, expert_cache, context_tokens);
+        // The plan can fit fewer KV tokens than the flag asked for. Decode
+        // follows that number so the window on the log line is the window
+        // generation stops at.
+        if let Some(ctx) = engine.gpu.as_ref() {
+            engine.context_tokens = ctx.context_tokens;
+        }
         engine
     }
 
@@ -973,28 +1147,35 @@ impl Engine {
         model: &Arc<BarellmLoadedModel>,
         model_path: &Path,
         expert_cache: Option<usize>,
+        context_tokens: u64,
     ) -> Option<GpuCtx> {
         match barellm_cuda::Cuda::init() {
             Ok(_) => {}
             Err(e) => {
-                eprintln!("barellm serve: GPU unavailable ({e}), falling back to CPU");
+                crate::status_log::status(&format!(
+                    "barellm serve: GPU unavailable ({e}), falling back to CPU"
+                ));
                 return None;
             }
         }
         if let Err(e) = check_gpu_floor() {
-            eprintln!("barellm serve: GPU floor check failed ({e}), falling back to CPU");
+            crate::status_log::status(&format!(
+                "barellm serve: GPU floor check failed ({e}), falling back to CPU"
+            ));
             return None;
         }
-        match GpuCtx::new(model, model_path, expert_cache) {
+        match GpuCtx::new(model, model_path, expert_cache, context_tokens) {
             Ok(ctx) => {
-                eprintln!(
-                    "barellm serve: GPU decode enabled ({} resident expert slots)",
+                crate::status_log::status(&format!(
+                    "barellm serve: GPU decode enabled ({} VRAM expert slots)",
                     ctx.vram_experts
-                );
+                ));
                 Some(ctx)
             }
             Err(e) => {
-                eprintln!("barellm serve: GPU init failed ({e}), falling back to CPU");
+                crate::status_log::status(&format!(
+                    "barellm serve: GPU init failed ({e}), falling back to CPU"
+                ));
                 None
             }
         }
@@ -1009,9 +1190,10 @@ impl Engine {
         vocab: Vocab,
         _model_path: &Path,
         _expert_cache: Option<usize>,
+        context_tokens: u64,
     ) -> Self {
         let _ = (_model_path, _expert_cache);
-        Self::new_barellm(model_id, model, vocab)
+        Self::new_barellm(model_id, model, vocab, context_tokens as usize)
     }
 
     /// Render + tokenize a request's messages. `ApiError::Config` on
@@ -1034,6 +1216,9 @@ impl Engine {
             return Err(ApiError::Config(
                 "prompt tokenized to zero tokens".to_string(),
             ));
+        }
+        if let Err(e) = generation_room(prompt_ids.len(), 0, self.context_tokens) {
+            return Err(ApiError::Config(e));
         }
         Ok(prompt_ids)
     }
@@ -1110,6 +1295,7 @@ impl Engine {
                 &self.vocab,
                 &mut state,
                 req.max_tokens,
+                self.context_tokens,
                 req.temperature,
                 req.seed,
                 &req.stop,
@@ -1156,6 +1342,7 @@ impl Engine {
             &self.vocab,
             &mut state,
             req.max_tokens,
+            self.context_tokens,
             req.temperature,
             req.seed,
             &req.stop,
@@ -1220,7 +1407,12 @@ impl Engine {
         let (reasoning, content) = split_thinking(&outcome.text);
         let (text, tool_calls) = parse_tool_calls(&content);
         let n_calls = tool_calls.len();
-        let at_max = outcome.tokens >= req.max_tokens;
+        // Hitting either the request's max_tokens or the context window is
+        // `length`. A prompt that fills the window yields cap 0 and zero
+        // sampled tokens, which is still the length stop.
+        let cap = generation_room(prompt_ids.len(), req.max_tokens, self.context_tokens)
+            .unwrap_or(0);
+        let at_max = outcome.tokens >= cap;
         ApiResponse {
             prompt_tokens: prompt_ids.len(),
             completion_tokens: outcome.tokens,
@@ -1325,8 +1517,14 @@ mod tests {
     fn engine_constructs_cpu() {
         let model = crate::barellm_loader::test_support::synthetic_engine_model();
         let vocab = crate::barellm_loader::test_support::synthetic_engine_vocab();
-        let engine = Engine::new_barellm("test-model".to_string(), model, vocab);
+        let engine = Engine::new_barellm(
+            "test-model".to_string(),
+            model,
+            vocab,
+            DEFAULT_CONTEXT_TOKENS as usize,
+        );
         assert_eq!(engine.model_id, "test-model");
+        assert_eq!(engine.context_tokens, DEFAULT_CONTEXT_TOKENS as usize);
         #[cfg(feature = "gpu")]
         assert!(
             engine.gpu.is_none(),
@@ -1345,12 +1543,55 @@ mod tests {
         assert_eq!(FinishReason::Length.as_str(), "length");
     }
 
+    #[test]
+    fn context_window_resolves_to_65k_unless_overridden() {
+        assert_eq!(DEFAULT_CONTEXT_TOKENS, 65_536);
+        // Omitted flag (0) and an explicit 65,536 both land on the standard.
+        assert_eq!(resolve_context_tokens(0, 1_048_576), 65_536);
+        assert_eq!(resolve_context_tokens(65_536, 1_048_576), 65_536);
+        // A shorter model ceiling wins. A longer request is cut to the model.
+        assert_eq!(resolve_context_tokens(65_536, 4_096), 4_096);
+        assert_eq!(resolve_context_tokens(2_000_000, 1_048_576), 1_048_576);
+        // No trained length: keep the request (or the default).
+        assert_eq!(resolve_context_tokens(100, 0), 100);
+        assert_eq!(resolve_context_tokens(0, 0), 65_536);
+    }
+
+    #[test]
+    fn context_window_limits_generation_room() {
+        assert_eq!(generation_room(10, 32, 65_536), Ok(32));
+        assert_eq!(generation_room(100, 50, 120), Ok(20));
+        // Prompt fills the window: generate nothing, do not error.
+        assert_eq!(generation_room(120, 50, 120), Ok(0));
+        assert!(generation_room(121, 50, 120).is_err());
+    }
+
+    #[test]
+    fn context_window_line_explains_clamps() {
+        assert_eq!(
+            format_context_window(65_536, 65_536, 1_048_576),
+            "context window 65536 tokens"
+        );
+        assert_eq!(
+            format_context_window(1_048_576, 2_000_000, 1_048_576),
+            "context window 1048576 tokens (requested 2000000, model limit 1048576)"
+        );
+        assert_eq!(
+            format_context_window(50_000, 65_536, 1_048_576),
+            "context window 50000 tokens (memory fits 50000)"
+        );
+        assert_eq!(
+            format_context_window(50_000, 2_000_000, 1_048_576),
+            "context window 50000 tokens (requested 2000000, model limit 1048576; memory fits 50000)"
+        );
+    }
+
     // -- size_run (todo #66): planner-driven GPU sizing ----------------------
     //
     // PURE: synthetic MachineSample/Workload, default build — no CUDA, no
     // files, no model. The dev-box-like workload pins the verified Qwen4-35B
     // numbers from budget.rs's test helpers (qwen_cfg + top_stub(2,2048,16,16)
-    // goldens): trunk 7,216,124,416 / resident-vram 6,621,773,952 /
+    // goldens): trunk 7,216,124,416 / resident-vram 7,125,418,112 /
     // kv 47,400 per token. The stub top makes the host charge negligible,
     // which only makes the M10 fit-guard EASIER to pass — the real top
     // (~4 GB eager) still fits the 44 GiB dev box (task-3 report arithmetic).
@@ -1382,7 +1623,7 @@ mod tests {
         Workload {
             trunk_bytes: 7_216_124_416,
             top_host_bytes: 65_664, // 4 × stub-top buffers (negligible)
-            trunk_vram_bytes: 6_621_773_952,
+            trunk_vram_bytes: 7_125_418_112,
             ngram_bytes: 40_960_917_504, // PLE BF16 table — fits nowhere
             expert_bytes: 12_582_912,    // expert_f32_bytes(512, 2048)
             ram_expert_bytes: 1_769_472, // NVFP4 per expert
@@ -1459,6 +1700,32 @@ mod tests {
     }
 
     #[test]
+    fn context_window_does_not_resize_expert_slots() {
+        // The context cap is applied after expert slots are chosen. A 65,536
+        // window on the dev-box workload must leave the slot counts alone
+        // and show up only as max_context_tokens.
+        let machine = dev_machine(dev_free_vram(), NVME_SLOW_BPS);
+        let open = dev_workload();
+        let mut capped = open;
+        capped.context_limit = DEFAULT_CONTEXT_TOKENS;
+        let (open_plan, open_vram, open_ram) =
+            size_run(&machine, &open, None).expect("floor passes");
+        let (capped_plan, capped_vram, capped_ram) =
+            size_run(&machine, &capped, None).expect("floor passes");
+        assert!(
+            open_plan.max_context_tokens > DEFAULT_CONTEXT_TOKENS,
+            "dev-box leftover should exceed 65k, got {}",
+            open_plan.max_context_tokens
+        );
+        assert_eq!(capped_plan.max_context_tokens, DEFAULT_CONTEXT_TOKENS);
+        assert_eq!(capped_vram, open_vram);
+        assert_eq!(capped_ram, open_ram);
+        assert_eq!(capped_plan.vram_expert_slots, open_plan.vram_expert_slots);
+        assert_eq!(capped_plan.ram_expert_slots, open_plan.ram_expert_slots);
+        assert_eq!(capped_plan.trunk, open_plan.trunk);
+    }
+
+    #[test]
     fn size_run_expert_cache_override_replaces_only_vram_slots() {
         // `--expert-cache N` semantics preserved: the override replaces the
         // VRAM slot count only; the RAM tier is untouched.
@@ -1488,16 +1755,26 @@ mod tests {
     }
 
     #[test]
+    fn sync_account_line_stays_off_the_progress_parser() {
+        let line = sync_account_line(1646, 796, 310_000_000, 4096);
+        assert_eq!(
+            line,
+            "[sync] launches=1646 syncs=796 sync_wait=0.310s h2d_bytes=4096"
+        );
+        assert!(!line.contains("[progress]"), "{line}");
+    }
+
+    #[test]
     fn progress_line_format_matches_harness_parser() {
         // `[progress] X/Y tokens (R tok/s, T s elapsed)` — T at millisecond
         // precision (per-token delta parsing at GPU speeds needs it).
         assert_eq!(
             progress_line(5, 64, 0.5, 10.0),
-            "[progress] 5/64 tokens (0.5 tok/s, 10.000s elapsed)"
+            "[progress] 5/64 tokens (0.50 tok/s, 10.000s elapsed)"
         );
         assert_eq!(
-            progress_line(1, 256, 12.345, 0.081),
-            "[progress] 1/256 tokens (12.345 tok/s, 0.081s elapsed)"
+            progress_line(1, 256, 12.3, 0.081),
+            "[progress] 1/256 tokens (12.30 tok/s, 0.081s elapsed)"
         );
     }
 

@@ -538,7 +538,8 @@ pub fn estimate_trunk_bytes(
 /// now delegates here. Mirrors the per-tensor shapes the `ResidentTop` /
 /// `ResidentBlock` uploads assert. Top counts as the GPU-consumed part only
 /// (logits output + head-mix up/down): `token_embd` never reaches the device
-/// and the norm gammas stay host-side.
+/// and the norm gammas stay host-side. The shared-expert gate/up/down and
+/// its score vector are resident too (one upload per block, not per token).
 pub fn resident_vram_bytes(cfg: &ModelConfig, top: &TopWeights) -> u64 {
     let dim = cfg.n_embd;
     let hc_dim = cfg.hc_dim();
@@ -549,8 +550,10 @@ pub fn resident_vram_bytes(cfg: &ModelConfig, top: &TopWeights) -> u64 {
     bytes += top.output.len() * 4;
     bytes += top.out_hc_up.len() * 4;
     bytes += top.out_hc_down.len() * 4;
-    // Per block: both hc mixes (up ×2, down_inject ×2) + router.
-    let common = (hc_dim * lr * 2 + (lr + hc) * hc_dim * 2 + cfg.n_experts * dim) * 4;
+    // Per block: both hc mixes (up ×2, down_inject ×2) + router + shared
+    // expert (gate, up, down, score).
+    let shared = (cfg.n_ff_shared * dim * 3 + dim) * 4;
+    let common = (hc_dim * lr * 2 + (lr + hc) * hc_dim * 2 + cfg.n_experts * dim) * 4 + shared;
     // GDN extras: qkv+z gate, beta+alpha, output projection.
     let gdn = ((GDN_CONV_DIM + GDN_VALUE_DIM) * dim
         + 2 * cfg.ssm_dt_rank * dim
@@ -1196,7 +1199,9 @@ Buffers:          100000 kB\n";
     fn resident_vram_bytes_matches_weights_arithmetic() {
         let cfg = qwen_cfg();
         let top = top_stub(2, 2048, 16, 16);
-        assert_eq!(resident_vram_bytes(&cfg, &top), 6_621_773_952);
+        // Blocks 7,125,401,600 (the pre-shared-expert 6,621,757,440 plus
+        // 40 × 12,591,104 of shared gate/up/down/score) + stub top 16,512.
+        assert_eq!(resident_vram_bytes(&cfg, &top), 7_125_418_112);
     }
 
     fn qwen_cfg() -> ModelConfig {

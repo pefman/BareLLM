@@ -354,8 +354,13 @@ pub struct LaunchStats {
     pub launches: u64,
     /// Blocking D2H syncs (`ExecCtx::d2h_sync` — the per-op host waits).
     pub syncs: u64,
+    /// Nanoseconds spent inside those blocking D2H copies. Zero unless
+    /// counting is enabled. This is the host wait, including the stream drain.
+    pub sync_ns: u64,
     /// Asynchronous H2D staging copies enqueued (`h2d_async`/`h2d_async_at`).
     pub h2d_copies: u64,
+    /// Bytes those H2D copies enqueue. Zero unless counting is enabled.
+    pub h2d_bytes: u64,
 }
 
 impl LaunchStats {
@@ -374,6 +379,15 @@ thread_local! {
 /// Start counting on this thread, zeroed. Idempotent (re-enabling resets).
 pub fn launch_stats_enable() {
     LAUNCH_STATS.with(|s| *s.borrow_mut() = Some(LaunchStats::default()));
+}
+
+/// Stop counting on this thread.
+pub fn launch_stats_disable() {
+    LAUNCH_STATS.with(|s| *s.borrow_mut() = None);
+}
+
+fn launch_stats_active() -> bool {
+    LAUNCH_STATS.with(|s| s.borrow().is_some())
 }
 
 /// Zero the counters on this thread (no-op when disabled).
@@ -408,9 +422,17 @@ pub(crate) fn record_sync() {
     with_stats(|st| st.syncs += 1);
 }
 
+/// Add time spent blocked in a D2H sync. Only called when counting is on.
+pub(crate) fn record_sync_wait(ns: u64) {
+    with_stats(|st| st.sync_ns = st.sync_ns.saturating_add(ns));
+}
+
 /// Record one enqueued H2D staging copy (called from the `h2d_async*` pair).
-pub(crate) fn record_h2d_copy() {
-    with_stats(|st| st.h2d_copies += 1);
+pub(crate) fn record_h2d_copy(bytes: u64) {
+    with_stats(|st| {
+        st.h2d_copies += 1;
+        st.h2d_bytes = st.h2d_bytes.saturating_add(bytes);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -696,7 +718,7 @@ impl ExecCtx {
     pub fn h2d_async(&self, dst: &Scratch, pinned: &Pinned) -> Result<(), CudaError> {
         let bytes = pinned.len();
         assert!(bytes <= dst.cap(), "h2d_async: staging len exceeds scratch cap");
-        record_h2d_copy();
+        record_h2d_copy(bytes as u64);
         check(
             unsafe {
                 cudaMemcpyAsync(
@@ -741,7 +763,7 @@ impl ExecCtx {
             buf.len()
         );
         let byte_off = elem_off * std::mem::size_of::<f32>();
-        record_h2d_copy();
+        record_h2d_copy(bytes as u64);
         check(
             unsafe {
                 cudaMemcpyAsync(
@@ -767,8 +789,11 @@ impl ExecCtx {
     pub fn d2h_sync<T>(&self, src: &Scratch, host: &mut [T]) -> Result<(), CudaError> {
         let bytes = host.len() * std::mem::size_of::<T>();
         assert!(bytes <= src.cap(), "d2h_sync: host slice exceeds scratch cap");
+        // Time only while the counter is on. The disabled path stays one
+        // thread-local read inside `record_sync`.
+        let t0 = launch_stats_active().then(std::time::Instant::now);
         record_sync();
-        check(
+        let result = check(
             unsafe {
                 cudaMemcpy(
                     host.as_mut_ptr() as *mut _,
@@ -778,13 +803,88 @@ impl ExecCtx {
                 )
             },
             "cudaMemcpy D2H",
+        );
+        if let Some(t0) = t0 {
+            record_sync_wait(t0.elapsed().as_nanos() as u64);
+        }
+        result
+    }
+
+    /// Asynchronous H2D into a raw device pointer (a persistent [`DeviceBuf`],
+    /// not an arena slot). Same stream order as [`h2d_async`]. `dst_cap` is
+    /// the destination's size in bytes. The pinned buffer must stay alive
+    /// until a later D2H has drained the stream.
+    pub fn h2d_async_ptr(
+        &self,
+        dst: CUdeviceptr,
+        dst_cap: usize,
+        pinned: &Pinned,
+    ) -> Result<(), CudaError> {
+        let bytes = pinned.len();
+        assert!(bytes <= dst_cap, "h2d_async_ptr: staging len exceeds destination");
+        record_h2d_copy(bytes as u64);
+        check(
+            unsafe {
+                cudaMemcpyAsync(
+                    dst as *mut _,
+                    pinned.ptr() as *const _,
+                    bytes,
+                    MEMCPY_HOST_TO_DEVICE,
+                    self.stream.handle(),
+                )
+            },
+            "cudaMemcpyAsync H2D ptr",
         )
+    }
+
+    /// Synchronous D2H from a raw device pointer. Same NULL-stream drain and
+    /// the same launch-stat accounting as [`d2h_sync`].
+    pub fn d2h_sync_ptr<T>(
+        &self,
+        src: CUdeviceptr,
+        src_cap: usize,
+        host: &mut [T],
+    ) -> Result<(), CudaError> {
+        let bytes = host.len() * std::mem::size_of::<T>();
+        assert!(bytes <= src_cap, "d2h_sync_ptr: host slice exceeds source");
+        let t0 = launch_stats_active().then(std::time::Instant::now);
+        record_sync();
+        let result = check(
+            unsafe {
+                cudaMemcpy(
+                    host.as_mut_ptr() as *mut _,
+                    src as *const _,
+                    bytes,
+                    MEMCPY_DEVICE_TO_HOST,
+                )
+            },
+            "cudaMemcpy D2H ptr",
+        );
+        if let Some(t0) = t0 {
+            record_sync_wait(t0.elapsed().as_nanos() as u64);
+        }
+        result
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_stats_record_sync_wait_and_h2d_bytes() {
+        launch_stats_enable();
+        record_h2d_copy(128);
+        record_sync();
+        record_sync_wait(2_000_000);
+        let stats = launch_stats_snapshot();
+        launch_stats_disable();
+        assert_eq!(stats.h2d_copies, 1);
+        assert_eq!(stats.h2d_bytes, 128);
+        assert_eq!(stats.syncs, 1);
+        assert_eq!(stats.sync_ns, 2_000_000);
+        assert_eq!(stats.launches, 0);
+    }
 
     /// Regression (GPU host-RAM balloon, todo #54): a `PinnedPool` slot
     /// lent out for a SMALLER request must come back with its TRUE

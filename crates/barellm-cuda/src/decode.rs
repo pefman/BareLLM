@@ -18,17 +18,22 @@
 // - crates/barellm-core/src/model/graph.rs (decode_token, gdn_block, qsa_block)
 // - qwen4exp.cpp:452–584, 676–720, 814–946, 1013–1090 (block + graph)
 
-use crate::composites::{HcMixKernels, HcMlpGpu, WeightSrc, gpu_hc_combine, gpu_hc_mix};
-use crate::device::ExecCtx;
+use crate::composites::{
+    HcMixKernels, HcMlpGpu, HcWorkspace, StreamHold, WeightSrc, gpu_hc_combine_dev, gpu_hc_mix_dev,
+    stage_f32,
+};
+use crate::device::{DeviceBuf, ExecCtx};
 use crate::kernels::{
     AttnKv, Kernel, MatvecOp, gpu_attention_gate_group, gpu_gdn_l2_pair, gpu_gdn_pre_group,
-    gpu_gdn_tail_group, gpu_matvec_f32, gpu_matvec_f32_dev, gpu_matvec_group, gpu_qsa_norm_group,
-    gpu_silu,
+    gpu_gdn_tail_group, gpu_matvec_f32, gpu_matvec_f32_dev, gpu_matvec_group_xdev,
+    gpu_qsa_norm_group, gpu_silu,
 };
 use crate::kv::{KvAppend, KvCacheManager};
 use crate::moe_forward::{
-    Expert, MoeKernels, moe_forward_gpu, moe_forward_gpu_dev, shared_expert_ffn_gpu,
+    Expert, MoeKernels, launch_matvec, moe_forward_gpu, moe_forward_gpu_dev, shared_expert_ffn_gpu,
+    shared_expert_ffn_gpu_dev,
 };
+use crate::sys::CUdeviceptr;
 use crate::weights::{ResidencyState, ResolvedMat, ResidentBlockRefs};
 use barellm_core::model::graph::{DecodeState, GdnLayerState, GraphError};
 use barellm_core::model::loader::{BlockWeights, ModelConfig, PleConfig, PleRowSource, TopWeights};
@@ -128,6 +133,103 @@ pub trait ExpertProvider {
     }
 }
 
+/// Persistent device activations for one decode token. Sized from the model
+/// on the first token and reused. These are `DeviceBuf`s, not scratch-arena
+/// slots: a kernel queued on the exec stream may still be reading them when
+/// the host moves on to the next block.
+struct DevActs {
+    /// Residual `[dim, hc]` (nt = 1).
+    res: DeviceBuf<f32>,
+    /// Attention or FFN block output, uploaded for `hc_combine`.
+    block: DeviceBuf<f32>,
+    xn: DeviceBuf<f32>,
+    li: DeviceBuf<f32>,
+    lo2: DeviceBuf<f32>,
+    gate: DeviceBuf<f32>,
+    gate_sig: DeviceBuf<f32>,
+    gated: DeviceBuf<f32>,
+    mixed: DeviceBuf<f32>,
+    inject: DeviceBuf<f32>,
+    /// `sigmoid(inject)` for `hc_combine`.
+    sig: DeviceBuf<f32>,
+    /// Router logits, `[n_experts]`.
+    router_y: DeviceBuf<f32>,
+    /// Output logits, `[vocab]`.
+    logits_y: DeviceBuf<f32>,
+}
+
+/// Copied device pointers. The `DeviceBuf`s stay inside [`DecodeGpu::acts`].
+struct ActView {
+    res: CUdeviceptr,
+    res_bytes: usize,
+    mixed_bytes: usize,
+    block: CUdeviceptr,
+    block_bytes: usize,
+    sig: CUdeviceptr,
+    router_y: CUdeviceptr,
+    router_bytes: usize,
+    logits_y: CUdeviceptr,
+    logits_bytes: usize,
+    ws: HcWorkspace,
+}
+
+impl DevActs {
+    fn alloc(cfg: &ModelConfig, vocab: usize) -> Result<Self> {
+        let dim = cfg.n_embd;
+        let hc = cfg.hc_count;
+        let hc_dim = cfg.hc_dim();
+        let lr = cfg.hc_lowrank;
+        Ok(Self {
+            res: DeviceBuf::new(hc_dim)?,
+            block: DeviceBuf::new(dim)?,
+            xn: DeviceBuf::new(hc_dim)?,
+            li: DeviceBuf::new(lr + hc)?,
+            lo2: DeviceBuf::new(lr)?,
+            gate: DeviceBuf::new(hc_dim)?,
+            gate_sig: DeviceBuf::new(hc_dim)?,
+            gated: DeviceBuf::new(hc_dim)?,
+            mixed: DeviceBuf::new(dim)?,
+            inject: DeviceBuf::new(hc)?,
+            sig: DeviceBuf::new(hc)?,
+            router_y: DeviceBuf::new(cfg.n_experts)?,
+            logits_y: DeviceBuf::new(vocab)?,
+        })
+    }
+
+    fn fits(&self, cfg: &ModelConfig, vocab: usize) -> bool {
+        self.res.len() == cfg.hc_dim()
+            && self.mixed.len() == cfg.n_embd
+            && self.router_y.len() == cfg.n_experts
+            && self.logits_y.len() == vocab
+    }
+
+    fn view(&self) -> ActView {
+        let bytes = |n: usize| n * std::mem::size_of::<f32>();
+        ActView {
+            res: self.res.as_ptr(),
+            res_bytes: bytes(self.res.len()),
+            mixed_bytes: bytes(self.mixed.len()),
+            block: self.block.as_ptr(),
+            block_bytes: bytes(self.block.len()),
+            sig: self.sig.as_ptr(),
+            router_y: self.router_y.as_ptr(),
+            router_bytes: bytes(self.router_y.len()),
+            logits_y: self.logits_y.as_ptr(),
+            logits_bytes: bytes(self.logits_y.len()),
+            ws: HcWorkspace {
+                xn: self.xn.as_ptr(),
+                li: self.li.as_ptr(),
+                lo2: self.lo2.as_ptr(),
+                gate: self.gate.as_ptr(),
+                gate_sig: self.gate_sig.as_ptr(),
+                gated: self.gated.as_ptr(),
+                mixed: self.mixed.as_ptr(),
+                inject: self.inject.as_ptr(),
+            },
+        }
+    }
+}
+
 /// Resident GPU kernel set for the decode mirror. Build once, reuse per token.
 pub struct DecodeGpu {
     pub attn_sel: Kernel,
@@ -179,6 +281,8 @@ pub struct DecodeGpu {
     /// the manager degrades to the host-cache path on any VRAM problem
     /// (degrade-never-break — see `crate::kv`).
     pub kv: RefCell<KvCacheManager>,
+    /// Device residual and hc_mix workspace. `None` until the first token.
+    acts: RefCell<Option<DevActs>>,
 }
 
 impl DecodeGpu {
@@ -211,7 +315,9 @@ impl DecodeGpu {
             hc_mix: HcMixKernels::new(arch, block_dim)?,
             block_dim,
             // Residency initializes lazily on the first decode token
-            // (`decode_token_gpu` → `ResidencyState::sync_model`).
+            // (`decode_token_gpu` → `ResidencyState::sync_model`), unless
+            // the caller already uploaded the set (serve/gen do that when
+            // `want_vram` is set, so the first request is not the upload).
             weights: RefCell::new(ResidencyState::Idle),
             // todo #68: the caller sets the residency policy from the
             // planner/knob derivation; default streaming.
@@ -219,6 +325,7 @@ impl DecodeGpu {
             // KV cache initializes lazily on the first QSA append
             // (`qsa_block_gpu` → `KvCacheManager::sync`).
             kv: RefCell::new(KvCacheManager::new()),
+            acts: RefCell::new(None),
             // Exec stream + scratch/pinned pools (todo #33). Stream creation
             // needs the CUDA context, which the caller establishes before
             // building DecodeGpu (CLI: `Cuda::init()` first).
@@ -265,6 +372,46 @@ fn matvec_w(
     out.map_err(DecodeError::from)
 }
 
+/// Device activations for this model. The `RefCell` borrow ends before the
+/// caller uses the copied pointers, so the trunk loop can borrow `weights`.
+fn act_view(gpu: &DecodeGpu, cfg: &ModelConfig, vocab: usize) -> Result<ActView> {
+    let mut slot = gpu.acts.borrow_mut();
+    if slot.as_ref().map(|a| a.fits(cfg, vocab)) != Some(true) {
+        *slot = Some(DevActs::alloc(cfg, vocab)?);
+    }
+    Ok(slot.as_ref().expect("acts just allocated").view())
+}
+
+/// Queue an H2D into a persistent device buffer. `hold` keeps the pinned
+/// source alive until the next counted D2H.
+fn h2d_into(
+    ctx: &ExecCtx,
+    dst: CUdeviceptr,
+    dst_bytes: usize,
+    host: &[f32],
+    hold: &mut StreamHold,
+) -> Result<()> {
+    let nb = host.len() * std::mem::size_of::<f32>();
+    let mut s = ctx.stage(nb)?;
+    s.fill(host);
+    ctx.h2d_async_ptr(dst, dst_bytes, &s)?;
+    hold.pinned.push(s);
+    Ok(())
+}
+
+/// Device pointer for a weight. A host slice is staged into `hold`.
+fn weight_ptr_held(ctx: &ExecCtx, w: WeightSrc<'_>, hold: &mut StreamHold) -> Result<CUdeviceptr> {
+    match w {
+        WeightSrc::Dev { ptr, .. } => Ok(ptr),
+        WeightSrc::Host(h) => Ok(stage_f32(ctx, h, hold)?),
+    }
+}
+
+/// Give `hold`'s slots back. The stream must already be drained.
+fn release_hold(hold: &mut StreamHold, ctx: &ExecCtx) {
+    std::mem::replace(hold, StreamHold::new()).release(ctx);
+}
+
 /// GPU mirror of `decode_token`. Returns the output logits `[vocab_size]`.
 ///
 /// Mirrors `barellm_core::model::graph::decode_token` op-for-op. The trunk
@@ -289,6 +436,10 @@ where
     EP: ExpertProvider,
 {
     let t = state.position;
+    let debug = std::env::var_os("BARELLM_DEBUG").is_some();
+    if debug {
+        debug_emit(&format!("[TIMING] token position {t} starting"));
+    }
     let dim = cfg.n_embd;
     let hc = cfg.hc_count;
     let nt = 1;
@@ -305,29 +456,37 @@ where
     let want_vram = gpu.want_vram;
     gpu.weights.borrow_mut().sync_model(cfg, top, want_vram);
 
-    // Token embedding.
+    // Token embedding. The table stays on the host. One async copy puts the
+    // hc-stacked residual on the device for the rest of the token. The first
+    // block's GDN/QSA download drains that copy.
     let emb_start = token as usize * dim;
     let emb = &top.token_embd[emb_start..emb_start + dim];
-
-    // res_hc: hc identical copies of the embedding. Layout [dim][hc][nt].
     let mut res_hc = vec![0.0; dim * hc * nt];
     for d in 0..dim {
         for s in 0..hc {
             res_hc[(d * hc + s) * nt] = emb[d];
         }
     }
+    let act = act_view(gpu, cfg, top.vocab_size)?;
+    let mut hold = StreamHold::new();
+    h2d_into(&gpu.exec, act.res, act.res_bytes, &res_hc, &mut hold)?;
 
     let mrope_pos = [t as i32; 3];
     let mut lin_idx = 0;
     let mut fa_idx = 0;
 
     for bid in 0..cfg.trunk_layers {
+        if debug {
+            debug_emit(&format!("[TIMING] block {bid} starting"));
+        }
         let block_start = std::time::Instant::now();
         let blk = load_block(bid)?;
         let load_elapsed = block_start.elapsed();
-        let debug = std::env::var("BARELLM_DEBUG").is_ok();
         if debug {
-            eprintln!("[TIMING] block {bid} load: {:.3}s", load_elapsed.as_secs_f64());
+            debug_emit(&format!(
+                "[TIMING] block {bid} load: {:.3}s",
+                load_elapsed.as_secs_f64()
+            ));
         }
 
         // ---- PLE hook (block 1 only) ----
@@ -350,8 +509,12 @@ where
             ple_rows.gather(&rows_usize, &mut emb_ple);
 
             // PLE forward stays on the CPU reference: it is dominated by scalar
-            // hash/norm work, runs on block 1 only, and is negligible against
-            // the 39 other layers. Kept identical to the graph for parity.
+            // hash/norm work, runs on one block, and is negligible against the
+            // rest of the trunk. The residual comes down for that call and
+            // goes straight back. The download also drains the previous
+            // block's combine.
+            gpu.exec.d2h_sync_ptr(act.res, act.res_bytes, &mut res_hc)?;
+            release_hold(&mut hold, &gpu.exec);
             let ple_weights = barellm_core::ops::ple::PleWeights {
                 w_key: blk.ple_key.as_ref().unwrap(),
                 w_value: blk.ple_value.as_ref().unwrap(),
@@ -372,6 +535,7 @@ where
                 cfg.rms_eps,
                 &mut state.ple_conv_states[ple_slot],
             );
+            h2d_into(&gpu.exec, act.res, act.res_bytes, &res_hc, &mut hold)?;
             state.roll_ple_window(token);
         }
 
@@ -383,9 +547,11 @@ where
         let bw = gpu.weights.borrow_mut().ensure_block(bid, &blk, cfg);
 
         // ---- Attention mix (hc_mix) ----
-        let attn_mix = gpu_hc_mix(
+        // Stays on the device. GDN/QSA read `mixed` in place; their own
+        // download is the sync that drains this mix.
+        let (attn_inject, mix_hold) = gpu_hc_mix_dev(
             &gpu.hc_mix,
-            &res_hc,
+            act.res,
             &HcMlpGpu {
                 w_norm: &blk.hc_attn_norm,
                 w_up: weight_src(&blk.hc_attn_up, bw.map(|b| b.hc_attn_up)),
@@ -400,15 +566,16 @@ where
             hc,
             nt,
             cfg.rms_eps,
+            &act.ws,
             &gpu.exec,
         )?;
+        hold.append(mix_hold);
 
-        let cur = attn_mix.mixed.clone();
         let mut block_out = vec![0.0; dim];
 
         if cfg.layer_is_linear(bid) {
             gdn_block_gpu(
-                gpu, cfg, &blk, bw, &cur, t, &mut block_out, &mut state.gdn[lin_idx], bd,
+                gpu, cfg, &blk, bw, act.ws.mixed, t, &mut block_out, &mut state.gdn[lin_idx], bd,
             )?;
             lin_idx += 1;
         } else if cfg.layer_is_full_attention(bid) {
@@ -416,7 +583,7 @@ where
             // KV manager's degrade recovery downloads device history into
             // every layer's host caches, so it needs all of them.
             qsa_block_gpu(
-                gpu, cfg, &blk, bid, bw, &cur, mrope_pos, t, state, &mut block_out, fa_idx, bd,
+                gpu, cfg, &blk, bid, bw, act.ws.mixed, mrope_pos, t, state, &mut block_out, fa_idx, bd,
             )?;
             fa_idx += 1;
         } else {
@@ -424,28 +591,33 @@ where
                 "layer {bid} is neither linear nor full-attention"
             )));
         }
+        // The block body synced. Its download drained the attention mix and
+        // every upload still in `hold` (embedding, PLE, previous combine).
+        release_hold(&mut hold, &gpu.exec);
 
         // ---- Attention combine (hc_combine) ----
-        if let Some(inject) = &attn_mix.inject {
-            let mut res_hc_new = vec![0.0; dim * hc * nt];
-            gpu_hc_combine(
-                &gpu.sigmoid,
-                &mut res_hc_new,
-                &res_hc,
-                &block_out,
-                inject,
+        // `out` aliases the residual. The FFN mix is queued after this on
+        // the same stream, so it sees the combined residual.
+        if attn_inject {
+            h2d_into(&gpu.exec, act.block, act.block_bytes, &block_out, &mut hold)?;
+            gpu_hc_combine_dev(
+                &gpu.hc_mix,
+                act.res,
+                act.block,
+                act.ws.inject,
+                act.res,
+                act.sig,
                 dim,
                 hc,
                 nt,
                 &gpu.exec,
             )?;
-            res_hc = res_hc_new;
         }
 
         // ---- FFN mix (hc_mix) ----
-        let ffn_mix = gpu_hc_mix(
+        let (ffn_inject, mix_hold) = gpu_hc_mix_dev(
             &gpu.hc_mix,
-            &res_hc,
+            act.res,
             &HcMlpGpu {
                 w_norm: &blk.hc_ffn_norm,
                 w_up: weight_src(&blk.hc_ffn_up, bw.map(|b| b.hc_ffn_up)),
@@ -460,29 +632,43 @@ where
             hc,
             nt,
             cfg.rms_eps,
+            &act.ws,
             &gpu.exec,
         )?;
+        hold.append(mix_hold);
 
         // ---- MoE FFN ----
-        // Router logits: matvec(ffn_gate_inp [n_experts][dim], ffn_mix.mixed).
-        let logits_router = matvec_w(
-            gpu,
-            bw.map(|b| b.ffn_gate_inp),
-            &blk.ffn_gate_inp,
+        // Router logits only. `mixed` stays on the device; top-k is host.
+        let router_w = weight_ptr_held(
+            &gpu.exec,
+            weight_src(&blk.ffn_gate_inp, bw.map(|b| b.ffn_gate_inp)),
+            &mut hold,
+        )?;
+        launch_matvec(
+            &gpu.matvec,
+            router_w,
             cfg.n_experts,
             dim,
-            &ffn_mix.mixed,
+            act.ws.mixed,
+            act.router_y,
             bd,
+            &gpu.exec,
+            "router",
         )?;
+        let mut logits_router = vec![0.0f32; cfg.n_experts];
+        gpu.exec.d2h_sync_ptr(act.router_y, act.router_bytes, &mut logits_router)?;
+        release_hold(&mut hold, &gpu.exec);
         // router_topk uses the CPU reference (top-k + renorm), deterministic
         // tie handling; the heavy expert mat-vec runs on GPU.
         let (ids, weights) = router_topk(&logits_router, cfg.top_k, None, 1.0);
 
         if debug {
-            eprintln!("[DEBUG] block {}: selected experts = {:?}", bid, ids);
-            eprintln!("[DEBUG] block {}: expert weights = {:?}", bid, weights);
+            debug_emit(&format!("[DEBUG] block {bid}: selected experts = {ids:?}"));
+            debug_emit(&format!("[DEBUG] block {bid}: expert weights = {weights:?}"));
             let weight_sum: f32 = weights.iter().sum();
-            eprintln!("[DEBUG] block {}: weight sum = {:.4} (expect ~1.0)", bid, weight_sum);
+            debug_emit(&format!(
+                "[DEBUG] block {bid}: weight sum = {weight_sum:.4} (expect ~1.0)"
+            ));
         }
 
         // Gather this block's routed experts (fetching the router's top-k cold
@@ -504,27 +690,38 @@ where
                         })
                     })
                     .collect();
-                moe_forward_gpu(&gpu.moe, &ffn_mix.mixed, &expert_refs, &ids, &weights, &gpu.exec)?
+                moe_forward_gpu(
+                    &gpu.moe,
+                    &[],
+                    &expert_refs,
+                    &ids,
+                    &weights,
+                    &gpu.exec,
+                    Some((act.ws.mixed, dim)),
+                )?
             }
-            MoEReady::Dev(dev_experts) => {
-                moe_forward_gpu_dev(&gpu.moe, &ffn_mix.mixed, &dev_experts, &ids, &weights, &gpu.exec)?
-            }
+            MoEReady::Dev(dev_experts) => moe_forward_gpu_dev(
+                &gpu.moe,
+                &[],
+                &dev_experts,
+                &ids,
+                &weights,
+                &gpu.exec,
+                Some((act.ws.mixed, dim)),
+            )?,
         };
         let moe_elapsed = moe_start.elapsed();
         if debug {
-            eprintln!("[TIMING] block {bid} MoE (experts + forward): {:.3}s", moe_elapsed.as_secs_f64());
+            debug_emit(&format!(
+                "[TIMING] block {bid} MoE (experts + forward): {:.3}s",
+                moe_elapsed.as_secs_f64()
+            ));
         }
 
-        // Shared expert add (todo #36, matches the CPU moe_forward tail): its
-        // weights are per-block (loaded by load_block, not streamed) and are
-        // NOT in the resident weight set — weights.rs keeps sh_gate/sh_up/
-        // sh_down/ffn_gate_inp_shexp host-side in both residency modes
-        // (T2.3-verified) — so the GPU wrapper stages them per call. The
-        // score dot, the gate scalar (sigmoid kernel), and the full expert
-        // FFN run on GPU (same parity kernels); only the final n_embd-sized
-        // weighted add stays on the host, exactly as the CPU golden's
-        // host-side tail does. Guarded by non-empty, exactly as the CPU
-        // graph does.
+        // Shared expert add. Resident weights are read in place (one upload
+        // per block, with the trunk). Streaming falls back to staging them
+        // from the host block, which needs `mixed` on the host. The weighted
+        // add stays on the host, matching the CPU tail.
         if !blk.sh_gate.is_empty()
             && !blk.sh_up.is_empty()
             && !blk.sh_down.is_empty()
@@ -532,39 +729,68 @@ where
         {
             let n_embd = dim;
             let n_ff = blk.sh_gate.len() / n_embd;
-            let (s, e2) = shared_expert_ffn_gpu(
-                &gpu.moe,
-                &gpu.sigmoid,
-                &ffn_mix.mixed,
-                &blk.ffn_gate_inp_shexp,
-                &blk.sh_gate,
-                &blk.sh_up,
-                &blk.sh_down,
-                n_embd,
-                n_ff,
-                bd,
-                &gpu.exec,
-            )?;
+            let resident = bw.and_then(|b| {
+                match (b.ffn_gate_shexp, b.sh_gate, b.sh_up, b.sh_down) {
+                    (Some(score), Some(gate), Some(up), Some(down)) => {
+                        Some((score, gate, up, down))
+                    }
+                    _ => None,
+                }
+            });
+            let (s, e2) = if let Some((score, gate, up, down)) = resident {
+                shared_expert_ffn_gpu_dev(
+                    &gpu.moe,
+                    &gpu.sigmoid,
+                    act.ws.mixed,
+                    score.ptr,
+                    gate.ptr,
+                    up.ptr,
+                    down.ptr,
+                    n_embd,
+                    n_ff,
+                    bd,
+                    &gpu.exec,
+                )?
+            } else {
+                let mut mixed_host = vec![0.0f32; dim];
+                gpu.exec.d2h_sync_ptr(act.ws.mixed, act.mixed_bytes, &mut mixed_host)?;
+                shared_expert_ffn_gpu(
+                    &gpu.moe,
+                    &gpu.sigmoid,
+                    &mixed_host,
+                    &blk.ffn_gate_inp_shexp,
+                    &blk.sh_gate,
+                    &blk.sh_up,
+                    &blk.sh_down,
+                    n_embd,
+                    n_ff,
+                    bd,
+                    &gpu.exec,
+                )?
+            };
             for i in 0..n_embd {
                 ffn_out[i] += s * e2[i];
             }
         }
 
         // ---- FFN combine (hc_combine) ----
-        if let Some(inject) = &ffn_mix.inject {
-            let mut res_hc_new = vec![0.0; dim * hc * nt];
-            gpu_hc_combine(
-                &gpu.sigmoid,
-                &mut res_hc_new,
-                &res_hc,
-                &ffn_out,
-                inject,
+        // Queued, not synced. The next block's GDN/QSA download, or the
+        // final logits download, drains it. `inject` stays valid until this
+        // kernel runs: the next mix is launched after it on this stream.
+        if ffn_inject {
+            h2d_into(&gpu.exec, act.block, act.block_bytes, &ffn_out, &mut hold)?;
+            gpu_hc_combine_dev(
+                &gpu.hc_mix,
+                act.res,
+                act.block,
+                act.ws.inject,
+                act.res,
+                act.sig,
                 dim,
                 hc,
                 nt,
                 &gpu.exec,
             )?;
-            res_hc = res_hc_new;
         }
     }
 
@@ -574,9 +800,11 @@ where
     // — on degradation this is `None` and the host path uploads per call.
     let top_res = gpu.weights.borrow().top();
     let head_start = std::time::Instant::now();
-    let head_mix = gpu_hc_mix(
+    // Head mix has no inject and no combine. `mixed` stays on device for
+    // the logits matvec. The one download of the token is those logits.
+    let (_head_inject, mix_hold) = gpu_hc_mix_dev(
         &gpu.hc_mix,
-        &res_hc,
+        act.res,
         &HcMlpGpu {
             w_norm: &top.out_hc_norm,
             w_up: weight_src(&top.out_hc_up, top_res.map(|t| t.out_hc_up)),
@@ -588,50 +816,71 @@ where
         hc,
         nt,
         cfg.rms_eps,
+        &act.ws,
         &gpu.exec,
     )?;
+    hold.append(mix_hold);
     let head_elapsed = head_start.elapsed();
-
-    // DEBUG: Print first few values of head_mix to see if trunk output looks reasonable
-    if std::env::var("BARELLM_DEBUG").is_ok() {
-        eprintln!("[DEBUG] trunk output (first 5): {:?}", &head_mix.mixed[0..5]);
-        let max_val = head_mix.mixed.iter().cloned().fold(f32::MIN, f32::max);
-        let min_val = head_mix.mixed.iter().cloned().fold(f32::MAX, f32::min);
-        eprintln!("[DEBUG] trunk output range: [{:.4}, {:.4}], std_dev hint: max_abs={:.4}", min_val, max_val, max_val.abs().max(min_val.abs()));
-        eprintln!("[TIMING] head mix: {:.3}s", head_elapsed.as_secs_f64());
+    if debug {
+        debug_emit(&format!("[TIMING] head mix: {:.3}s", head_elapsed.as_secs_f64()));
     }
 
     // ---- Output logits ----
-    let logits = matvec_w(
-        gpu,
-        top_res.map(|t| t.output),
-        &top.output,
+    let out_w = weight_ptr_held(
+        &gpu.exec,
+        weight_src(&top.output, top_res.map(|t| t.output)),
+        &mut hold,
+    )?;
+    launch_matvec(
+        &gpu.matvec,
+        out_w,
         top.vocab_size,
         dim,
-        &head_mix.mixed,
+        act.ws.mixed,
+        act.logits_y,
         bd,
+        &gpu.exec,
+        "logits",
     )?;
+    let mut logits = vec![0.0f32; top.vocab_size];
+    gpu.exec.d2h_sync_ptr(act.logits_y, act.logits_bytes, &mut logits)?;
+    release_hold(&mut hold, &gpu.exec);
 
     // DEBUG: Print top 3 logits
-    if std::env::var("BARELLM_DEBUG").is_ok() {
+    if debug {
         let mut indexed: Vec<(usize, f32)> = logits.iter().cloned().enumerate().collect();
         indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        eprintln!("[DEBUG] top 3 logits: {:?}", &indexed[0..3.min(indexed.len())]);
+        debug_emit(&format!(
+            "[DEBUG] top 3 logits: {:?}",
+            &indexed[0..3.min(indexed.len())]
+        ));
     }
 
     state.position += 1;
+    if debug {
+        debug_emit(&format!("[TIMING] token position {t} done"));
+    }
     Ok(logits)
 }
 
+/// Stderr plus the debug log file. No-op on the file unless `BARELLM_DEBUG`
+/// or `BARELLM_LOG` is set.
+fn debug_emit(msg: &str) {
+    eprintln!("{msg}");
+    barellm_core::debug_log::file_line(msg);
+}
+
 /// GDN block GPU mirror (see graph.rs::gdn_block). `bw` carries this block's
-/// VRAM-resident weights (todo #32) or `None` when streaming.
+/// VRAM-resident weights (todo #32) or `None` when streaming. `x` is the
+/// device activation `[n_embd]` already written by `hc_mix`; the group's
+/// download drains that mix.
 #[allow(clippy::too_many_arguments)]
 fn gdn_block_gpu(
     gpu: &DecodeGpu,
     cfg: &ModelConfig,
     blk: &BlockWeights,
     bw: Option<ResidentBlockRefs>,
-    x: &[f32],
+    x: CUdeviceptr,
     _t: usize,
     out: &mut [f32],
     state: &mut GdnLayerState,
@@ -663,7 +912,7 @@ fn gdn_block_gpu(
             m: 64,
         },
     ];
-    let mv = gpu_matvec_group(&gpu.matvec, x, &ops, bd, &gpu.exec)?;
+    let mv = gpu_matvec_group_xdev(&gpu.matvec, x, dim, &ops, bd, &gpu.exec)?;
     let (qkvz, beta_alpha) = (&mv[0], &mv[1]);
     let qkv = &qkvz[..8192];
     let z = &qkvz[8192..12288];
@@ -784,6 +1033,7 @@ fn gdn_block_gpu(
 /// [`QsaLayerState`](barellm_core::model::graph::QsaLayerState)) because the
 /// KV manager's degrade recovery downloads device history into EVERY
 /// layer's host caches; `fa_idx` is this layer's index in `state.qsa`.
+/// `cur` is the device activation `[n_embd]` from `hc_mix`.
 #[allow(clippy::too_many_arguments)]
 fn qsa_block_gpu(
     gpu: &DecodeGpu,
@@ -791,7 +1041,7 @@ fn qsa_block_gpu(
     blk: &BlockWeights,
     bid: usize,
     bw: Option<ResidentBlockRefs>,
-    cur: &[f32],
+    cur: CUdeviceptr,
     mrope_pos: [i32; 3],
     t: usize,
     state: &mut DecodeState,
@@ -860,7 +1110,7 @@ fn qsa_block_gpu(
             m: n_head_kv * head_dim,
         },
     ];
-    let mv = gpu_matvec_group(&gpu.matvec, cur, &ops, bd, &gpu.exec)?;
+    let mv = gpu_matvec_group_xdev(&gpu.matvec, cur, dim, &ops, bd, &gpu.exec)?;
     let (k_raw, q_idx_full, q_full, k_full, v_cur) =
         (&mv[0], &mv[1], &mv[2], &mv[3], &mv[4]);
 
@@ -1377,51 +1627,51 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // Launch/sync budget (todo #78)
+    // Launch/sync budget (device-resident activations)
     // -------------------------------------------------------------------------
     //
     // Design-derived event budget for ONE synthetic decode step
-    // (`small_cfg`: 4 trunk layers = 3 GDN + 1 QSA, top_k = 2), pinned by
-    // the `crate::device` launch counter. NOT measured values — every number
-    // below is derived from the op structure; the counter turns the
-    // derivation into a check. Derivation:
+    // (`small_cfg`: 4 trunk layers = 3 GDN + 1 QSA, top_k = 2, no PLE),
+    // pinned by the `crate::device` launch counter. NOT measured values —
+    // every number below is derived from the op structure; the counter
+    // turns the derivation into a check.
+    //
+    // hc_mix no longer downloads. One fused mix is 8 launches and 0 syncs:
+    // rms, matmul, scale_split, silu, matmul, sigmoid, mul, reduce.
+    // hc_combine is 2 launches and 0 syncs: sigmoid, then hc_combine_f32.
+    // The residual stays on device. Syncs that remain are the ones whose
+    // result the host still consumes.
     //
     // Per trunk block, common parts (4 blocks):
-    // - hc_mix (attn + ffn): 2 × (rms_norm_col3d, matmul, silu, matmul,
-    //   sigmoid)                    = 10L + 10S   (composites.rs, off-limits)
-    // - hc_combine (attn + ffn): 2 × sigmoid      =  2L +  2S
+    // - hc_mix (attn + ffn): 2 × 8                = 16L +  0S
+    // - hc_combine (attn + ffn): 2 × 2            =  4L +  0S
     // - router matvec                              =  1L +  1S
     // - MoE routed, fused top-k: 4·top_k + 1      =  9L +  1S   (top_k = 2)
     // - shared expert FFN                          =  6L +  1S
-    //   subtotal                                   = 28L + 15S  → ×4 blocks
+    //   subtotal                                   = 36L +  3S  → ×4 = 144L + 12S
     //
-    // GDN body (todo #78 batching — launch count unchanged, syncs grouped):
+    // GDN body (unchanged by this pass — the host still consumes each group):
     // - matvec group  [qkvz, beta_alpha]           =  2L +  1S
     // - gates/conv group [sigmoid, softplus, conv] =  3L +  1S
     // - silu                                         =  1L +  1S
     // - l2 pair [q, k]                              =  2L +  1S
     // - tail group [gdn_decode, ssm_gate, ssm_out] =  3L +  1S
-    //   subtotal                                   = 11L +  5S  → ×3 blocks
-    //   (pre-#78: 11L + 12S — one sync per op, gdn_decode paying two)
+    //   subtotal                                   = 11L +  5S  → ×3 = 33L + 15S
     //
-    // QSA body (todo #78 batching):
+    // QSA body (unchanged):
     // - matvec group [index_k, index_q, attn_q, attn_k, attn_v] = 5L + 1S
     // - norm group [idx_norm_rope, qk_rope_q, qk_rope_k]       = 3L + 1S
     // - attention group [attention_sel, sigmoid(gate)]         = 2L + 1S
     // - attn_output matvec                                     = 1L + 1S
     //   subtotal                                   = 11L +  4S
-    //   (pre-#78: 11L + 11S)
     //
-    // Head (after the trunk loop):
-    // - head_mix (gpu_hc_mix) 5L + 5S; logits matvec 1L + 1S = 6L + 6S
+    // Head: head_mix 8L + 0S; logits matvec 1L + 1S = 9L + 1S
     //
-    // Totals: launches 4·28 + 3·11 + 11 + 6 = 162 (batching changes launch
-    // STRUCTURE only — the count is identical pre/post, so it is pinned
-    // exactly); syncs 4·15 + 3·5 + 4 + 6 = 85 (pre-#78: 4·15 + 3·12 + 11 +
-    // 6 = 113 — the budget is the reduction, pinned with `<=` so a future
-    // task may only improve on it).
-    const LAUNCHES_PER_STEP: u64 = 162;
-    const SYNCS_PER_STEP_BUDGET: u64 = 85;
+    // Totals: launches 144 + 33 + 11 + 9 = 197, pinned exactly.
+    // Syncs 12 + 15 + 4 + 1 = 32 (GDN 15, QSA 4, router 4, moe 4,
+    // shared 4, logits 1), pinned with `<=`.
+    const LAUNCHES_PER_STEP: u64 = 197;
+    const SYNCS_PER_STEP_BUDGET: u64 = 32;
 
     /// gpu-gated: one synthetic decode step with the launch counter on — the
     /// launch count must stay at the design value and the sync count must
@@ -1479,14 +1729,13 @@ mod tests {
         assert_eq!(
             stats.launches,
             LAUNCHES_PER_STEP,
-            "launch count drifted from the design derivation — batching must \
-             change launch STRUCTURE only, never the count (see the budget \
+            "launch count drifted from the design derivation (see the budget \
              comment above)"
         );
         assert!(
             stats.syncs <= SYNCS_PER_STEP_BUDGET,
-            "syncs {} over the todo #78 boundary-sync budget {} — an op \
-             regressed to a per-op sync (derivation above)",
+            "syncs {} over the device-activation budget {} — a mix or combine \
+             downloaded a tensor the host does not consume (derivation above)",
             stats.syncs,
             SYNCS_PER_STEP_BUDGET
         );

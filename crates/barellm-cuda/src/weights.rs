@@ -42,6 +42,9 @@
 //! run with the same operand values, and the ascending-k accumulation order
 //! is untouched. No kernel string is modified by this module.
 //!
+//! Shared-expert gate/up/down and the score vector are resident (one upload
+//! per block) and read by `shared_expert_ffn_gpu_dev`.
+//!
 //! ## Not resident (deliberately)
 //!
 //! Tiny tensors stay on the per-call upload path — the bandwidth saved is
@@ -122,6 +125,15 @@ pub struct ResidentBlockRefs {
     pub index_q: Option<ResolvedMat>,
     /// Indexer key projection (matvec operand; full-attention layers only).
     pub index_k: Option<ResolvedMat>,
+    /// Shared-expert gate `[n_ff × n_embd]`. `None` when the block has no
+    /// shared expert (or the upload did not run).
+    pub sh_gate: Option<ResolvedMat>,
+    /// Shared-expert up projection `[n_ff × n_embd]`.
+    pub sh_up: Option<ResolvedMat>,
+    /// Shared-expert down projection `[n_embd × n_ff]`.
+    pub sh_down: Option<ResolvedMat>,
+    /// Shared-expert score vector `[1 × n_embd]`.
+    pub ffn_gate_shexp: Option<ResolvedMat>,
 }
 
 /// One uploaded weight matrix (device buffer + shape).
@@ -224,6 +236,10 @@ pub struct ResidentBlock {
     attn_output: Option<Mat>,
     index_q: Option<Mat>,
     index_k: Option<Mat>,
+    sh_gate: Option<Mat>,
+    sh_up: Option<Mat>,
+    sh_down: Option<Mat>,
+    ffn_gate_shexp: Option<Mat>,
 }
 
 impl ResidentBlock {
@@ -267,7 +283,30 @@ impl ResidentBlock {
             attn_output: None,
             index_q: None,
             index_k: None,
+            sh_gate: None,
+            sh_up: None,
+            sh_down: None,
+            ffn_gate_shexp: None,
         };
+        // Shared expert: one upload per block. A shape or allocation failure
+        // fails the block upload (the caller degrades to streaming) — the
+        // same policy as the other resident tensors.
+        if !blk.sh_gate.is_empty()
+            && !blk.sh_up.is_empty()
+            && !blk.sh_down.is_empty()
+            && !blk.ffn_gate_inp_shexp.is_empty()
+        {
+            let n_ff = blk.sh_gate.len() / dim;
+            b.sh_gate = Some(Mat::upload("sh_gate", &blk.sh_gate, n_ff, dim)?);
+            b.sh_up = Some(Mat::upload("sh_up", &blk.sh_up, n_ff, dim)?);
+            b.sh_down = Some(Mat::upload("sh_down", &blk.sh_down, dim, n_ff)?);
+            b.ffn_gate_shexp = Some(Mat::upload(
+                "ffn_gate_inp_shexp",
+                &blk.ffn_gate_inp_shexp,
+                1,
+                dim,
+            )?);
+        }
         // Family extras are mutually exclusive per block (the same predicates
         // the decode loop dispatches on).
         if cfg.layer_is_linear(bid) {
@@ -347,6 +386,10 @@ impl ResidentBlock {
             attn_output: self.attn_output.as_ref().map(|m| m.resolved()),
             index_q: self.index_q.as_ref().map(|m| m.resolved()),
             index_k: self.index_k.as_ref().map(|m| m.resolved()),
+            sh_gate: self.sh_gate.as_ref().map(|m| m.resolved()),
+            sh_up: self.sh_up.as_ref().map(|m| m.resolved()),
+            sh_down: self.sh_down.as_ref().map(|m| m.resolved()),
+            ffn_gate_shexp: self.ffn_gate_shexp.as_ref().map(|m| m.resolved()),
         }
     }
 }
@@ -638,25 +681,26 @@ mod tests {
     /// allocated in a test):
     ///
     /// - per-block common: `8192·256·2 + 260·8192·2 + 256·2048` elems × 4 B
-    ///   = 35,913,728 B;
+    ///   = 35,913,728 B, plus shared expert `512·2048·3 + 2048` elems × 4 B
+    ///   = 12,591,104 B → common = 48,504,832 B;
     /// - GDN extras: `12288·2048 + 64·2048 + 2048·4096` elems × 4 B
-    ///   = 134,742,016 B  → GDN block = 170,655,744 B;
+    ///   = 134,742,016 B  → GDN block = 183,246,848 B;
     /// - QSA extras: `8192·2048 + 2·(512·2048) + 2048·4096 + 512·2048 +
-    ///   128·2048` elems × 4 B = 114,294,784 B → QSA block = 150,208,512 B;
-    /// - blocks: `30·170,655,744 + 10·150,208,512` = 6,621,757,440 B;
+    ///   128·2048` elems × 4 B = 114,294,784 B → QSA block = 162,799,616 B;
+    /// - blocks: `30·183,246,848 + 10·162,799,616` = 7,125,401,600 B;
     /// - stub top: `(4096 + 16 + 16)` elems × 4 B = 16,512 B.
     #[test]
     fn resident_bytes_matches_hand_computation() {
         let cfg = verified_cfg();
         let top = top_stub(2, 2048, 16, 16);
-        let blocks_expected: usize = 30 * 170_655_744 + 10 * 150_208_512;
+        let blocks_expected: usize = 30 * 183_246_848 + 10 * 162_799_616;
         assert_eq!(resident_bytes(&cfg, &top), blocks_expected + 16_512);
     }
 
     /// The sizing math tracks the model shape: doubling the trunk count
     /// doubles the block bytes, and the router width scales with `n_experts`.
-    /// (The real verified-shape total — blocks 6,621,757,440 B + a 1.91 GiB
-    /// output head ≈ 8.1 GiB — is arithmetic on the pinned figures above;
+    /// (The real verified-shape total — blocks 7,125,401,600 B + a 1.91 GiB
+    /// output head ≈ 8.6 GiB — is arithmetic on the pinned figures above;
     /// the 2 GiB `output` tensor is never allocated in a test.)
     #[test]
     fn resident_bytes_tracks_model_shape() {
@@ -671,7 +715,7 @@ mod tests {
         cfg2.compress_ratios.resize(cfg2.block_count, 0);
         assert_eq!(
             resident_bytes(&cfg2, &top),
-            base + (30 * 170_655_744 + 10 * 150_208_512),
+            base + (30 * 183_246_848 + 10 * 162_799_616),
             "doubling the trunk must add one more trunk's worth of block bytes"
         );
     }

@@ -32,8 +32,11 @@
 //! the AGENTS.md rule about not launching LLM runs unprompted.
 
 use std::io::{BufRead, BufReader, Read};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
+use std::thread;
 
 use crate::api::anthropic::handle_messages;
 use crate::api::core::Engine;
@@ -43,28 +46,49 @@ use crate::api::openai_chat::{
 };
 use crate::api::openai_responses::handle_responses;
 
-/// Start the server and serve requests until the listener errors or the
-/// process is signalled. Blocks. Single-user: handles one connection at a
-/// time (local box). `engine` is the shared loaded model + vocab.
-pub fn run(bind: &str, engine: Arc<Engine>) -> std::io::Result<()> {
-    let listener = TcpListener::bind(bind)?;
-    eprintln!("barellm serve: listening on http://{bind}/v1");
-    eprintln!("barellm serve: model '{}'", engine.model_id);
-
-    for stream in listener.incoming() {
-        match stream {
-            Ok(conn) => {
-                // One connection at a time. A panic or error in a single
-                // request must not take down the server, so handle it inline.
-                if let Err(e) = handle_connection(conn, &engine) {
-                    eprintln!("barellm serve: connection error: {e}");
+/// Bind `addr` and accept on a side thread.
+///
+/// The returned channel holds each connection until the caller receives it.
+/// That is what keeps a client from seeing `ECONNREFUSED` while the model
+/// is still loading: the handshake finishes, and the socket waits here.
+/// `loading` gates the "holding" log line only. The engine stays on the
+/// caller thread — it is not `Send` (GPU `RefCell`s).
+pub fn bind_held(
+    addr: &str,
+    loading: Arc<AtomicBool>,
+) -> std::io::Result<(SocketAddr, mpsc::Receiver<TcpStream>)> {
+    let listener = TcpListener::bind(addr)?;
+    let bound = listener.local_addr()?;
+    // 128 matches the listen backlog. Past that, accept blocks and the
+    // kernel queue holds the rest instead of refusing them.
+    let (tx, rx) = mpsc::sync_channel(128);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            match stream {
+                Ok(conn) => {
+                    if loading.load(Ordering::Acquire) {
+                        crate::status_log::status(
+                            "barellm serve: holding a connection until the model is ready",
+                        );
+                    }
+                    if tx.send(conn).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    crate::status_log::status(&format!("barellm serve: accept error: {e}"));
                 }
             }
-            Err(e) => {
-                eprintln!("barellm serve: accept error: {e}");
-                // Transient accept errors should not kill the loop; keep going.
-                continue;
-            }
+        }
+    });
+    Ok((bound, rx))
+}
+
+/// Serve parked and future connections, one at a time, on this thread.
+pub fn serve_held(incoming: mpsc::Receiver<TcpStream>, engine: Arc<Engine>) -> std::io::Result<()> {
+    while let Ok(conn) = incoming.recv() {
+        if let Err(e) = handle_connection(conn, &engine) {
+            crate::status_log::status(&format!("barellm serve: connection error: {e}"));
         }
     }
     Ok(())
@@ -121,7 +145,7 @@ fn handle_connection(
     let path_only = path.split('?').next().unwrap_or("/").to_string();
     match (method.as_str(), path_only.as_str()) {
         ("GET", "/health") => write_json(&mut stream, 200, r#"{"status":"ok"}"#),
-        ("GET", "/v1/models") => write_models(&mut stream, &engine.model_id),
+        ("GET", "/v1/models") => write_models(&mut stream, engine),
         ("POST", "/v1/chat/completions") => {
             handle_chat_completions(&mut stream, engine, &body)
         }
@@ -136,12 +160,14 @@ fn handle_connection(
     }
 }
 
-/// `GET /v1/models` — single-model list.
-fn write_models(stream: &mut TcpStream, model_id: &str) -> std::io::Result<()> {
+/// `GET /v1/models` — single-model list. `context_length` is the window
+/// this process will enforce (flag, model ceiling, and on GPU the memory plan).
+fn write_models(stream: &mut TcpStream, engine: &Engine) -> std::io::Result<()> {
     let created = unix_now();
     let body = format!(
-        r#"{{"object":"list","data":[{{"id":{},"object":"model","created":{created},"owned_by":"barellm"}}]}}"#,
-        json_string(model_id)
+        r#"{{"object":"list","data":[{{"id":{},"object":"model","created":{created},"owned_by":"barellm","context_length":{}}}]}}"#,
+        json_string(&engine.model_id),
+        engine.context_tokens
     );
     write_json(stream, 200, &body)
 }
@@ -158,6 +184,7 @@ mod tests {
             "test-model".to_string(),
             crate::barellm_loader::test_support::synthetic_engine_model(),
             crate::barellm_loader::test_support::synthetic_engine_vocab(),
+            crate::api::core::DEFAULT_CONTEXT_TOKENS as usize,
         ))
     }
 
@@ -179,6 +206,37 @@ mod tests {
     }
 
     #[test]
+    fn connection_during_load_is_held_then_served() {
+        use std::sync::atomic::AtomicBool;
+
+        let loading = Arc::new(AtomicBool::new(true));
+        let (addr, incoming) = bind_held("127.0.0.1:0", loading).unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        client
+            .write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+            .unwrap();
+        // Handshake succeeded. Nothing answers until the parked socket
+        // is taken off the channel.
+        let mut early = [0u8; 32];
+        assert!(client.read(&mut early).is_err(), "answered before ready");
+
+        let conn = incoming
+            .recv_timeout(Duration::from_secs(2))
+            .expect("connection was not parked");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        handle_connection(conn, &test_engine()).unwrap();
+        let mut buf = [0u8; 256];
+        let n = client.read(&mut buf).unwrap();
+        let head = String::from_utf8_lossy(&buf[..n]);
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    }
+
+    #[test]
     fn health_models_and_unknown_route() {
         let engine = test_engine();
 
@@ -190,6 +248,7 @@ mod tests {
         assert!(r.contains(r#""id":"test-model""#), "{r}");
         assert!(r.contains(r#""object":"model""#), "{r}");
         assert!(r.contains(r#""owned_by":"barellm""#), "{r}");
+        assert!(r.contains(r#""context_length":65536"#), "{r}");
 
         let r = round_trip(&engine, "GET /nope HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(r.starts_with("HTTP/1.1 404 Not Found\r\n"), "{r}");

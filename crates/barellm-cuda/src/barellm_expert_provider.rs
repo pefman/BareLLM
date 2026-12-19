@@ -607,17 +607,23 @@ impl BarellmExpertProvider {
                 0.0
             };
 
-            Self::render_progress(
-                self.vram_cache.len(),
-                self.vram_capacity,
-                bid,
-                expert_ms,
-                disk_mbs,
-                ram_mbs,
-                pcie_mbs,
-                batch_start.elapsed().as_secs_f64(),
-                self.vram_used_mib,
-            );
+            // The per-miss bar (block, ms, disk/ram/pcie rates, a cumulative
+            // byte counter) flooded the token line. It is off unless
+            // BARELLM_DEBUG is set. `vram_used_mib` only increases, so it is
+            // not the card's resident memory.
+            if std::env::var_os("BARELLM_DEBUG").is_some() {
+                Self::render_progress(
+                    self.vram_cache.len(),
+                    self.vram_capacity,
+                    bid,
+                    expert_ms,
+                    disk_mbs,
+                    ram_mbs,
+                    pcie_mbs,
+                    batch_start.elapsed().as_secs_f64(),
+                    self.vram_used_mib,
+                );
+            }
         }
 
         Ok(())

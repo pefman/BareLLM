@@ -732,7 +732,9 @@ pub fn handle_messages(
                 write_json(stream, 200, &json)
             }
             Err(e) => {
-                eprintln!("barellm serve: anthropic generation failed: {e}");
+                crate::status_log::status(&format!(
+                    "barellm serve: anthropic generation failed: {e}"
+                ));
                 write_error(stream, 500, &anthropic_error_body(&e.to_string(), "api_error"))
             }
         }
@@ -769,7 +771,7 @@ fn stream_messages_sse(
     let resp = match engine.generate_stream(req, &mut on_event) {
         Ok(r) => Some(r),
         Err(e) => {
-            eprintln!("barellm serve: anthropic stream failed: {e}");
+            crate::status_log::status(&format!("barellm serve: anthropic stream failed: {e}"));
             None
         }
     };
