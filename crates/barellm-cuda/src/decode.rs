@@ -141,6 +141,14 @@ pub trait ExpertProvider {
 
     /// Order compute_stream after any pending async expert H2D transfers via
     /// cudaStreamWaitEvent (non-blocking on CPU, Step 2).
+    /// Prefill-optimized expert resolution (Stage 7b): allows providers with
+    /// mapped pinned host RAM to serve cold low-count prefill experts directly
+    /// via zero-copy PCIe reads without evicting VRAM or polluting decode LRU.
+    fn moe_prefill_ready(&mut self, bid: usize, id_counts: &[(usize, usize)]) -> Result<MoEReady<'_>> {
+        let ids: Vec<usize> = id_counts.iter().map(|&(e, _)| e).collect();
+        self.moe_ready(bid, &ids)
+    }
+
     fn wait_ready_on(&self, _compute_stream: crate::sys::CUDAStream) -> Result<()> {
         Ok(())
     }

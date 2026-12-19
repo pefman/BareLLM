@@ -218,7 +218,6 @@ impl RamExpertTier {
         self.dev_ptrs.get(bid * N_PROJ + proj).and_then(|o| *o).is_some()
     }
 
-    #[allow(dead_code)]
     /// Zero-copy device pointer for (bid, eid, proj) in mapped pinned host RAM.
     pub(crate) fn mapped_dev_ptr(&self, bid: usize, eid: usize, proj: usize) -> Option<CUdeviceptr> {
         let base = self.dev_ptrs.get(bid * N_PROJ + proj).and_then(|o| *o)?;
@@ -928,6 +927,73 @@ impl ExpertProvider for BarellmExpertProvider {
             });
         }
 
+        Ok(MoEReady::Dev(dev_experts))
+    }
+
+    fn moe_prefill_ready(&mut self, bid: usize, id_counts: &[(usize, usize)]) -> Result<MoEReady<'_>> {
+        // Max token count per expert to serve via zero-copy mapped host RAM
+        // instead of admitting to VRAM (avoids VRAM eviction & decode LRU pollution).
+        let zc_max: usize = std::env::var("BARELLM_PREFILL_ZC_MAX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2);
+
+        let n_ff = self.expert_ffn;
+        let n_embd = self.cfg.n_embd;
+        let mut admit_ids: Vec<usize> = Vec::new();
+        let mut zc_ids: Vec<usize> = Vec::new();
+        let mut hit_ids: Vec<usize> = Vec::new();
+
+        for &(eid, count) in id_counts {
+            let key = (bid, eid);
+            if self.vram_cache.contains_key(&key) {
+                hit_ids.push(eid);
+            } else if count <= zc_max
+                && self.vram_cache.len() >= self.vram_capacity
+                && self.tier.as_ref().map_or(false, |t| {
+                    t.is_resident(bid, eid)
+                        && t.mapped_dev_ptr(bid, eid, PROJ_GATE).is_some()
+                        && t.mapped_dev_ptr(bid, eid, PROJ_UP).is_some()
+                        && t.mapped_dev_ptr(bid, eid, PROJ_DOWN).is_some()
+                })
+            {
+                zc_ids.push(eid);
+            } else {
+                admit_ids.push(eid);
+            }
+        }
+
+        // Only admit heavy cold experts + touch existing hits in VRAM
+        if !admit_ids.is_empty() {
+            let mut to_ensure = hit_ids.clone();
+            to_ensure.extend_from_slice(&admit_ids);
+            self.ensure_vram(bid, &to_ensure)?;
+        }
+
+        let mut dev_experts: Vec<Option<ExpertDev>> = vec![None; self.cfg.n_experts];
+        for &eid in hit_ids.iter().chain(admit_ids.iter()) {
+            let key = (bid, eid);
+            let expert = self.vram_cache.get(&key).ok_or_else(|| {
+                DecodeError::Other(format!("prefill expert {bid}/{eid} missing after ensure_vram"))
+            })?;
+            dev_experts[eid] = Some(ExpertDev::Packed {
+                gate: expert.gate.as_ptr(),
+                up: expert.up.as_ptr(),
+                down: expert.down.as_ptr(),
+                n_ff: expert.n_ff,
+                n_embd: expert.n_embd,
+            });
+        }
+        if let Some(tier) = self.tier.as_ref() {
+            for &eid in &zc_ids {
+                let g = tier.mapped_dev_ptr(bid, eid, PROJ_GATE).unwrap();
+                let u = tier.mapped_dev_ptr(bid, eid, PROJ_UP).unwrap();
+                let d = tier.mapped_dev_ptr(bid, eid, PROJ_DOWN).unwrap();
+                dev_experts[eid] = Some(ExpertDev::Packed {
+                    gate: g, up: u, down: d, n_ff, n_embd,
+                });
+            }
+        }
         Ok(MoEReady::Dev(dev_experts))
     }
 

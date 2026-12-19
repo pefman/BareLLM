@@ -31,6 +31,7 @@ Options:
   --eviction MODE        Expert cache eviction policy: lru (default) or lfu-lru
   --no-graphs            Disable CUDA graph capture/replay for GDN layers
   --long-prompt-tok N    Target token length for the longer-context scenario (default: 256)
+  --long                 Also run a ~2048-token prefill + 64-token decode scenario (prefill_2k)
   --compare A.json B.json  Print a side-by-side diff table of two benchmark JSON files
   -h, --help             Show this help
 ";
@@ -45,6 +46,7 @@ struct BenchOpts {
     eviction: String,
     no_graphs: bool,
     long_prompt_tok: usize,
+    include_long_2k: bool,
 }
 
 pub fn bench_cmd(args: &[String]) -> i32 {
@@ -80,6 +82,7 @@ pub fn bench_cmd(args: &[String]) -> i32 {
     let mut eviction = String::from("lru");
     let mut no_graphs = false;
     let mut long_prompt_tok: usize = 256;
+    let mut include_long_2k = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -121,6 +124,7 @@ pub fn bench_cmd(args: &[String]) -> i32 {
                 }
             }
             "--no-graphs" => { no_graphs = true; i += 1; }
+            "--long" => { include_long_2k = true; i += 1; }
             "--long-prompt-tok" => {
                 match args.get(i + 1).and_then(|s| s.parse::<usize>().ok()).filter(|n| *n >= 32) {
                     Some(n) => { long_prompt_tok = n; i += 2; }
@@ -151,6 +155,9 @@ pub fn bench_cmd(args: &[String]) -> i32 {
         }
     };
 
+    if include_long_2k && vram_reserve_mb.is_none() {
+        vram_reserve_mb = Some(2048);
+    }
     let opts = BenchOpts {
         model_path,
         output,
@@ -161,6 +168,7 @@ pub fn bench_cmd(args: &[String]) -> i32 {
         eviction,
         no_graphs,
         long_prompt_tok,
+        include_long_2k,
     };
 
     run_bench(&opts)
@@ -395,11 +403,24 @@ fn run_bench(opts: &BenchOpts) -> i32 {
     let warmup_s = warm_t0.elapsed().as_secs_f64();
     peak_vram_mib = peak_vram_mib.max(sample_vram_used_mib());
 
-    let scenario_specs: [(&'static str, &[u32], usize, u64); 3] = [
+    let long2k_ids = if opts.include_long_2k {
+        let big = long_text.repeat(10);
+        let mut ids = chat_encode(&big);
+        if ids.len() > 2048 {
+            ids.truncate(2048);
+        }
+        ids
+    } else {
+        Vec::new()
+    };
+    let mut scenario_specs: Vec<(&'static str, &[u32], usize, u64)> = vec![
         ("short_relativity", &short1_ids, 64, 42),
         ("short_systems", &short2_ids, 64, 7),
         ("long_context", &long_ids, 128, 42),
     ];
+    if opts.include_long_2k {
+        scenario_specs.push(("prefill_2k", &long2k_ids, 64, 42));
+    }
 
     let mut results: Vec<ScenarioOut> = Vec::with_capacity(scenario_specs.len());
     for (name, ids, n_dec, seed) in scenario_specs {

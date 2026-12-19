@@ -689,9 +689,9 @@ where
             // Process unique experts in batches of up to EXPERT_BATCH_CAP
             let group_list: Vec<(usize, Vec<i32>, Vec<f32>)> = groups.into_iter().map(|(e, (i, w))| (e, i, w)).collect();
             for batch in group_list.chunks(EXPERT_BATCH_CAP) {
-                let batch_ids: Vec<usize> = batch.iter().map(|(e, _, _)| *e).collect();
+                let batch_id_counts: Vec<(usize, usize)> = batch.iter().map(|(e, idxs, _)| (*e, idxs.len())).collect();
                 let t0_mr = std::time::Instant::now();
-                let ready = experts.moe_ready(bid, &batch_ids)?;
+                let ready = experts.moe_prefill_ready(bid, &batch_id_counts)?;
                 if prof { t_moe_ready += t0_mr.elapsed().as_secs_f64() * 1000.0; }
                 let t0_mk = std::time::Instant::now();
                 match ready {
