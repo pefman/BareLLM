@@ -33,6 +33,7 @@ pub mod device;
 pub mod kernels;
 pub mod kv;
 pub mod moe;
+pub mod moe8_fused;
 pub mod moe_forward;
 pub mod residency;
 pub mod sys;

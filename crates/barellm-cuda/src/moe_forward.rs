@@ -210,6 +210,7 @@ pub struct MoeKernels {
     pub accum: Kernel,
     /// Compiled axpy_dev_scalar for zero-sync shared-expert add (Stage 3a.2).
     pub axpy_dev: Kernel,
+    pub moe8_fused: crate::moe8_fused::Moe8FusedKernels,
     /// Thread-block size for the launches.
     pub block_dim: u32,
 }
@@ -241,6 +242,7 @@ impl MoeKernels {
             swiglu,
             accum,
             axpy_dev,
+            moe8_fused: crate::moe8_fused::Moe8FusedKernels::new(arch)?,
             block_dim,
         })
     }
@@ -854,6 +856,26 @@ pub fn moe_forward_gpu_into(
         let up = stage_weight(ctx, ex.up, &mut keep_scratch, &mut keep_pinned)?;
         let down = stage_weight(ctx, ex.down, &mut keep_scratch, &mut keep_pinned)?;
         slots.push(SlotWeights { gate, up, down, n_ff, format: SlotFormat::F32 });
+    }
+    // Stage 6 fast path: 8 packed NVFP4 experts with n_embd<=2048 & n_ff<=512 ->
+    // 2 fused launches (gate+up+SwiGLU, down+weighted_sum), 0 H2D copies, 0 arena allocs!
+    if let Some((dx_ptr, ne)) = x_dev {
+        if slots.len() == 8
+            && ne <= 2048 && ne % 64 == 0
+            && slots.iter().all(|s| s.format == SlotFormat::Packed && s.n_ff == slots[0].n_ff && s.n_ff <= 512 && s.n_ff % 64 == 0)
+        {
+            let mut params = crate::moe8_fused::Moe8Params {
+                gate: [0; 8], up: [0; 8], down: [0; 8], w: [0.0; 8],
+            };
+            for i in 0..8 {
+                params.gate[i] = slots[i].gate as u64;
+                params.up[i] = slots[i].up as u64;
+                params.down[i] = slots[i].down as u64;
+                params.w[i] = weights.get(i).copied().unwrap_or(0.0);
+            }
+            kern.moe8_fused.launch(params, dx_ptr, d_out, ne, slots[0].n_ff, ctx)?;
+            return Ok(StreamHold { scratch: Vec::new(), pinned: Vec::new() });
+        }
     }
     let (_, hold) = moe_forward_fused(
         kern, n_embd, x, x_dev.map(|(p, _)| p), &slots, weights, ctx, keep_scratch, keep_pinned,
