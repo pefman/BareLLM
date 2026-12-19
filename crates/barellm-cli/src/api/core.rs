@@ -712,7 +712,11 @@ pub(crate) fn size_run(
         consumer: Consumer::Gpu,
         machine,
         workload,
-        reserve_vram_bytes: RESERVE_VRAM_BYTES,
+        reserve_vram_bytes: std::env::var("BARELLM_VRAM_RESERVE_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|mb| mb * 1024 * 1024)
+            .unwrap_or(RESERVE_VRAM_BYTES),
         ram_expert_slots_override: None,
     };
     let pass1 = plan(&input).map_err(|e| e.to_string())?;
@@ -875,6 +879,12 @@ impl GpuCtx {
             resolve_context_tokens(context_tokens, workload.context_limit);
         let (plan_out, vram_experts, ram_tier) = size_run(&machine, &workload, expert_cache)?;
         crate::status_log::status(&format!("barellm gpu: {plan_out}"));
+        if plan_out.max_context_tokens < workload.context_limit {
+            crate::status_log::status(&format!(
+                "barellm gpu: WARNING: requested context {} tokens does not fit memory budget (clamped to {} tokens)",
+                workload.context_limit, plan_out.max_context_tokens
+            ));
+        }
         crate::status_log::status(&format!(
             "barellm gpu: expert sizing: {vram_experts} VRAM slots, {ram_tier} RAM tier slots"
         ));

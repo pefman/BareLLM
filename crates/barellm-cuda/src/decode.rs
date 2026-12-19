@@ -754,7 +754,7 @@ where
         // -> router matvec (23 kernels, 0 H2D copies, 0 syncs) on t >= 1 and
         // replays in a single cudaGraphLaunch on every subsequent token.
         let mut gdn_graph_replayed = false;
-        if cfg.layer_is_linear(bid) && t >= 1 {
+        if cfg.layer_is_linear(bid) && t >= 1 && std::env::var_os("BARELLM_NO_GRAPHS").is_none() {
             if let Some(b) = bw {
                 if let (
                     Some(w_qkv),

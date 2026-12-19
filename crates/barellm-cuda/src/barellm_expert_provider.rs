@@ -546,11 +546,17 @@ impl BarellmExpertProvider {
         while self.vram_cache.len() + needed > self.vram_capacity {
             // Hot-expert-aware LFU-LRU victim: smallest (freq, last_tick) among
             // unprotected resident keys so frequently routed experts stay pinned.
+            let pure_lru = std::env::var("BARELLM_EVICTION")
+                .map(|v| v.eq_ignore_ascii_case("lru"))
+                .unwrap_or(false);
             let victim = self
                 .vram_cache
                 .keys()
                 .filter(|k| !protect.contains(*k))
-                .min_by_key(|k| self.hit_meta.get(*k).copied().unwrap_or((0, 0)))
+                .min_by_key(|k| {
+                    let (freq, tick) = self.hit_meta.get(*k).copied().unwrap_or((0, 0));
+                    if pure_lru { (0u32, tick) } else { (freq, tick) }
+                })
                 .copied();
 
             if let Some(key) = victim {

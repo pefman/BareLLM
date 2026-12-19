@@ -13,6 +13,7 @@
 
 mod api;
 mod barellm_loader;
+mod bench;
 mod chat_template;
 mod convert;
 mod json;
@@ -51,6 +52,7 @@ Commands:
                     [--chat] [--context N]
                                        Greedy/temperature decode (CPU reference)
                                        --chat: Qwen4 chat template; --context N tokens (default 65536)
+  bench <model.barellm> [--output P] [--label L] [--context N] | --compare A B
   serve <model.barellm> [--host H] [--port P] [--model ID] [--context N]
                                        OpenAI-compatible /v1 HTTP server
                                        --context N: context window in tokens (default 65536)
@@ -1275,6 +1277,7 @@ pub fn run(args: &[String]) -> i32 {
         Some("tok") => tok_cmd(&args[1..]),
         Some("gen") => gen_cmd(&args[1..]),
         Some("serve") => serve_cmd(&args[1..]),
+        Some("bench") => bench::bench_cmd(&args[1..]),
         Some("quantize") => quantize::quantize_cmd(&args[1..]),
         Some("quantize-trunk") => quantize_trunk::quantize_trunk_cmd(&args[1..]),
         Some("convert") => convert_cmd(&args[1..]),
