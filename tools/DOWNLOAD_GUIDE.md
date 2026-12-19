@@ -55,7 +55,7 @@ Test the model:
 ## Requirements
 
 - Python 3.7+
-- `huggingface_hub` package: `pip install huggingface_hub`
+- `huggingface_hub` package: `pip install -U "huggingface_hub[cli]"` (provides the `hf` CLI: `hf download <repo> --local-dir <dir>`)
 - ~25-113 GB disk space (depending on quant)
 
 ## Notes

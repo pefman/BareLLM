@@ -42,16 +42,15 @@ Measured on an **RTX 5080 16 GB**, Intel Core i7-14700K, 64 GB RAM, CUDA 13.5,
 with `barellm bench` (see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for every
 commit's numbers and JSON files):
 
-| Metric | Baseline (`main` before the Blackwell work) | Now |
-|---|---:|---:|
-| Decode speed (aggregate) | 3.11 tok/s | **45.46 tok/s** |
-| Prefill speed (aggregate, 58–256-token prompts) | n/a | **210.44 tok/s** |
-| Prefill speed, 2,048-token prompt (`--long`) | n/a | **283.97 tok/s** |
-| Time to first token (short prompt) | n/a | **193.5 ms** |
-| VRAM expert-cache hit rate (decode) | n/a | 96.2 % |
+| Metric | Measured |
+|---|---:|
+| Decode speed (aggregate) | **45.46 tok/s** |
+| Prefill speed (aggregate, 58–256-token prompts) | **210.44 tok/s** |
+| Prefill speed, 2,048-token prompt (`--long`) | **283.97 tok/s** |
+| Time to first token (short prompt) | **193.5 ms** |
+| VRAM expert-cache hit rate (decode) | 96.2 % |
 
-The baseline was measured with the earlier `gen`-based method (64 tokens), before `barellm bench` existed.
-Later rows come from `bench-results/f254ade-stage-7b-zc-prefill.json` and `bench-results/f254ade-stage-7b-long2k.json`.
+Numbers come from `bench-results/f254ade-stage-7b-zc-prefill.json` and `bench-results/f254ade-stage-7b-long2k.json`.
 
 ## 🖥️ Requirements
 
@@ -78,7 +77,8 @@ A plain `cargo build --release` builds a CPU-only binary (the reference path) th
 ### 2. Download the model (~44 GB)
 
 ```console
-$ huggingface-cli download nvidia/Qwen4-35B-A3B-NVFP4 --local-dir models/nvfp4-official
+$ pip install -U "huggingface_hub[cli]"    # provides the hf CLI
+$ hf download nvidia/Qwen4-35B-A3B-NVFP4 --local-dir models/nvfp4-official
 ```
 
 ### 3. Convert to `.barellm`

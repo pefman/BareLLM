@@ -1,5 +1,7 @@
 # AGENTS.md — BareLLM working protocol
 
+See AGENTS.local.md for machine-local instructions if present.
+
 Conventions and hard rules for AI agents working in this repository.
 
 ## Project

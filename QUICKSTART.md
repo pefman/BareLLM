@@ -19,7 +19,8 @@ cargo build --release -p barellm-cli --features gpu    # GPU decode
 ## 2. Get the model (~44 GB) and convert
 
 ```bash
-huggingface-cli download nvidia/Qwen4-35B-A3B-NVFP4 --local-dir models/nvfp4-official
+pip install -U "huggingface_hub[cli]"   # provides the hf CLI
+hf download nvidia/Qwen4-35B-A3B-NVFP4 --local-dir models/nvfp4-official
 ./target/release/barellm convert models/nvfp4-official/   # → models/Qwen4-35B-A3B-NVFP4.barellm, remembered as default
 ls -lh models/*.barellm
 hexdump -C models/Qwen4-35B-A3B-NVFP4.barellm | head -1   # check the BARELLM magic

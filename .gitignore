@@ -8,3 +8,6 @@ __pycache__/
 .vscode/
 models/nvfp4-official/*.safetensors
 *.barellm
+# Machine-local agent setup (basalt + pi)
+AGENTS.local.md
+tools/local_coder.sh
