@@ -17,6 +17,7 @@ mod bench;
 mod chat_template;
 mod convert;
 mod json;
+mod model_store;
 mod quantize;
 mod quantize_trunk;
 mod server;
@@ -48,12 +49,12 @@ Commands:
   tok vocab <model.gguf>                Print vocabulary size
   tok checktok <model.gguf> <fixture.json>
                                        Cross-check tokenizer against a fixture
-  gen <model.barellm> <prompt> [--max-tokens N] [--seed N] [--temp T]
+  gen [model.barellm] <prompt> [--max-tokens N] [--seed N] [--temp T]
                     [--chat] [--context N]
                                        Greedy/temperature decode (CPU reference)
                                        --chat: Qwen4 chat template; --context N tokens (default 65536)
-  bench <model.barellm> [--output P] [--label L] [--context N] | --compare A B
-  serve <model.barellm> [--host H] [--port P] [--model ID] [--context N]
+  bench [model.barellm] [--output P] [--label L] [--context N] | --compare A B
+  serve [model.barellm] [--host H] [--port P] [--model ID] [--context N]
                                        OpenAI-compatible /v1 HTTP server
                                        --context N: context window in tokens (default 65536)
   quantize <in.gguf> --type q4_k|nvfp4 --output <out.gguf> [--skip n1,n2]
@@ -64,8 +65,10 @@ Commands:
                                        (weight matrices to q4_k/nvfp4, default q4_k;
                                        embeddings/norms/router/bias pass through as
                                        BF16/F32)
-  convert <input_dir> <output.barellm> Convert NVFP4 safetensors shards to .barellm format
-                                       (input_dir must contain model.safetensors.index.json)
+  convert <input_dir> [output.barellm] Convert NVFP4 safetensors shards to .barellm format
+                                       (input_dir must contain model.safetensors.index.json;
+                                       default output ./models/<model-name>.barellm, recorded
+                                       as the default model for serve/gen/bench)
 
 Options:
   -h, --help       Print this help
@@ -331,11 +334,12 @@ fn tok_cmd(args: &[String]) -> i32 {
 
 /// `gen --help` usage.
 const GEN_USAGE: &str = "\
-usage: barellm gen <model.barellm> <prompt> [--max-tokens N] [--seed N] [--temp T]
+usage: barellm gen [model.barellm] <prompt> [--max-tokens N] [--seed N] [--temp T]
                    [--chat] [--context N]
 
-  <model.barellm>   path to the .barellm container (self-contained: weights +
-                    config + tokenizer)
+  [model.barellm]   path to the .barellm container (self-contained: weights +
+                    config + tokenizer). Optional: defaults to the last converted
+                    model, else the newest *.barellm in ./models/ or ./
   <prompt>          prompt text to condition on (greedy if --temp 0, the default)
 
 Options:
@@ -438,11 +442,20 @@ fn gen_chat_messages(prompt: &str) -> Vec<chat_template::ChatMessage> {
 fn gen_cmd(args: &[String]) -> i32 {
     // Parse args: <shard1> <prompt...> [flags]. Flags may be interleaved; the
     // prompt is the maximal run of non-flag args after shard1.
-    let Some((shard1, rest)) = args.split_first() else {
-        eprintln!("barellm gen: missing <shard1.gguf> <prompt>");
+    if args.is_empty() {
+        eprintln!("barellm gen: missing <prompt>");
         eprint!("{GEN_USAGE}");
         return 1;
+    }
+    // Model path is optional: a first argument that looks like a model file
+    // is the path; otherwise the default model is resolved (model_store).
+    let explicit = args.first().filter(|a| model_store::looks_like_model_path(a));
+    let rest: &[String] = if explicit.is_some() { &args[1..] } else { args };
+    let shard1_owned: String = match model_store::resolve("gen", explicit.map(String::as_str)) {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(e) => { eprintln!("barellm gen: {e}"); return 1; }
     };
+    let shard1: &String = &shard1_owned;
 
     let mut max_tokens: usize = 32;
     let mut seed: u64 = 0;
@@ -906,10 +919,12 @@ fn gen_cmd(args: &[String]) -> i32 {
 
 /// `serve --help` usage.
 const SERVE_USAGE: &str = "\
-usage: barellm serve <model.barellm> [--host H] [--port P] [--model ID]
+usage: barellm serve [model.barellm] [--host H] [--port P] [--model ID]
                           [--context N]
 
-  <model.barellm>   path to the .barellm container
+  [model.barellm]   path to the .barellm container. Optional: defaults to the
+                    last converted model (~/.config/barellm/config.toml), else the
+                    newest *.barellm in ./models/ or ./
 
 Options:
   --host H        bind address (default 127.0.0.1)
@@ -935,11 +950,17 @@ action; it does NOT launch inference until a client sends a request.
 /// `/v1/*` requests over a zero-dependency std::net HTTP/1.1 server. The
 /// trunk streams per-block during decode, so RAM stays bounded.
 fn serve_cmd(args: &[String]) -> i32 {
-    let Some((shard1, rest)) = args.split_first() else {
-        eprintln!("barellm serve: missing <shard1.gguf>");
-        eprint!("{SERVE_USAGE}");
-        return 1;
+    let explicit = args.first().filter(|a| !a.starts_with('-'));
+    let rest: &[String] = if explicit.is_some() { &args[1..] } else { args };
+    if rest.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{SERVE_USAGE}");
+        return 0;
+    }
+    let shard1_owned: String = match model_store::resolve("serve", explicit.map(String::as_str)) {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(e) => { eprintln!("barellm serve: {e}"); return 1; }
     };
+    let shard1: &String = &shard1_owned;
 
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
@@ -1238,15 +1259,28 @@ fn checktok_report(vocab: &Vocab, fixture_text: &str) -> Result<(usize, String),
 
 /// `convert` subcommand: safetensors → .barellm
 fn convert_cmd(args: &[String]) -> i32 {
-    if args.len() < 2 {
-        eprintln!("usage: barellm convert <input_dir> <output.barellm>");
+    if args.is_empty() || args.len() > 2 || args.iter().any(|a| a == "-h" || a == "--help") {
+        eprintln!("usage: barellm convert <input_dir> [output.barellm]");
         eprintln!("  <input_dir>      directory containing model.safetensors.index.json and shards");
-        eprintln!("  <output.barellm> output container path");
+        eprintln!("  [output.barellm] output path (default: ./models/<model-name>.barellm,");
+        eprintln!("                   e.g. models/Qwen4-35B-A3B-NVFP4.barellm)");
+        eprintln!("On success the output is recorded in ~/.config/barellm/config.toml so");
+        eprintln!("'barellm serve', 'gen' and 'bench' use it when no path is given.");
         return 1;
     }
-    
+
     let input_dir = Path::new(&args[0]);
-    let output_path = Path::new(&args[1]);
+    let output_buf = match args.get(1) {
+        Some(p) => std::path::PathBuf::from(p),
+        None => model_store::default_output_path(input_dir),
+    };
+    let output_path = output_buf.as_path();
+    if let Some(dir) = output_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            eprintln!("✗ cannot create {}: {e}", dir.display());
+            return 1;
+        }
+    }
     
     println!("Converting NVFP4 safetensors → .barellm");
     println!("  Input:  {}", input_dir.display());
@@ -1255,6 +1289,12 @@ fn convert_cmd(args: &[String]) -> i32 {
     match convert::convert_safetensors_to_barellm(input_dir, output_path) {
         Ok(()) => {
             println!("✓ Conversion complete");
+            if let Some(cfg) = model_store::config_path() {
+                match model_store::record_model_at(&cfg, output_path) {
+                    Ok(abs) => println!("  Default model set to {} (in {})", abs.display(), cfg.display()),
+                    Err(e) => eprintln!("  warning: could not record default model in {}: {e}", cfg.display()),
+                }
+            }
             0
         }
         Err(e) => {
@@ -1741,7 +1781,7 @@ mod tests {
     #[test]
     fn gen_subcommand_missing_or_unknown_exits_one() {
         assert_eq!(run(&arg("gen")), 1);
-        assert_eq!(run(&args(&["gen", "bogus"])), 1);
+        assert_eq!(run(&args(&["gen", "bogus-missing.barellm", "hi"])), 1);
     }
 
     /// `discover_shards` expands a `-NNNNN-of-MMMMM` shard-1 path to the full

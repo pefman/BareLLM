@@ -19,7 +19,7 @@ use crate::{barellm_loader, chat_template};
 
 const BENCH_USAGE: &str = "\
 Usage:
-  barellm bench <model.barellm> [options]
+  barellm bench [model.barellm] [options]   (default: last converted model)
   barellm bench --compare <a.json> <b.json>
 
 Options:
@@ -147,10 +147,10 @@ pub fn bench_cmd(args: &[String]) -> i32 {
         }
     }
 
-    let model_path = match model_path {
-        Some(p) => p,
-        None => {
-            eprintln!("barellm bench: missing <model.barellm>\n{BENCH_USAGE}");
+    let model_path = match crate::model_store::resolve("bench", model_path.as_deref()) {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(e) => {
+            eprintln!("barellm bench: {e}\n{BENCH_USAGE}");
             return 1;
         }
     };
