@@ -311,6 +311,7 @@ pub struct BarellmExpertProvider {
     /// Stats counters.
     hits_vram: usize,
     hits_cold: usize,
+    ensure_vram_ms: f64,
     
     /// Estimated VRAM usage in MiB.
     vram_used_mib: usize,
@@ -360,6 +361,7 @@ impl BarellmExpertProvider {
             vram_capacity,
             hits_vram: 0,
             hits_cold: 0,
+            ensure_vram_ms: 0.0,
             vram_used_mib: 0,
             io_expert_bytes,
             tier: tier.map(Arc::new),
@@ -711,6 +713,7 @@ impl BarellmExpertProvider {
             .expect("upload_ctx initialized")
             .sync()
             .map_err(cuda_err)?;
+        self.ensure_vram_ms += batch_start.elapsed().as_secs_f64() * 1000.0;
 
         Ok(())
     }
@@ -747,6 +750,10 @@ impl ExpertProvider for BarellmExpertProvider {
         }
 
         Ok(MoEReady::Dev(dev_experts))
+    }
+
+    fn profile_stats(&self) -> Option<(u64, u64, f64)> {
+        Some((self.hits_vram as u64, self.hits_cold as u64, self.ensure_vram_ms))
     }
 }
 

@@ -35,6 +35,10 @@ pub type cudaGraph_t = *mut c_void;
 pub type cudaGraphExec_t = *mut c_void;
 pub const CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_uint = 1;
 
+pub type cudaEvent_t = *mut c_void;
+pub const CUDA_EVENT_DISABLE_TIMING: c_uint = 2;
+
+
 
 /// A device pointer (opaque). Mirrors `CUdeviceptr` / `void*` device memory.
 pub type CUdeviceptr = usize;
@@ -136,6 +140,14 @@ unsafe extern "C" {
     pub fn cudaGraphLaunch(graphExec: cudaGraphExec_t, stream: CUDAStream) -> cudaError_t;
     pub fn cudaGraphDestroy(graph: cudaGraph_t) -> cudaError_t;
     pub fn cudaGraphExecDestroy(graphExec: cudaGraphExec_t) -> cudaError_t;
+    pub fn cudaEventCreate(event: *mut cudaEvent_t) -> cudaError_t;
+    pub fn cudaEventCreateWithFlags(event: *mut cudaEvent_t, flags: c_uint) -> cudaError_t;
+    pub fn cudaEventDestroy(event: cudaEvent_t) -> cudaError_t;
+    pub fn cudaEventRecord(event: cudaEvent_t, stream: CUDAStream) -> cudaError_t;
+    pub fn cudaEventSynchronize(event: cudaEvent_t) -> cudaError_t;
+    pub fn cudaEventElapsedTime(ms: *mut f32, start: cudaEvent_t, end: cudaEvent_t) -> cudaError_t;
+    pub fn cudaStreamWaitEvent(stream: CUDAStream, event: cudaEvent_t, flags: c_uint) -> cudaError_t;
+
 
 }
 

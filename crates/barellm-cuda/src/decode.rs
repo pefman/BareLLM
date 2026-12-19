@@ -133,6 +133,11 @@ pub trait ExpertProvider {
     fn moe_ready(&mut self, bid: usize, ids: &[usize]) -> Result<MoEReady<'_>> {
         Ok(MoEReady::Host(self.experts(bid, ids)?))
     }
+
+    /// Optional profiling snapshot: (vram_hits, cold_misses, ensure_vram_ms_accum).
+    fn profile_stats(&self) -> Option<(u64, u64, f64)> {
+        None
+    }
 }
 
 /// Persistent device activations for one decode token. Sized from the model
@@ -616,6 +621,18 @@ where
 {
     let t = state.position;
     let debug = std::env::var_os("BARELLM_DEBUG").is_some();
+    let prof = std::env::var_os("BARELLM_PROFILE").is_some();
+    let prof_t0 = if prof { Some(std::time::Instant::now()) } else { None };
+    let prof_ep0 = if prof { experts.profile_stats() } else { None };
+    let mut prof_ev_start: crate::sys::cudaEvent_t = std::ptr::null_mut();
+    let mut prof_ev_end: crate::sys::cudaEvent_t = std::ptr::null_mut();
+    if prof {
+        unsafe {
+            let _ = crate::sys::cudaEventCreate(&mut prof_ev_start);
+            let _ = crate::sys::cudaEventCreate(&mut prof_ev_end);
+            let _ = crate::sys::cudaEventRecord(prof_ev_start, gpu.exec.stream_handle());
+        }
+    }
     if debug {
         debug_emit(&format!("[TIMING] token position {t} starting"));
     }
@@ -1304,6 +1321,27 @@ where
         ));
     }
 
+    if prof {
+        let mut gpu_ms = 0.0f32;
+        unsafe {
+            let _ = crate::sys::cudaEventRecord(prof_ev_end, gpu.exec.stream_handle());
+            let _ = crate::sys::cudaEventSynchronize(prof_ev_end);
+            let _ = crate::sys::cudaEventElapsedTime(&mut gpu_ms, prof_ev_start, prof_ev_end);
+            let _ = crate::sys::cudaEventDestroy(prof_ev_start);
+            let _ = crate::sys::cudaEventDestroy(prof_ev_end);
+        }
+        let wall_ms = prof_t0.unwrap().elapsed().as_secs_f64() * 1000.0;
+        if let (Some((h0, m0, ms0)), Some((h1, m1, ms1))) = (prof_ep0, experts.profile_stats()) {
+            let dh = h1 - h0;
+            let dm = m1 - m0;
+            let dms = ms1 - ms0;
+            let tot = dh + dm;
+            let hit_pct = if tot > 0 { (dh as f64) * 100.0 / (tot as f64) } else { 100.0 };
+            eprintln!(
+                "[PROFILE] pos={t:3} wall={wall_ms:6.2}ms gpu_ev={gpu_ms:6.2}ms ensure_vram={dms:6.2}ms hits={dh:3} misses={dm:3} hit_rate={hit_pct:5.1}%"
+            );
+        }
+    }
     state.position += 1;
     if debug {
         debug_emit(&format!("[TIMING] token position {t} done"));

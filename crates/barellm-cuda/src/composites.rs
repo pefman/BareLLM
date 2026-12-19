@@ -277,7 +277,7 @@ fn launch_rms(
 }
 
 fn launch_matmul(
-    kernel: &Kernel,
+    kernels: &HcMixKernels,
     a: CUdeviceptr,
     b: CUdeviceptr,
     c: CUdeviceptr,
@@ -287,6 +287,24 @@ fn launch_matmul(
     block_dim: u32,
     ctx: &ExecCtx,
 ) -> Result<(), CudaError> {
+    if n == 1 {
+        let mut aa = a;
+        let mut ax = b;
+        let mut ay = c;
+        let mut am = m as i32;
+        let mut ak = k as i32;
+        let args: [*mut std::ffi::c_void; 5] = [
+            &mut aa as *mut CUdeviceptr as *mut _,
+            &mut ax as *mut CUdeviceptr as *mut _,
+            &mut ay as *mut CUdeviceptr as *mut _,
+            &mut am as *mut i32 as *mut _,
+            &mut ak as *mut i32 as *mut _,
+        ];
+        let bd = block_dim.max(32) & !31;
+        let warps_per_block = bd / 32;
+        let grid = ((m as u32) + warps_per_block - 1) / warps_per_block;
+        return launch_glue(&kernels.matvec, grid, bd, &args, ctx, "hc_mix matvec");
+    }
     let total = m * n;
     let mut aa = a;
     let mut ab = b;
@@ -303,7 +321,7 @@ fn launch_matmul(
         &mut an as *mut i32 as *mut _,
     ];
     let grid = ((total as u32) + block_dim - 1) / block_dim;
-    launch_glue(kernel, grid, block_dim, &args, ctx, "hc_mix matmul")
+    launch_glue(&kernels.matmul, grid, block_dim, &args, ctx, "hc_mix matmul")
 }
 
 fn launch_unary(
@@ -363,11 +381,11 @@ pub fn gpu_hc_mix_dev(
 
     let (lo_n, inj_n) = if let Some(w_di) = mlp.w_down_inject {
         let w = weight_ptr(ctx, w_di, &mut hold)?;
-        launch_matmul(&kernels.matmul, w, ws.xn, ws.li, hc_lr + hc, hc_dim, nt, bd, ctx)?;
+        launch_matmul(kernels, w, ws.xn, ws.li, hc_lr + hc, hc_dim, nt, bd, ctx)?;
         (hc_lr * nt, hc * nt)
     } else {
         let w = weight_ptr(ctx, mlp.w_down.unwrap(), &mut hold)?;
-        launch_matmul(&kernels.matmul, w, ws.xn, ws.li, hc_lr, hc_dim, nt, bd, ctx)?;
+        launch_matmul(kernels, w, ws.xn, ws.li, hc_lr, hc_dim, nt, bd, ctx)?;
         (hc_lr * nt, 0)
     };
     {
@@ -390,7 +408,7 @@ pub fn gpu_hc_mix_dev(
 
     launch_unary(&kernels.silu, ws.li, ws.lo2, lo_n, bd, ctx, "hc_mix silu")?;
     let w_up = weight_ptr(ctx, mlp.w_up, &mut hold)?;
-    launch_matmul(&kernels.matmul, w_up, ws.lo2, ws.gate, hc_dim, hc_lr, nt, bd, ctx)?;
+    launch_matmul(kernels, w_up, ws.lo2, ws.gate, hc_dim, hc_lr, nt, bd, ctx)?;
     launch_unary(
         &kernels.sigmoid, ws.gate, ws.gate_sig, hc_dim * nt, bd, ctx, "hc_mix sigmoid",
     )?;
@@ -434,7 +452,7 @@ pub fn gpu_hc_mix_dev(
         if let Some(w_inj) = mlp.w_inject {
             let w = weight_ptr(ctx, w_inj, &mut hold)?;
             // `gate` is free: the reduce already consumed `gated`.
-            launch_matmul(&kernels.matmul, w, ws.xn, ws.gate, hc, hc_dim, nt, bd, ctx)?;
+            launch_matmul(kernels, w, ws.xn, ws.gate, hc, hc_dim, nt, bd, ctx)?;
             let n = hc * nt;
             let mut src = ws.gate;
             let mut dst = ws.inject;
@@ -591,6 +609,7 @@ pub fn gpu_hc_mix(
 pub struct HcMixKernels {
     pub rms_norm_col3d: Kernel,
     pub matmul: Kernel,
+    pub matvec: Kernel,
     pub silu: Kernel,
     pub sigmoid: Kernel,
     /// `li *= 1/hc`, then split the inject suffix. In-place on the lo prefix.
@@ -616,6 +635,7 @@ impl HcMixKernels {
                 arch,
             )?,
             matmul: Kernel::load(crate::kernels::MATMUL_KERNEL_SRC, "matmul_f32", arch)?,
+            matvec: Kernel::load(crate::kernels::MATVEC_KERNEL_SRC, "matvec_f32", arch)?,
             silu: Kernel::load(crate::kernels::SILU_KERNEL_SRC, "silu", arch)?,
             sigmoid: Kernel::load(crate::kernels::SIGMOID_KERNEL_SRC, "sigmoid", arch)?,
             scale_split: Kernel::load(HC_GLUE_KERNEL_SRC, "scale_split", arch)?,
