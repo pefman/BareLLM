@@ -27,7 +27,7 @@ use crate::kernels::{
     AttnKv, GdnDevWork, Kernel, MatvecOp, gpu_attention_gate_group, gpu_gdn_block_resident, gpu_gdn_l2_pair, gpu_gdn_pre_group_dev,
     gpu_gdn_tail_group_dev, gpu_matvec_bf16_dev, gpu_matvec_f32, gpu_matvec_f32_dev,
     gpu_matvec_group_xdev_bf16,
-    gpu_qsa_norm_group, gpu_silu,
+    QsaDevWork, gpu_qsa_norm_group, gpu_qsa_pre_resident, gpu_qsa_tail_resident, gpu_silu,
 };
 use crate::kv::{KvAppend, KvCacheManager};
 use crate::moe_forward::{
@@ -168,6 +168,17 @@ struct DevActs {
     gdn_qk_norm: DeviceBuf<f32>,
     gdn_out: DeviceBuf<f32>,
     gdn_gated: DeviceBuf<f32>,
+    // QSA resident scratch (Stage 3a.3).
+    qsa_k_raw_q_idx: DeviceBuf<f32>,
+    qsa_q_idx_full: DeviceBuf<f32>,
+    qsa_q_full: DeviceBuf<f32>,
+    qsa_k_full: DeviceBuf<f32>,
+    qsa_v_cur: DeviceBuf<f32>,
+    qsa_q: DeviceBuf<f32>,
+    qsa_gate: DeviceBuf<f32>,
+    qsa_q_normed: DeviceBuf<f32>,
+    qsa_k_normed: DeviceBuf<f32>,
+    qsa_attn_out: DeviceBuf<f32>,
 }
 
 /// Copied device pointers. The `DeviceBuf`s stay inside [`DecodeGpu::acts`].
@@ -184,6 +195,7 @@ struct ActView {
     logits_bytes: usize,
     ws: HcWorkspace,
     gdn_work: GdnDevWork,
+    qsa_work: QsaDevWork,
 }
 
 impl DevActs {
@@ -215,6 +227,16 @@ impl DevActs {
             gdn_qk_norm: DeviceBuf::new(4096)?,
             gdn_out: DeviceBuf::new(4096)?,
             gdn_gated: DeviceBuf::new(4096)?,
+            qsa_k_raw_q_idx: DeviceBuf::new(cfg.indexer_key_dim + cfg.indexer_heads * cfg.indexer_key_dim)?,
+            qsa_q_idx_full: DeviceBuf::new(cfg.indexer_heads * cfg.indexer_key_dim)?,
+            qsa_q_full: DeviceBuf::new(cfg.n_head * 2 * cfg.key_length)?,
+            qsa_k_full: DeviceBuf::new(cfg.n_head_kv * cfg.key_length)?,
+            qsa_v_cur: DeviceBuf::new(cfg.n_head_kv * cfg.key_length)?,
+            qsa_q: DeviceBuf::new(cfg.n_head * cfg.key_length)?,
+            qsa_gate: DeviceBuf::new(cfg.n_head * cfg.key_length)?,
+            qsa_q_normed: DeviceBuf::new(cfg.n_head * cfg.key_length)?,
+            qsa_k_normed: DeviceBuf::new(cfg.n_head_kv * cfg.key_length)?,
+            qsa_attn_out: DeviceBuf::new(cfg.n_head * cfg.key_length)?,
         })
     }
 
@@ -258,6 +280,18 @@ impl DevActs {
                 qk_norm: self.gdn_qk_norm.as_ptr(),
                 gdn_out: self.gdn_out.as_ptr(),
                 gated: self.gdn_gated.as_ptr(),
+            },
+            qsa_work: QsaDevWork {
+                k_raw_q_idx: self.qsa_k_raw_q_idx.as_ptr(),
+                q_idx_full: self.qsa_q_idx_full.as_ptr(),
+                q_full: self.qsa_q_full.as_ptr(),
+                k_full: self.qsa_k_full.as_ptr(),
+                v_cur: self.qsa_v_cur.as_ptr(),
+                q: self.qsa_q.as_ptr(),
+                gate: self.qsa_gate.as_ptr(),
+                q_normed: self.qsa_q_normed.as_ptr(),
+                k_normed: self.qsa_k_normed.as_ptr(),
+                attn_out: self.qsa_attn_out.as_ptr(),
             },
         }
     }
@@ -327,6 +361,8 @@ pub struct DecodeGpu {
     pub gdn_ssm_gate: Kernel,
     pub qk_norm_rope: Kernel,
     pub idx_norm_rope: Kernel,
+    pub split_wq_heads: Kernel,
+    pub mul_sigmoid_gate: Kernel,
     pub moe: MoeKernels,
     pub hc_mix: HcMixKernels,
     pub block_dim: u32,
@@ -370,7 +406,8 @@ impl DecodeGpu {
         use crate::kernels::{
             APPLY_ROTARY_KERNEL_SRC, ATTENTION_SEL_KERNEL_SRC, GDN_DECODE_KERNEL_SRC,
             GDN_GATES_KERNEL_SRC, GDN_L2_NORM_KERNEL_SRC, GDN_SSM_GATE_KERNEL_SRC, IDX_NORM_ROPE_KERNEL_SRC,
-            MATVEC_BF16_KERNEL_SRC, MATVEC_KERNEL_SRC, QK_NORM_ROPE_KERNEL_SRC, RMSNORM_KERNEL_SRC,
+            MATVEC_BF16_KERNEL_SRC, MATVEC_KERNEL_SRC, MUL_SIGMOID_GATE_KERNEL_SRC,
+            QK_NORM_ROPE_KERNEL_SRC, RMSNORM_KERNEL_SRC, SPLIT_WQ_HEADS_KERNEL_SRC,
             RMSNORM_PLAIN_KERNEL_SRC, SIGMOID_KERNEL_SRC, SILU_KERNEL_SRC, SOFTPLUS_KERNEL_SRC,
             SSM_CONV_DECODE_INPLACE_KERNEL_SRC, SSM_CONV_DECODE_KERNEL_SRC,
         };
@@ -393,6 +430,8 @@ impl DecodeGpu {
             gdn_ssm_gate: Kernel::load(GDN_SSM_GATE_KERNEL_SRC, "gdn_ssm_gate_batched", arch)?,
             qk_norm_rope: Kernel::load(QK_NORM_ROPE_KERNEL_SRC, "qk_norm_rope_batched", arch)?,
             idx_norm_rope: Kernel::load(IDX_NORM_ROPE_KERNEL_SRC, "idx_norm_rope_batched", arch)?,
+            split_wq_heads: Kernel::load(SPLIT_WQ_HEADS_KERNEL_SRC, "split_wq_heads_gpu", arch)?,
+            mul_sigmoid_gate: Kernel::load(MUL_SIGMOID_GATE_KERNEL_SRC, "mul_sigmoid_gate", arch)?,
             moe: MoeKernels::new(arch, block_dim)?,
             hc_mix: HcMixKernels::new(arch, block_dim)?,
             block_dim,
@@ -740,13 +779,106 @@ where
             }
             lin_idx += 1;
         } else if cfg.layer_is_full_attention(bid) {
-            // Todo #35: the QSA mirror takes the whole decode state — the
-            // KV manager's degrade recovery downloads device history into
-            // every layer's host caches, so it needs all of them.
-            qsa_block_gpu(
-                gpu, cfg, &blk, bid, bw, act.ws.mixed, mrope_pos, t, state, &mut block_out, fa_idx, bd,
-            )?;
-            release_hold(&mut hold, &gpu.exec);
+            let resident_qsa = bw.and_then(|b| {
+                Some((
+                    b.index_k?, b.index_q?, b.attn_q?, b.attn_k?, b.attn_v?,
+                    b.attn_output?, b.index_q_norm?, b.attn_q_norm?, b.attn_k_norm?,
+                ))
+            });
+            let row_len = cfg.n_head_kv * cfg.key_length;
+            gpu.kv.borrow_mut().sync(state.qsa.len(), row_len, cfg.indexer_key_dim);
+            let can_fast_qsa = resident_qsa.is_some() && gpu.kv.borrow().device_mode();
+            if let (true, Some((w_ik, w_iq, w_aq, w_ak, w_av, w_ao, w_iqn, w_qn, w_kn))) =
+                (can_fast_qsa, resident_qsa)
+            {
+                let n_head = cfg.n_head;
+                let n_head_kv = cfg.n_head_kv;
+                let head_dim = cfg.key_length;
+                let idx_dim = cfg.indexer_key_dim;
+                let n_idx_h = cfg.indexer_heads;
+                let kpool = cfg.compress_ratios[bid] as usize;
+                let n_top_pool_cap = cfg.indexer_top_k / kpool;
+                let inv_freq = &state.inv_freq;
+                let idx_angles: Vec<f32> = inv_freq.iter().map(|&f| (t as f32) * f).collect();
+                let q_ang = mrope_angles(inv_freq, &mrope_pos, &cfg.rope_sections);
+
+                let (k_raw, q_idx) = gpu_qsa_pre_resident(
+                    &gpu.matvec_bf16,
+                    &gpu.split_wq_heads,
+                    &gpu.idx_norm_rope,
+                    &gpu.qk_norm_rope,
+                    act.ws.mixed,
+                    w_ik.ptr, w_iq.ptr, w_aq.ptr, w_ak.ptr, w_av.ptr,
+                    w_iqn.ptr, w_qn.ptr, w_kn.ptr,
+                    &idx_angles, &q_ang,
+                    &act.qsa_work,
+                    dim, n_idx_h, idx_dim, n_head, n_head_kv, head_dim,
+                    cfg.rms_eps, bd, &gpu.exec,
+                )?;
+                release_hold(&mut hold, &gpu.exec);
+
+                // Device-to-device async KV append (k_normed + v_cur never leave GPU)
+                let dev_kv_ptrs = gpu.kv.borrow_mut().try_append_kv_dev(
+                    fa_idx, t, act.qsa_work.k_normed, act.qsa_work.v_cur, &gpu.exec,
+                );
+                if let Some((k_ptr, v_ptr)) = dev_kv_ptrs {
+                    gpu.kv.borrow_mut().index_append(fa_idx, t, &k_raw, idx_dim, kpool);
+                    if (t + 1) % kpool == 0 {
+                        let first_member = t + 1 - kpool;
+                        let gathered = gpu.kv.borrow().index_gather(fa_idx, first_member, kpool, idx_dim);
+                        let mut pooled = vec![0.0; idx_dim];
+                        pool_new_keys(
+                            &mut pooled, &gathered, &[first_member as i32],
+                            inv_freq, blk.index_k_norm.as_ref().unwrap(), cfg.rms_eps, kpool,
+                        );
+                        state.qsa[fa_idx].kpool.extend_from_slice(&pooled);
+                        for m in 0..kpool {
+                            state.qsa[fa_idx].pool_idxs.push((first_member + m) as i32);
+                        }
+                        state.qsa[fa_idx].n_pool += 1;
+                    }
+                    let n_pool = state.qsa[fa_idx].n_pool;
+                    let mut score = vec![0.0; n_pool];
+                    let mask_zero = vec![0.0; n_pool];
+                    let idx_weights = vec![1.0f32 / (idx_dim as f32).sqrt(); n_idx_h];
+                    let kpool_slice = &state.qsa[fa_idx].kpool[..n_pool * idx_dim];
+                    if n_pool > 0 {
+                        indexer_scores(&mut score, &q_idx, kpool_slice, &idx_weights, &mask_zero, idx_dim, n_idx_h);
+                    }
+                    let n_tail = (t + 1) % kpool;
+                    let sentinel = (t + 1) as i32;
+                    let mut tail_idxs = vec![sentinel; kpool - 1];
+                    for k in 0..(kpool - 1) {
+                        if k < n_tail {
+                            tail_idxs[k] = (t - k) as i32;
+                        }
+                    }
+                    let n_top_pool = std::cmp::min(n_pool, n_top_pool_cap);
+                    let mut sel = vec![0.0; t + 1];
+                    build_sel_mask(
+                        &mut sel, &score, &state.qsa[fa_idx].pool_idxs, &tail_idxs,
+                        n_top_pool, kpool, t + 1,
+                    );
+                    let tail_hold = gpu_qsa_tail_resident(
+                        &gpu.attn_sel, &gpu.mul_sigmoid_gate, &gpu.matvec_bf16,
+                        &act.qsa_work, k_ptr, v_ptr, &sel, w_ao.ptr, act.block,
+                        t + 1, n_head, n_head_kv, head_dim, dim,
+                        1.0f32 / (head_dim as f32).sqrt(), bd, &gpu.exec,
+                    )?;
+                    hold.append(tail_hold);
+                    block_on_dev = true;
+                } else {
+                    qsa_block_gpu(
+                        gpu, cfg, &blk, bid, bw, act.ws.mixed, mrope_pos, t, state, &mut block_out, fa_idx, bd,
+                    )?;
+                    release_hold(&mut hold, &gpu.exec);
+                }
+            } else {
+                qsa_block_gpu(
+                    gpu, cfg, &blk, bid, bw, act.ws.mixed, mrope_pos, t, state, &mut block_out, fa_idx, bd,
+                )?;
+                release_hold(&mut hold, &gpu.exec);
+            }
             fa_idx += 1;
         } else {
             return Err(DecodeError::Other(format!(
@@ -1822,8 +1954,8 @@ mod tests {
     // Totals: launches 144 + 33 + 11 + 9 = 197, pinned exactly.
     // Syncs 12 + 15 + 4 + 1 = 32 (GDN 15, QSA 4, router 4, moe 4,
     // shared 4, logits 1), pinned with `<=`.
-    const LAUNCHES_PER_STEP: u64 = 195;
-    const SYNCS_PER_STEP_BUDGET: u64 = 9;
+    const LAUNCHES_PER_STEP: u64 = 196;
+    const SYNCS_PER_STEP_BUDGET: u64 = 6;
 
     /// gpu-gated: one synthetic decode step with the launch counter on — the
     /// launch count must stay at the design value and the sync count must

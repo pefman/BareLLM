@@ -4723,6 +4723,293 @@ pub fn gpu_gdn_tail_group_dev(
     Ok(proj)
 }
 
+
+/// Split attn_q projection [n_head, 2, head_dim] into q [n_head, head_dim] and
+/// gate [n_head, head_dim] on GPU (Stage 3a.3).
+pub const SPLIT_WQ_HEADS_KERNEL_SRC: &str = r#"
+extern "C" __global__ void split_wq_heads_gpu(
+    const float* __restrict__ q_full,
+    float* __restrict__ q_out,
+    float* __restrict__ gate_out,
+    int n_head,
+    int head_dim)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = n_head * head_dim;
+    if (idx >= total) return;
+    int h = idx / head_dim;
+    int d = idx % head_dim;
+    int base = h * 2 * head_dim + d;
+    q_out[idx] = q_full[base];
+    gate_out[idx] = q_full[base + head_dim];
+}
+"#;
+
+/// Fused in-place sigmoid output gate: attn_out[i] *= sigmoid(gate[i]) (Stage 3a.3).
+pub const MUL_SIGMOID_GATE_KERNEL_SRC: &str = r#"
+extern "C" __global__ void mul_sigmoid_gate(
+    float* __restrict__ attn_out,
+    const float* __restrict__ gate,
+    int n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = gate[i];
+    attn_out[i] *= 1.0f / (1.0f + expf(-g));
+}
+"#;
+
+/// Persistent device scratch pointers for QSA resident path (Stage 3a.3).
+#[derive(Copy, Clone)]
+pub struct QsaDevWork {
+    /// Contiguous [idx_dim + n_idx_h * idx_dim]: k_raw at 0, q_idx at idx_dim.
+    pub k_raw_q_idx: CUdeviceptr,
+    pub q_idx_full: CUdeviceptr,
+    pub q_full: CUdeviceptr,
+    pub k_full: CUdeviceptr,
+    pub v_cur: CUdeviceptr,
+    pub q: CUdeviceptr,
+    pub gate: CUdeviceptr,
+    pub q_normed: CUdeviceptr,
+    pub k_normed: CUdeviceptr,
+    pub attn_out: CUdeviceptr,
+}
+
+/// QSA pre-indexer GPU chain (Stage 3a.3): runs all 5 input BF16 matvecs,
+/// split_wq_heads_gpu, idx_norm_rope, qk_norm_rope(q), qk_norm_rope(k), and
+/// downloads ONLY the tiny (k_raw, q_idx) pair (~2.5 KiB) in ONE sync.
+/// Leaves q_normed, gate, k_normed, v_cur resident on GPU in work.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_qsa_pre_resident(
+    matvec_bf16_k: &Kernel,
+    split_k: &Kernel,
+    idx_k: &Kernel,
+    qk_k: &Kernel,
+    d_cur: CUdeviceptr,
+    w_index_k: CUdeviceptr,
+    w_index_q: CUdeviceptr,
+    w_attn_q: CUdeviceptr,
+    w_attn_k: CUdeviceptr,
+    w_attn_v: CUdeviceptr,
+    w_idx_q_norm: CUdeviceptr,
+    w_q_norm: CUdeviceptr,
+    w_k_norm: CUdeviceptr,
+    idx_angles: &[f32],
+    q_ang: &[f32],
+    work: &QsaDevWork,
+    dim: usize,
+    n_idx_h: usize,
+    idx_dim: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    rms_eps: f32,
+    block_dim: u32,
+    ctx: &ExecCtx,
+) -> Result<(Vec<f32>, Vec<f32>), CudaError> {
+    let f4 = std::mem::size_of::<f32>();
+    let stream = ctx.stream_handle();
+    let d_k_raw = work.k_raw_q_idx;
+    let d_q_idx = work.k_raw_q_idx + idx_dim * f4;
+
+    // 1-5: Five BF16 matvecs sharing d_cur
+    let mv_ops: [(CUdeviceptr, CUdeviceptr, usize); 5] = [
+        (w_index_k, d_k_raw, idx_dim),
+        (w_index_q, work.q_idx_full, n_idx_h * idx_dim),
+        (w_attn_q, work.q_full, n_head * 2 * head_dim),
+        (w_attn_k, work.k_full, n_head_kv * head_dim),
+        (w_attn_v, work.v_cur, n_head_kv * head_dim),
+    ];
+    for (w_ptr, y_ptr, m) in mv_ops {
+        let mut aa = w_ptr;
+        let mut ax = d_cur;
+        let mut ay = y_ptr;
+        let mut am: i32 = m as i32;
+        let mut ak: i32 = dim as i32;
+        let args: [*mut std::ffi::c_void; 5] = [
+            &mut aa as *mut CUdeviceptr as *mut _,
+            &mut ax as *mut CUdeviceptr as *mut _,
+            &mut ay as *mut CUdeviceptr as *mut _,
+            &mut am as *mut i32 as *mut _,
+            &mut ak as *mut i32 as *mut _,
+        ];
+        let (gx, bd) = warp_row_grid(m, block_dim);
+        matvec_bf16_k.launch((gx, 1, 1), (bd, 1, 1), &args, stream)?;
+    }
+
+    // 6: split_wq_heads_gpu(q_full -> q, gate)
+    {
+        let mut af = work.q_full;
+        let mut aq = work.q;
+        let mut ag = work.gate;
+        let mut anh: i32 = n_head as i32;
+        let mut ahd: i32 = head_dim as i32;
+        let args: [*mut std::ffi::c_void; 5] = [
+            &mut af as *mut CUdeviceptr as *mut _,
+            &mut aq as *mut CUdeviceptr as *mut _,
+            &mut ag as *mut CUdeviceptr as *mut _,
+            &mut anh as *mut i32 as *mut _,
+            &mut ahd as *mut i32 as *mut _,
+        ];
+        let total = (n_head * head_dim) as u32;
+        let gx = (total + block_dim - 1) / block_dim;
+        split_k.launch((gx, 1, 1), (block_dim, 1, 1), &args, stream)?;
+    }
+
+    // Upload tiny angle tables (idx_angles + q_ang, ~768 B total)
+    let n_ai = idx_angles.len() * f4;
+    let n_aq = q_ang.len() * f4;
+    let d_ai = ctx.scratch(n_ai)?;
+    let d_aq = ctx.scratch(n_aq)?;
+    let mut s_ai = ctx.stage(n_ai)?;
+    let mut s_aq = ctx.stage(n_aq)?;
+    s_ai.fill(idx_angles);
+    s_aq.fill(q_ang);
+    ctx.h2d_async(&d_ai, &s_ai)?;
+    ctx.h2d_async(&d_aq, &s_aq)?;
+
+    // 7-9: idx_norm_rope, qk_norm_rope(q), qk_norm_rope(k)
+    let norm_launches: [(&Kernel, CUdeviceptr, CUdeviceptr, CUdeviceptr, CUdeviceptr, usize, usize, usize); 3] = [
+        (idx_k, work.q_idx_full, w_idx_q_norm, d_ai.ptr(), d_q_idx, n_idx_h, idx_dim, idx_angles.len()),
+        (qk_k, work.q, w_q_norm, d_aq.ptr(), work.q_normed, n_head, head_dim, q_ang.len()),
+        (qk_k, work.k_full, w_k_norm, d_aq.ptr(), work.k_normed, n_head_kv, head_dim, q_ang.len()),
+    ];
+    for (kern, ax_p, aw_p, aa_p, ao_p, n_h, h_dim, half) in norm_launches {
+        let mut ax = ax_p;
+        let mut aw = aw_p;
+        let mut aang = aa_p;
+        let mut ao = ao_p;
+        let mut ah: i32 = n_h as i32;
+        let mut ahd: i32 = h_dim as i32;
+        let mut ahalf: i32 = half as i32;
+        let mut aeps: f32 = rms_eps;
+        let args: [*mut std::ffi::c_void; 8] = [
+            &mut ax as *mut CUdeviceptr as *mut _,
+            &mut aw as *mut CUdeviceptr as *mut _,
+            &mut aang as *mut CUdeviceptr as *mut _,
+            &mut ao as *mut CUdeviceptr as *mut _,
+            &mut ah as *mut i32 as *mut _,
+            &mut ahd as *mut i32 as *mut _,
+            &mut ahalf as *mut i32 as *mut _,
+            &mut aeps as *mut f32 as *mut _,
+        ];
+        kern.launch((n_h as u32, 1, 1), (block_dim, 1, 1), &args, stream)?;
+    }
+
+    // ONE tiny sync downloading [k_raw, q_idx] (~2.5 KiB)
+    let total_dl = idx_dim + n_idx_h * idx_dim;
+    let mut flat = vec![0.0f32; total_dl];
+    ctx.d2h_sync_ptr(work.k_raw_q_idx, total_dl * f4, &mut flat)?;
+    ctx.give(d_ai);
+    ctx.give(d_aq);
+    ctx.unstage(s_ai);
+    ctx.unstage(s_aq);
+
+    let k_raw = flat[..idx_dim].to_vec();
+    let q_idx = flat[idx_dim..].to_vec();
+    Ok((k_raw, q_idx))
+}
+
+/// QSA post-indexer zero-sync GPU tail (Stage 3a.3): uploads sel, runs
+/// attention_sel -> mul_sigmoid_gate -> matvec_bf16(attn_output -> d_out),
+/// returning StreamHold with ZERO host syncs.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_qsa_tail_resident(
+    attn_k: &Kernel,
+    mul_sig_k: &Kernel,
+    matvec_bf16_k: &Kernel,
+    work: &QsaDevWork,
+    k_ptr: CUdeviceptr,
+    v_ptr: CUdeviceptr,
+    sel: &[f32],
+    w_attn_output: CUdeviceptr,
+    d_out: CUdeviceptr,
+    n_kv: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    dim: usize,
+    kq_scale: f32,
+    block_dim: u32,
+    ctx: &ExecCtx,
+) -> Result<crate::composites::StreamHold, CudaError> {
+    let f4 = std::mem::size_of::<f32>();
+    let stream = ctx.stream_handle();
+    let n_sel_b = sel.len() * f4;
+    let d_sel = ctx.scratch(n_sel_b)?;
+    let mut s_sel = ctx.stage(n_sel_b)?;
+    s_sel.fill(sel);
+    ctx.h2d_async(&d_sel, &s_sel)?;
+
+    // 1. attention_sel(q_normed, k_ptr, v_ptr, d_sel -> attn_out)
+    {
+        let mut aq = work.q_normed;
+        let mut ak = k_ptr;
+        let mut av = v_ptr;
+        let mut asel = d_sel.ptr();
+        let mut ao = work.attn_out;
+        let mut an_q: i32 = 1;
+        let mut an_kv: i32 = n_kv as i32;
+        let mut aq_h: i32 = n_head as i32;
+        let mut akv_h: i32 = n_head_kv as i32;
+        let mut ahd: i32 = head_dim as i32;
+        let mut ascale: f32 = kq_scale;
+        let args: [*mut std::ffi::c_void; 11] = [
+            &mut aq as *mut CUdeviceptr as *mut _,
+            &mut ak as *mut CUdeviceptr as *mut _,
+            &mut av as *mut CUdeviceptr as *mut _,
+            &mut asel as *mut CUdeviceptr as *mut _,
+            &mut ao as *mut CUdeviceptr as *mut _,
+            &mut an_q as *mut i32 as *mut _,
+            &mut an_kv as *mut i32 as *mut _,
+            &mut aq_h as *mut i32 as *mut _,
+            &mut akv_h as *mut i32 as *mut _,
+            &mut ahd as *mut i32 as *mut _,
+            &mut ascale as *mut f32 as *mut _,
+        ];
+        let (gx, bd) = warp_row_grid(n_head, block_dim);
+        attn_k.launch((gx, 1, 1), (bd, 1, 1), &args, stream)?;
+    }
+
+    // 2. mul_sigmoid_gate(attn_out, gate) in-place
+    {
+        let n_out = n_head * head_dim;
+        let mut ao = work.attn_out;
+        let mut ag = work.gate;
+        let mut an: i32 = n_out as i32;
+        let args: [*mut std::ffi::c_void; 3] = [
+            &mut ao as *mut CUdeviceptr as *mut _,
+            &mut ag as *mut CUdeviceptr as *mut _,
+            &mut an as *mut i32 as *mut _,
+        ];
+        let gx = (n_out as u32 + block_dim - 1) / block_dim;
+        mul_sig_k.launch((gx, 1, 1), (block_dim, 1, 1), &args, stream)?;
+    }
+
+    // 3. d_out = matvec_bf16(w_attn_output, attn_out) [dim x (n_head * head_dim)]
+    {
+        let mut aa = w_attn_output;
+        let mut ax = work.attn_out;
+        let mut ay = d_out;
+        let mut am: i32 = dim as i32;
+        let mut ak: i32 = (n_head * head_dim) as i32;
+        let args: [*mut std::ffi::c_void; 5] = [
+            &mut aa as *mut CUdeviceptr as *mut _,
+            &mut ax as *mut CUdeviceptr as *mut _,
+            &mut ay as *mut CUdeviceptr as *mut _,
+            &mut am as *mut i32 as *mut _,
+            &mut ak as *mut i32 as *mut _,
+        ];
+        let (gx, bd) = warp_row_grid(dim, block_dim);
+        matvec_bf16_k.launch((gx, 1, 1), (bd, 1, 1), &args, stream)?;
+    }
+
+    Ok(crate::composites::StreamHold {
+        scratch: vec![d_sel],
+        pinned: vec![s_sel],
+    })
+}
+
 pub fn gpu_qsa_norm_group(
     idx_k: &Kernel,
     qk_k: &Kernel,

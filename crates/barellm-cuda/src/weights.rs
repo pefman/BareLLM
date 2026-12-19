@@ -132,6 +132,10 @@ pub struct ResidentBlockRefs {
     pub index_q: Option<ResolvedMat>,
     /// Indexer key projection (matvec operand; full-attention layers only).
     pub index_k: Option<ResolvedMat>,
+    /// QSA small f32 norm weights kept resident for Stage 3a.3 (2.5 KiB/layer).
+    pub index_q_norm: Option<ResolvedMat>,
+    pub attn_q_norm: Option<ResolvedMat>,
+    pub attn_k_norm: Option<ResolvedMat>,
     /// Shared-expert gate `[n_ff × n_embd]`. `None` when the block has no
     /// shared expert (or the upload did not run).
     pub sh_gate: Option<ResolvedMat>,
@@ -296,6 +300,9 @@ pub struct ResidentBlock {
     attn_output: Option<MatBf16>,
     index_q: Option<MatBf16>,
     index_k: Option<MatBf16>,
+    index_q_norm: Option<Mat>,
+    attn_q_norm: Option<Mat>,
+    attn_k_norm: Option<Mat>,
     // Shared expert (BF16; present on all 40 Qwen4 layers).
     sh_gate: Option<MatBf16>,
     sh_up: Option<MatBf16>,
@@ -348,6 +355,9 @@ impl ResidentBlock {
             attn_output: None,
             index_q: None,
             index_k: None,
+            index_q_norm: None,
+            attn_q_norm: None,
+            attn_k_norm: None,
             sh_gate: None,
             sh_up: None,
             sh_down: None,
@@ -454,6 +464,24 @@ impl ResidentBlock {
                 cfg.indexer_key_dim,
                 dim,
             )?);
+            b.index_q_norm = Some(Mat::upload(
+                "index_q_norm",
+                required("index_q_norm", &blk.index_q_norm)?,
+                cfg.indexer_key_dim,
+                1,
+            )?);
+            b.attn_q_norm = Some(Mat::upload(
+                "attn_q_norm",
+                &required("attn_q_norm", &blk.attn_q_norm)?[..cfg.key_length],
+                cfg.key_length,
+                1,
+            )?);
+            b.attn_k_norm = Some(Mat::upload(
+                "attn_k_norm",
+                &required("attn_k_norm", &blk.attn_k_norm)?[..cfg.key_length],
+                cfg.key_length,
+                1,
+            )?);
         }
         Ok(b)
     }
@@ -479,6 +507,9 @@ impl ResidentBlock {
             attn_output: self.attn_output.as_ref().map(|m| m.resolved()),
             index_q: self.index_q.as_ref().map(|m| m.resolved()),
             index_k: self.index_k.as_ref().map(|m| m.resolved()),
+            index_q_norm: self.index_q_norm.as_ref().map(|m| m.resolved()),
+            attn_q_norm: self.attn_q_norm.as_ref().map(|m| m.resolved()),
+            attn_k_norm: self.attn_k_norm.as_ref().map(|m| m.resolved()),
             sh_gate: self.sh_gate.as_ref().map(|m| m.resolved()),
             sh_up: self.sh_up.as_ref().map(|m| m.resolved()),
             sh_down: self.sh_down.as_ref().map(|m| m.resolved()),

@@ -26,4 +26,5 @@
 | Stage 2b.2 | `1b54447` | 9.40 tok/s (6.811s) | 9.64 tok/s | 4,639 | 312 | GPU-resident GDN `ssm_state` (60 MiB) + `conv_hist` (2.88 MiB) + inplace conv roll (eliminated 120 MiB/tok PCIe ping-pong) |
 | Stage 2b.3 | `2458106` | 9.25 tok/s (6.921s) | 9.27 tok/s | 4,638 | 312 | `mmap` PLE n-gram table instead of serial `read_at` syscalls (within ~2% NVMe/page-cache jitter; wall time 38.56s) |
 | Stage 3a.1 | \`b454330\` | 9.73 tok/s (6.577s) | 9.96 tok/s | 4,638 | 162 | Zero-sync GPU-resident GDN block (fused \`gdn_gates\`, resident GDN 1D/conv weights, 9-kernel chain directly to \`act.block\`; -150 syncs/tok) |
-| Stage 3a.2 | (3a.2) | 10.18 tok/s (6.290s) | 10.43 tok/s | 4,639 | 82 | Zero-sync GPU MoE routed + shared expert + FFN combine directly in \`act.block\` (\`axpy_dev_scalar\`; -80 syncs/tok) |
+| Stage 3a.2 | `09306d2` | 10.18 tok/s (6.290s) | 10.43 tok/s | 4,639 | 82 | Zero-sync GPU MoE routed + shared expert + FFN combine directly in \`act.block\` (\`axpy_dev_scalar\`; -80 syncs/tok) |
+| Stage 3a.3 | (3a.3) | 10.07 tok/s (6.354s) | 10.36 tok/s | 4,638 | 52 | QSA resident GPU chain (split_wq_heads + norm/RoPE + D2D KV append + mul_sigmoid_gate + out proj -> act.block; -30 syncs/tok, 312 -> 52 total) |
