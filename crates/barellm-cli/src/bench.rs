@@ -278,22 +278,20 @@ fn run_bench(opts: &BenchOpts) -> i32 {
         let blocks = &gpu_ctx.blocks;
 
         let pf_t0 = Instant::now();
-        let mut logits = Vec::new();
-        for &tok in prompt_ids {
-            let mut ex = gpu_ctx.experts.borrow_mut();
-            logits = barellm_cuda::decode_token_gpu(
-                &gpu_ctx.gpu,
-                &model.config,
-                &model.ple,
-                &model.top,
-                |bid| blocks.block(bid).map_err(barellm_cuda::DecodeError::Other),
-                &ple_rows,
-                &mut state,
-                tok,
-                &mut *ex,
-            )
-            .map_err(|e| format!("prefill failed: {e}"))?;
-        }
+        let mut ex = gpu_ctx.experts.borrow_mut();
+        let mut logits = barellm_cuda::prefill_tokens_gpu(
+            &gpu_ctx.gpu,
+            &model.config,
+            &model.ple,
+            &model.top,
+            |bid| blocks.block(bid).map_err(barellm_cuda::DecodeError::Other),
+            &ple_rows,
+            &mut state,
+            prompt_ids,
+            &mut *ex,
+        )
+        .map_err(|e| format!("prefill failed: {e}"))?;
+        drop(ex);
         let prefill_s = pf_t0.elapsed().as_secs_f64();
         let ttft_ms = prefill_s * 1000.0;
 

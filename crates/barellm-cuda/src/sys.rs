@@ -94,6 +94,7 @@ unsafe extern "C" {
         kind: cudaMemcpyKind,
     ) -> cudaError_t;
     /// Synchronous variant of memcpy on a stream (stream may be null).
+    pub fn cudaMemsetAsync(devPtr: *mut c_void, value: i32, count: usize, stream: CUDAStream) -> i32;
     pub fn cudaMemcpyAsync(
         dst: *mut c_void,
         src: *const c_void,
@@ -226,4 +227,28 @@ unsafe extern "C" {
         kernel_params: *mut *mut c_void,
         extra: *mut *mut c_void,
     ) -> cudaError_t;
+}
+
+pub type cublasHandle_t = *mut c_void;
+pub type cublasStatus_t = i32;
+pub const CUBLAS_STATUS_SUCCESS: cublasStatus_t = 0;
+pub const CUBLAS_OP_N: i32 = 0;
+pub const CUBLAS_OP_T: i32 = 1;
+pub const CUDA_R_32F: i32 = 0;
+pub const CUDA_R_16BF: i32 = 14;
+pub const CUBLAS_COMPUTE_32F: i32 = 68;
+pub const CUBLAS_GEMM_DEFAULT: i32 = -1;
+
+unsafe extern "C" {
+    pub fn cublasCreate_v2(handle: *mut cublasHandle_t) -> cublasStatus_t;
+    pub fn cublasDestroy_v2(handle: cublasHandle_t) -> cublasStatus_t;
+    pub fn cublasSetStream_v2(handle: cublasHandle_t, stream: CUDAStream) -> cublasStatus_t;
+    pub fn cublasGemmEx(
+        handle: cublasHandle_t, transa: i32, transb: i32,
+        m: i32, n: i32, k: i32,
+        alpha: *const c_void, A: *const c_void, Atype: i32, lda: i32,
+        B: *const c_void, Btype: i32, ldb: i32,
+        beta: *const c_void, C: *mut c_void, Ctype: i32, ldc: i32,
+        computeType: i32, algo: i32,
+    ) -> cublasStatus_t;
 }

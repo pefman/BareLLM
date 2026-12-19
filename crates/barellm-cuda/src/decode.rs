@@ -432,6 +432,7 @@ pub struct DecodeGpu {
     gdn_dev: RefCell<Option<GdnDevState>>,
     /// Captured CUDA graphs per GDN layer (Stage 3b).
     gdn_graphs: RefCell<Vec<Option<GdnGraphEntry>>>,
+    pub(crate) prefill: RefCell<Option<crate::cublas::PrefillKernels>>,
 }
 
 impl DecodeGpu {
@@ -483,6 +484,7 @@ impl DecodeGpu {
             acts: RefCell::new(None),
             gdn_dev: RefCell::new(None),
             gdn_graphs: RefCell::new(Vec::new()),
+            prefill: RefCell::new(None),
             // Exec stream + scratch/pinned pools (todo #33). Stream creation
             // needs the CUDA context, which the caller establishes before
             // building DecodeGpu (CLI: `Cuda::init()` first).
@@ -2232,5 +2234,28 @@ mod tests {
             "launch/sync budget ok: launches {} syncs {} (budget {}) h2d {}",
             stats.launches, stats.syncs, SYNCS_PER_STEP_BUDGET, stats.h2d_copies
         );
+    }
+}
+impl DecodeGpu {
+    pub(crate) fn sync_gdn_dev(&self, gdn: &[barellm_core::model::graph::GdnLayerState], pos: usize) -> Result<Vec<(CUdeviceptr, CUdeviceptr)>> {
+        let mut slot = self.gdn_dev.borrow_mut();
+        let ptr = gdn.as_ptr() as usize;
+        match slot.as_mut() {
+            Some(dev) if dev.state_ptr == ptr && dev.next_pos == pos && dev.ssm_states.len() == gdn.len() => {}
+            Some(dev) if dev.ssm_states.len() == gdn.len() => {
+                dev.sync_from_host(gdn, pos)?;
+            }
+            _ => {
+                *slot = Some(GdnDevState::alloc_from_host(gdn, pos)?);
+            }
+        }
+        let dev = slot.as_ref().unwrap();
+        Ok(dev.ssm_states.iter().zip(dev.conv_hists.iter()).map(|(s, h)| (s.as_ptr(), h.as_ptr())).collect())
+    }
+
+    pub(crate) fn advance_gdn_dev_pos(&self, new_pos: usize) {
+        if let Some(dev) = self.gdn_dev.borrow_mut().as_mut() {
+            dev.next_pos = new_pos;
+        }
     }
 }

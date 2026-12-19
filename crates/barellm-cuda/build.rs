@@ -112,6 +112,7 @@ fn main() {
         // NVRTC: runtime compilation of kernel source strings to PTX. Lives in
         // the same toolkit lib dir as cudart.
         println!("cargo:rustc-link-lib=dylib=nvrtc");
+        println!("cargo:rustc-link-lib=dylib=cublas");
     } else {
         println!(
             "cargo:warning=barellm-cuda: found toolkit at {} but no libcudart.so under lib64/lib",

@@ -26,6 +26,8 @@
 
 pub mod barellm_expert_provider;
 pub mod composites;
+pub mod cublas;
+pub mod prefill;
 pub mod decode;
 pub mod device;
 pub mod kernels;
@@ -85,3 +87,5 @@ mod tests {
         }
     }
 }
+
+pub use prefill::prefill_tokens_gpu;

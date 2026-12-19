@@ -339,6 +339,25 @@ pub fn ple_forward(
     let mut value = vec![0.0f32; dim * nt];
     matmul_f32(w.w_value, dim, dim, emb, nt, &mut value);
 
+    ple_forward_from_kv(hidden, &key, &value, w, dim, hc, nt, eps, state)
+}
+
+/// Second half of ple_forward given precomputed key ([dim*hc, nt]) and
+/// value ([dim, nt]) projections (e.g. from GPU cuBLAS GEMM during prefill).
+#[allow(clippy::too_many_arguments)]
+pub fn ple_forward_from_kv(
+    hidden: &[f32],
+    key: &[f32],
+    value: &[f32],
+    w: &PleWeights,
+    dim: usize,
+    hc: usize,
+    nt: usize,
+    eps: f32,
+    state: &mut [f32],
+) -> Vec<f32> {
+    let hc_dim = dim * hc;
+
     // k3 = rms_norm_col3d(reshape_3d(key, dim, hc, nt), ple_norm_key)
     // key is [hc_dim, nt] = reshape_3d([dim, hc, nt]) row-major.
     let mut k3 = vec![0.0f32; dim * hc * nt];

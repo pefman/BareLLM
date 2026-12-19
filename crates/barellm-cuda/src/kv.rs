@@ -306,6 +306,95 @@ impl KvCacheManager {
     /// reused manager can carry a different compress ratio); a kpool change
     /// MID-run is a wiring bug the CPU path carries too (compress_ratios is
     /// fixed per model) — asserted, not papered over.
+    /// Append nt contiguous token-major K/V rows ([nt, row_len]) starting at cell_start.
+    pub fn try_append_kv_dev_batch(
+        &mut self,
+        layer: usize,
+        cell_start: usize,
+        nt: usize,
+        d_k: CUdeviceptr,
+        d_v: CUdeviceptr,
+        ctx: &ExecCtx,
+    ) -> Option<(CUdeviceptr, CUdeviceptr)> {
+        if !matches!(self.mode, KvMode::Device) || nt == 0 {
+            return None;
+        }
+        if self.slots.get(layer).is_none() {
+            return None;
+        }
+        if cell_start == 0 {
+            if let Some(slot) = self.slots.get_mut(layer) {
+                if slot.filled > 0 {
+                    slot.k = None;
+                    slot.v = None;
+                    slot.filled = 0;
+                    slot.cap = 0;
+                }
+            }
+        }
+        if self.slots[layer].filled != cell_start {
+            return None;
+        }
+        let need = cell_start + nt;
+        let row_bytes = self.row_len * F32_BYTES;
+        if self.slots[layer].cap < need {
+            let new_cap = if self.slots[layer].cap == 0 {
+                INITIAL_CELLS
+            } else {
+                self.slots[layer].cap.saturating_mul(2)
+            }
+            .max(need);
+            let cur_total: usize = self
+                .slots
+                .iter()
+                .map(|s| s.cap.saturating_mul(row_bytes).saturating_mul(2))
+                .sum();
+            let delta = new_cap
+                .saturating_sub(self.slots[layer].cap)
+                .saturating_mul(row_bytes)
+                .saturating_mul(2);
+            let free_now = crate::weights::free_vram().unwrap_or(0);
+            if !grow_ok(cur_total.saturating_add(delta), self.budget_bytes, free_now) {
+                return None;
+            }
+            if self.grow_layer(layer, new_cap).is_err() {
+                return None;
+            }
+        }
+        let slot = &self.slots[layer];
+        let k_base = slot.k.as_ref()?.as_ptr();
+        let v_base = slot.v.as_ref()?.as_ptr();
+        let byte_off = cell_start.saturating_mul(row_bytes);
+        let copy_bytes = nt.saturating_mul(row_bytes);
+        let stream = ctx.stream_handle();
+        let rc_k = unsafe {
+            crate::sys::cudaMemcpyAsync(
+                (k_base + byte_off) as *mut std::ffi::c_void,
+                d_k as *const std::ffi::c_void,
+                copy_bytes,
+                crate::sys::MEMCPY_DEVICE_TO_DEVICE,
+                stream,
+            )
+        };
+        if rc_k != crate::sys::CUDA_SUCCESS {
+            return None;
+        }
+        let rc_v = unsafe {
+            crate::sys::cudaMemcpyAsync(
+                (v_base + byte_off) as *mut std::ffi::c_void,
+                d_v as *const std::ffi::c_void,
+                copy_bytes,
+                crate::sys::MEMCPY_DEVICE_TO_DEVICE,
+                stream,
+            )
+        };
+        if rc_v != crate::sys::CUDA_SUCCESS {
+            return None;
+        }
+        self.slots[layer].filled = need;
+        Some((k_base, v_base))
+    }
+
     pub fn index_append(
         &mut self,
         layer: usize,

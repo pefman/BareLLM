@@ -335,6 +335,18 @@ pub(crate) trait Decoder {
         state: &mut barellm_core::model::graph::DecodeState,
         token: u32,
     ) -> std::result::Result<Vec<f32>, String>;
+
+    fn prefill(
+        &mut self,
+        state: &mut barellm_core::model::graph::DecodeState,
+        tokens: &[u32],
+    ) -> std::result::Result<Vec<f32>, String> {
+        let mut logits = Vec::new();
+        for &tok in tokens {
+            logits = self.decode(state, tok)?;
+        }
+        Ok(logits)
+    }
 }
 
 /// CPU reference decoder: a thin wrapper over
@@ -446,6 +458,25 @@ impl<'a> Decoder for GpuDecoder<'a> {
         }
         Ok(logits)
     }
+
+    fn prefill(
+        &mut self,
+        state: &mut barellm_core::model::graph::DecodeState,
+        tokens: &[u32],
+    ) -> std::result::Result<Vec<f32>, String> {
+        barellm_cuda::prefill_tokens_gpu(
+            self.gpu,
+            self.config,
+            self.ple,
+            self.top,
+            &mut *self.load_block,
+            self.ple_rows,
+            state,
+            tokens,
+            &mut *self.experts.borrow_mut(),
+        )
+        .map_err(|e| e.to_string())
+    }
 }
 
 /// Run the prefill + greedy/temperature sample loop against any [`Decoder`],
@@ -478,22 +509,18 @@ pub(crate) fn run_decode<D: Decoder>(
     // The window is prompt + generated. A prompt past it never enters the
     // KV. A prompt that fills it generates nothing.
     let max_tokens = generation_room(prompt_ids.len(), max_tokens, context_tokens)?;
-    // Prefill: every prompt token except the last advances the state; the last
-    // token's logits seed generation.
-    for &id in prompt_ids.iter().take(prompt_ids.len().saturating_sub(1)) {
-        if id < 0 {
-            continue;
-        }
-        decoder
-            .decode(state, id as u32)
-            .map_err(|e| format!("prompt decode failed: {e}"))?;
-    }
-
-    // Decode the final prompt token to obtain the next-token logits.
-    let last_id = prompt_ids[prompt_ids.len() - 1].max(0) as u32;
+    // Prefill: feed all valid prompt tokens in one batched prefill call
+    // (falls back to sequential decode for CPU or 1-token prompts).
+    let mut pf_tokens: Vec<u32> = prompt_ids
+        .iter()
+        .take(prompt_ids.len().saturating_sub(1))
+        .filter(|&&id| id >= 0)
+        .map(|&id| id as u32)
+        .collect();
+    pf_tokens.push(prompt_ids[prompt_ids.len() - 1].max(0) as u32);
     let mut last_logits = decoder
-        .decode(state, last_id)
-        .map_err(|e| format!("seed decode failed: {e}"))?;
+        .prefill(state, &pf_tokens)
+        .map_err(|e| format!("prefill failed: {e}"))?;
 
     let mut rng = if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed };
 
