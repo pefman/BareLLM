@@ -31,8 +31,9 @@ use crate::kernels::{
 };
 use crate::kv::{KvAppend, KvCacheManager};
 use crate::moe_forward::{
-    Expert, MoeKernels, launch_matvec, moe_forward_gpu, moe_forward_gpu_dev, shared_expert_ffn_gpu,
-    shared_expert_ffn_gpu_dev,
+    Expert, MoeKernels, launch_matvec, moe_forward_gpu, moe_forward_gpu_dev,
+    moe_forward_gpu_dev_into, moe_forward_gpu_into, shared_expert_ffn_gpu,
+    shared_expert_ffn_gpu_dev_add,
 };
 use crate::sys::CUdeviceptr;
 use crate::weights::{ResidencyState, ResolvedMat, ResidentBlockRefs};
@@ -834,69 +835,45 @@ where
         // `moe_ready` yields either host slices (default; uploaded per call) or
         // device pointers (VRAM-resident; read in place across tokens). Both
         // path run the same parity kernels, so the arithmetic is identical.
-        let moe_start = std::time::Instant::now();
-        let mut ffn_out = match experts.moe_ready(bid, &ids)? {
-            MoEReady::Host(bundle) => {
-                let expert_refs: Vec<Option<Expert<'_>>> = bundle
-                    .routed
-                    .iter()
-                    .map(|o| {
-                        o.map(|(g, u, d)| Expert {
-                            gate: g,
-                            up: u,
-                            down: d,
-                        })
-                    })
-                    .collect();
-                moe_forward_gpu(
-                    &gpu.moe,
-                    &[],
-                    &expert_refs,
-                    &ids,
-                    &weights,
-                    &gpu.exec,
-                    Some((act.ws.mixed, dim)),
-                )?
-            }
-            MoEReady::Dev(dev_experts) => moe_forward_gpu_dev(
-                &gpu.moe,
-                &[],
-                &dev_experts,
-                &ids,
-                &weights,
-                &gpu.exec,
-                Some((act.ws.mixed, dim)),
-            )?,
-        };
-        let moe_elapsed = moe_start.elapsed();
-        if debug {
-            debug_emit(&format!(
-                "[TIMING] block {bid} MoE (experts + forward): {:.3}s",
-                moe_elapsed.as_secs_f64()
-            ));
-        }
-
-        // Shared expert add. Resident weights are read in place (one upload
-        // per block, with the trunk). Streaming falls back to staging them
-        // from the host block, which needs `mixed` on the host. The weighted
-        // add stays on the host, matching the CPU tail.
-        if !blk.sh_gate.is_empty()
+        let has_shared = !blk.sh_gate.is_empty()
             && !blk.sh_up.is_empty()
             && !blk.sh_down.is_empty()
-            && !blk.ffn_gate_inp_shexp.is_empty()
-        {
-            let n_embd = dim;
-            let n_ff = blk.sh_gate.len() / n_embd;
-            let resident = bw.and_then(|b| {
-                match (b.ffn_gate_shexp, b.sh_gate, b.sh_up, b.sh_down) {
-                    (Some(score), Some(gate), Some(up), Some(down)) => {
-                        Some((score, gate, up, down))
-                    }
-                    _ => None,
+            && !blk.ffn_gate_inp_shexp.is_empty();
+        let resident_shared = if has_shared {
+            bw.and_then(|b| match (b.ffn_gate_shexp, b.sh_gate, b.sh_up, b.sh_down) {
+                (Some(score), Some(gate), Some(up), Some(down)) => Some((score, gate, up, down)),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        let dev_ffn_path = !has_shared || resident_shared.is_some();
+
+        let moe_start = std::time::Instant::now();
+        let mut ffn_out: Vec<f32> = Vec::new();
+        if dev_ffn_path {
+            // Zero-sync GPU MoE routed + shared expert add directly into act.block (Stage 3a.2).
+            let moe_hold = match experts.moe_ready(bid, &ids)? {
+                MoEReady::Host(bundle) => {
+                    let expert_refs: Vec<Option<Expert<'_>>> = bundle
+                        .routed
+                        .iter()
+                        .map(|o| o.map(|(g, u, d)| Expert { gate: g, up: u, down: d }))
+                        .collect();
+                    moe_forward_gpu_into(
+                        &gpu.moe, &[], &expert_refs, &ids, &weights, &gpu.exec,
+                        Some((act.ws.mixed, dim)), act.block,
+                    )?
                 }
-            });
-            let (s, e2) = if let Some((score, gate, up, down)) = resident {
-                shared_expert_ffn_gpu_dev(
+                MoEReady::Dev(dev_experts) => moe_forward_gpu_dev_into(
+                    &gpu.moe, &[], &dev_experts, &ids, &weights, &gpu.exec,
+                    Some((act.ws.mixed, dim)), act.block,
+                )?,
+            };
+            hold.append(moe_hold);
+            if let Some((score, gate, up, down)) = resident_shared {
+                let n_ff = blk.sh_gate.len() / dim;
+                let sh_hold = shared_expert_ffn_gpu_dev_add(
                     &gpu.moe,
                     &gpu.sigmoid,
                     act.ws.mixed,
@@ -904,15 +881,38 @@ where
                     gate.ptr,
                     up.ptr,
                     down.ptr,
-                    n_embd,
+                    act.block,
+                    dim,
                     n_ff,
                     bd,
                     &gpu.exec,
-                )?
-            } else {
+                )?;
+                hold.append(sh_hold);
+            }
+        } else {
+            ffn_out = match experts.moe_ready(bid, &ids)? {
+                MoEReady::Host(bundle) => {
+                    let expert_refs: Vec<Option<Expert<'_>>> = bundle
+                        .routed
+                        .iter()
+                        .map(|o| o.map(|(g, u, d)| Expert { gate: g, up: u, down: d }))
+                        .collect();
+                    moe_forward_gpu(
+                        &gpu.moe, &[], &expert_refs, &ids, &weights, &gpu.exec,
+                        Some((act.ws.mixed, dim)),
+                    )?
+                }
+                MoEReady::Dev(dev_experts) => moe_forward_gpu_dev(
+                    &gpu.moe, &[], &dev_experts, &ids, &weights, &gpu.exec,
+                    Some((act.ws.mixed, dim)),
+                )?,
+            };
+            if has_shared {
+                let n_embd = dim;
+                let n_ff = blk.sh_gate.len() / n_embd;
                 let mut mixed_host = vec![0.0f32; dim];
                 gpu.exec.d2h_sync_ptr(act.ws.mixed, act.mixed_bytes, &mut mixed_host)?;
-                shared_expert_ffn_gpu(
+                let (s, e2) = shared_expert_ffn_gpu(
                     &gpu.moe,
                     &gpu.sigmoid,
                     &mixed_host,
@@ -924,19 +924,28 @@ where
                     n_ff,
                     bd,
                     &gpu.exec,
-                )?
-            };
-            for i in 0..n_embd {
-                ffn_out[i] += s * e2[i];
+                )?;
+                for i in 0..n_embd {
+                    ffn_out[i] += s * e2[i];
+                }
             }
+        }
+        let moe_elapsed = moe_start.elapsed();
+        if debug {
+            debug_emit(&format!(
+                "[TIMING] block {bid} MoE (experts + forward): {:.3}s",
+                moe_elapsed.as_secs_f64()
+            ));
         }
 
         // ---- FFN combine (hc_combine) ----
-        // Queued, not synced. The next block's GDN/QSA download, or the
+        // Queued, not synced. The next block's QSA/router download, or the
         // final logits download, drains it. `inject` stays valid until this
         // kernel runs: the next mix is launched after it on this stream.
         if ffn_inject {
-            h2d_into(&gpu.exec, act.block, act.block_bytes, &ffn_out, &mut hold)?;
+            if !dev_ffn_path {
+                h2d_into(&gpu.exec, act.block, act.block_bytes, &ffn_out, &mut hold)?;
+            }
             gpu_hc_combine_dev(
                 &gpu.hc_mix,
                 act.res,
@@ -1813,8 +1822,8 @@ mod tests {
     // Totals: launches 144 + 33 + 11 + 9 = 197, pinned exactly.
     // Syncs 12 + 15 + 4 + 1 = 32 (GDN 15, QSA 4, router 4, moe 4,
     // shared 4, logits 1), pinned with `<=`.
-    const LAUNCHES_PER_STEP: u64 = 191;
-    const SYNCS_PER_STEP_BUDGET: u64 = 17;
+    const LAUNCHES_PER_STEP: u64 = 195;
+    const SYNCS_PER_STEP_BUDGET: u64 = 9;
 
     /// gpu-gated: one synthetic decode step with the launch counter on — the
     /// launch count must stay at the design value and the sync count must

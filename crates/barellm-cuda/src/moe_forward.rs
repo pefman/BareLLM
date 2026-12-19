@@ -70,6 +70,7 @@
 //! = `h = swiglu_split(matvec(gate), matvec(up)); out = matvec(down, h)`
 //! (`barellm-core/src/ops/moe.rs`).
 
+use crate::composites::StreamHold;
 use crate::device::{CudaError, ExecCtx, Pinned, Scratch};
 use crate::kernels::Kernel;
 use crate::sys::{cudaGetLastError, CUDA_SUCCESS, CUdeviceptr};
@@ -172,6 +173,23 @@ struct SlotWeights {
 /// projections, SwiGLU for the gated activation) + the fused top-k
 /// accumulation kernel (todo #36). Held together so the driver compiles them
 /// once and reuses them across every expert/token.
+
+/// In-place scaled vector add with device scalar (Stage 3a.2):
+/// dst[i] += (*scale_ptr) * src[i]. Lets shared_expert_ffn_gpu_dev_add
+/// accumulate directly into act.block on GPU with zero host sync.
+pub const AXPY_DEV_SCALAR_KERNEL_SRC: &str = r#"
+extern "C" __global__ void axpy_dev_scalar(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    const float* __restrict__ scale_ptr,
+    int n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dst[i] += (*scale_ptr) * src[i];
+}
+"#;
+
 pub struct MoeKernels {
     /// Compiled `matvec_f32` (from [`MATVEC_KERNEL_SRC`](crate::kernels::MATVEC_KERNEL_SRC)).
     pub matvec: Kernel,
@@ -190,6 +208,8 @@ pub struct MoeKernels {
     /// [`MOE_ACCUM_KERNEL_SRC`](crate::kernels::MOE_ACCUM_KERNEL_SRC)): the
     /// fused top-k accumulation (todo #36).
     pub accum: Kernel,
+    /// Compiled axpy_dev_scalar for zero-sync shared-expert add (Stage 3a.2).
+    pub axpy_dev: Kernel,
     /// Thread-block size for the launches.
     pub block_dim: u32,
 }
@@ -212,6 +232,7 @@ impl MoeKernels {
         )?;
         let swiglu = Kernel::load(crate::kernels::SWIGLU_KERNEL_SRC, "swiglu_split", arch)?;
         let accum = Kernel::load(crate::kernels::MOE_ACCUM_KERNEL_SRC, "moe_accumulate", arch)?;
+        let axpy_dev = Kernel::load(AXPY_DEV_SCALAR_KERNEL_SRC, "axpy_dev_scalar", arch)?;
         Ok(Self {
             matvec,
             matvec_bf16,
@@ -219,6 +240,7 @@ impl MoeKernels {
             matvec_packed_batch,
             swiglu,
             accum,
+            axpy_dev,
             block_dim,
         })
     }
@@ -502,8 +524,9 @@ fn moe_forward_fused(
     ctx: &ExecCtx,
     mut keep_scratch: Vec<Scratch>,
     mut keep_pinned: Vec<Pinned>,
+    d_out: Option<CUdeviceptr>,
     op: &'static str,
-) -> Result<Vec<f32>, CudaError> {
+) -> Result<(Vec<f32>, StreamHold), CudaError> {
     let k = slots.len();
     let bd = kern.block_dim;
     let nf4 = std::mem::size_of::<f32>();
@@ -651,8 +674,11 @@ fn moe_forward_fused(
     keep_scratch.push(dw);
     keep_pinned.push(swst);
 
-    // 4. ONE accumulation launch: out[i] = Σ_j w_j·e_j[i] (j-serial, the
-    //    pre-#36 host loop's order on the device).
+    // 4. ONE accumulation launch: out[i] = Σ_j w_j·e_j[i] (j-serial).
+    if let Some(d_out_ptr) = d_out {
+        launch_accumulate(&kern.accum, de_ptr, dw_ptr, d_out_ptr, n_embd, k, bd, ctx, op)?;
+        return Ok((Vec::new(), StreamHold { scratch: keep_scratch, pinned: keep_pinned }));
+    }
     let dout = ctx.scratch(ne4)?;
     let dout_ptr = dout.ptr();
     launch_accumulate(&kern.accum, de_ptr, dw_ptr, dout_ptr, n_embd, k, bd, ctx, op)?;
@@ -668,7 +694,7 @@ fn moe_forward_fused(
     for p in keep_pinned {
         ctx.unstage(p);
     }
-    Ok(out)
+    Ok((out, StreamHold::new()))
 }
 
 /// GPU routed-expert MoE forward matching [`barellm_core::ops::moe::moe_forward`]'s
@@ -778,8 +804,62 @@ pub fn moe_forward_gpu(
         ctx,
         keep_scratch,
         keep_pinned,
+        None,
         "moe_forward_gpu",
     )
+    .map(|(v, _)| v)
+}
+
+/// Zero-sync variant of moe_forward_gpu writing directly into d_out on GPU (Stage 3a.2).
+pub fn moe_forward_gpu_into(
+    kern: &MoeKernels,
+    x: &[f32],
+    experts: &[Option<Expert<'_>>],
+    ids: &[usize],
+    weights: &[f32],
+    ctx: &ExecCtx,
+    x_dev: Option<(CUdeviceptr, usize)>,
+    d_out: CUdeviceptr,
+) -> Result<StreamHold, CudaError> {
+    let n_embd = if let Some((_, n)) = x_dev {
+        n
+    } else if x.is_empty() {
+        return Err(CudaError {
+            code: -1,
+            message: "moe_forward_gpu_into: x is empty".into(),
+            context: "moe_forward_gpu_into",
+        });
+    } else {
+        x.len()
+    };
+    if ids.is_empty() {
+        let zeros = vec![0.0f32; n_embd];
+        let nb = n_embd * std::mem::size_of::<f32>();
+        let mut st = ctx.stage(nb)?;
+        st.fill(&zeros);
+        ctx.h2d_async_ptr(d_out, nb, &st)?;
+        return Ok(StreamHold { scratch: Vec::new(), pinned: vec![st] });
+    }
+    let mut slots: Vec<SlotWeights> = Vec::with_capacity(ids.len());
+    let mut keep_scratch: Vec<Scratch> = Vec::with_capacity(3 * ids.len());
+    let mut keep_pinned: Vec<Pinned> = Vec::with_capacity(3 * ids.len());
+    for &id in ids {
+        let ex = experts.get(id).and_then(|o| o.as_ref()).ok_or_else(|| CudaError {
+            code: -1,
+            message: format!("moe_forward_gpu_into: expert {id} not resident/fetched"),
+            context: "moe_forward_gpu_into",
+        })?;
+        let n_ff = ex.gate.len() / n_embd;
+        let gate = stage_weight(ctx, ex.gate, &mut keep_scratch, &mut keep_pinned)?;
+        let up = stage_weight(ctx, ex.up, &mut keep_scratch, &mut keep_pinned)?;
+        let down = stage_weight(ctx, ex.down, &mut keep_scratch, &mut keep_pinned)?;
+        slots.push(SlotWeights { gate, up, down, n_ff, format: SlotFormat::F32 });
+    }
+    let (_, hold) = moe_forward_fused(
+        kern, n_embd, x, x_dev.map(|(p, _)| p), &slots, weights, ctx, keep_scratch, keep_pinned,
+        Some(d_out), "moe_forward_gpu_into",
+    )?;
+    Ok(hold)
 }
 
 /// GPU routed-expert MoE forward with **VRAM-resident** expert weights —
@@ -888,8 +968,67 @@ pub fn moe_forward_gpu_dev(
         ctx,
         Vec::new(),
         Vec::new(),
+        None,
         "moe_forward_gpu_dev",
     )
+    .map(|(v, _)| v)
+}
+
+/// Zero-sync variant of moe_forward_gpu_dev writing directly into d_out on GPU (Stage 3a.2).
+pub fn moe_forward_gpu_dev_into(
+    kern: &MoeKernels,
+    x: &[f32],
+    experts: &[Option<ExpertDev>],
+    ids: &[usize],
+    weights: &[f32],
+    ctx: &ExecCtx,
+    x_dev: Option<(CUdeviceptr, usize)>,
+    d_out: CUdeviceptr,
+) -> Result<StreamHold, CudaError> {
+    let n_embd = if let Some((_, n)) = x_dev {
+        n
+    } else if x.is_empty() {
+        return Err(CudaError {
+            code: -1,
+            message: "moe_forward_gpu_dev_into: x is empty".into(),
+            context: "moe_forward_gpu_dev_into",
+        });
+    } else {
+        x.len()
+    };
+    if ids.is_empty() {
+        let zeros = vec![0.0f32; n_embd];
+        let nb = n_embd * std::mem::size_of::<f32>();
+        let mut st = ctx.stage(nb)?;
+        st.fill(&zeros);
+        ctx.h2d_async_ptr(d_out, nb, &st)?;
+        return Ok(StreamHold { scratch: Vec::new(), pinned: vec![st] });
+    }
+    let mut slots: Vec<SlotWeights> = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let ex = experts.get(id).and_then(|o| o.as_ref()).ok_or_else(|| CudaError {
+            code: -1,
+            message: format!("moe_forward_gpu_dev_into: expert {id} not resident/fetched"),
+            context: "moe_forward_gpu_dev_into",
+        })?;
+        let (gate, up, down, n_ff, format) = match *ex {
+            ExpertDev::F32 { gate, up, down, n_ff, .. } => (gate, up, down, n_ff, SlotFormat::F32),
+            ExpertDev::Packed { gate, up, down, n_ff, .. } => (gate, up, down, n_ff, SlotFormat::Packed),
+        };
+        if n_ff == 0 {
+            return Err(CudaError {
+                code: -1,
+                message: "moe_forward_gpu_dev_into: n_ff is zero".into(),
+                context: "moe_forward_gpu_dev_into",
+            });
+        }
+        slots.push(SlotWeights { gate, up, down, n_ff, format });
+    }
+    let (_, hold) = moe_forward_fused(
+        kern, n_embd, x, x_dev.map(|(p, _)| p), &slots, weights, ctx, Vec::new(), Vec::new(),
+        Some(d_out), "moe_forward_gpu_dev_into",
+    )?;
+    Ok(hold)
 }
 
 /// GPU shared-expert FFN + gate scalar (todo #36): the shared term the decode
@@ -1075,6 +1214,80 @@ pub fn shared_expert_ffn_gpu_dev(
     }
     Ok((s, e2))
 }
+/// Zero-sync GPU shared-expert FFN add (Stage 3a.2): computes
+/// d_out[i] += sigmoid(score . x) * shared_ffn(x)[i] directly into d_out on GPU.
+#[allow(clippy::too_many_arguments)]
+pub fn shared_expert_ffn_gpu_dev_add(
+    kern: &MoeKernels,
+    sigmoid: &Kernel,
+    x_ptr: CUdeviceptr,
+    score: CUdeviceptr,
+    gate: CUdeviceptr,
+    up: CUdeviceptr,
+    down: CUdeviceptr,
+    d_out: CUdeviceptr,
+    n_embd: usize,
+    n_ff: usize,
+    block_dim: u32,
+    ctx: &ExecCtx,
+) -> Result<StreamHold, CudaError> {
+    if n_ff == 0 || n_embd == 0 {
+        return Err(CudaError {
+            code: -1,
+            message: "shared_expert_ffn_gpu_dev_add: empty shape".into(),
+            context: "shared_expert_ffn_gpu_dev_add",
+        });
+    }
+    let bd = block_dim;
+    let nf4 = std::mem::size_of::<f32>();
+    let ne4 = n_embd * nf4;
+    let nff4 = n_ff * nf4;
+    let op = "shared_expert_ffn_gpu_dev_add";
+    let mut ks: Vec<Scratch> = Vec::with_capacity(5);
+
+    let dg = ctx.scratch(nff4)?;
+    let dg_ptr = dg.ptr();
+    ks.push(dg);
+    let du = ctx.scratch(nff4)?;
+    let du_ptr = du.ptr();
+    ks.push(du);
+    let dh = ctx.scratch(nff4)?;
+    let dh_ptr = dh.ptr();
+    ks.push(dh);
+    let ddot = ctx.scratch(nf4)?;
+    let ddot_ptr = ddot.ptr();
+    ks.push(ddot);
+    let dacc = ctx.scratch(ne4 + nf4)?;
+    let dacc_ptr = dacc.ptr();
+    ks.push(dacc);
+
+    let mv = &kern.matvec_bf16;
+    launch_matvec(mv, score, 1, n_embd, x_ptr, ddot_ptr, bd, ctx, op)?;
+    launch_sigmoid(sigmoid, ddot_ptr, dacc_ptr + ne4, 1, bd, ctx, op)?;
+    launch_matvec(mv, gate, n_ff, n_embd, x_ptr, dg_ptr, bd, ctx, op)?;
+    launch_matvec(mv, up, n_ff, n_embd, x_ptr, du_ptr, bd, ctx, op)?;
+    launch_swiglu(&kern.swiglu, dg_ptr, du_ptr, dh_ptr, n_ff, bd, ctx, op)?;
+    launch_matvec(mv, down, n_embd, n_ff, dh_ptr, dacc_ptr, bd, ctx, op)?;
+
+    // d_out[i] += s * e2[i] on GPU
+    {
+        let mut adst = d_out;
+        let mut asrc = dacc_ptr;
+        let mut ascale = dacc_ptr + ne4;
+        let mut an: i32 = n_embd as i32;
+        let args: [*mut std::ffi::c_void; 4] = [
+            &mut adst as *mut CUdeviceptr as *mut _,
+            &mut asrc as *mut CUdeviceptr as *mut _,
+            &mut ascale as *mut CUdeviceptr as *mut _,
+            &mut an as *mut i32 as *mut _,
+        ];
+        let gx = (n_embd as u32 + bd - 1) / bd;
+        kern.axpy_dev.launch((gx, 1, 1), (bd, 1, 1), &args, ctx.stream_handle())?;
+    }
+
+    Ok(StreamHold { scratch: ks, pinned: Vec::new() })
+}
+
 
 // ---------------------------------------------------------------------------
 // Packed NVFP4 matvec (todo #73)
