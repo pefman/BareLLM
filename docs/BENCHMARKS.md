@@ -32,7 +32,7 @@
 | Stage 3c.1 | `8f8ef29` | 26.31 tok/s (2.433s) | 27.73 tok/s | 4,639 | 52 | Profiled with CUDA events (BARELLM_PROFILE=1) + dispatched hc_mix n=1 matmul to coalesced warp-per-row matvec_f32 (2.59x speedup!) |
 | Stage 3c.2 | `a22326e` | 32.11 tok/s (1.993s) | 35.87 tok/s | 4,638 | 52 | Single-pass coalesced register-resident gdn_decode_step (hd=128) + parallel warp-reduced rms_norm_col3d (10.3x baseline!) |
 | Stage 3c.3 | (3c.3) | 29.93 tok/s (2.139s) | 32.72 tok/s | 4,638 | 52 | Double-buffered pinned H2D + cudaEventRecord/cudaStreamWaitEvent (non-blocking miss wait) + O(1) LFU-LRU hit tracking; ensure_vram -21% (7.82 -> 6.17ms, steady 4.95 -> 4.00ms) |
-| Stage 4a | (4a) | 31.24 tok/s (2.049s, med/3) | 33.76 tok/s | 4,639 | 52 | Flash-Decoding multi-warp parallel-KV `attention_sel` (1 block/head, 8-16 warps/block + `float4` K/V loads); 512-tok steady +14.3% (20.21 -> 23.09 tok/s) |
+| Stage 4a | `ed3e681` | 31.24 tok/s (2.049s, med/3) | 33.76 tok/s | 4,639 | 52 | Flash-Decoding multi-warp parallel-KV `attention_sel` (1 block/head, 8-16 warps/block + `float4` K/V loads); 512-tok steady +14.3% (20.21 -> 23.09 tok/s) |
 
 ## 3-Run Median Benchmarks (64 & 512 Tokens)
 
@@ -41,4 +41,5 @@ Same prompt (`"Explain the theory of relativity in simple terms."`, `--seed 42 -
 | Stage | Commit | 64-tok Overall (med/3) | 64-tok Steady (med/3) | 512-tok Overall (med/3) | 512-tok Steady (med/3) | Prefill (58 tok, med/3) | VRAM Slots | Summary |
 |---|---|---:|---:|---:|---:|---:|---:|---|
 | Stage 3c.3 (baseline for Stage 4) | `ccebb70` | 29.52 tok/s (2.168s) | 31.62 tok/s | 22.51 tok/s (22.748s) | 20.21 tok/s | 16.63 / 22.21 tok/s | 4,638 | Pre-Stage-4 3-run median baseline (64 & 512 tok) |
-| Stage 4a | (4a) | 31.24 tok/s (2.049s) | 33.76 tok/s | 23.93 tok/s (21.399s) | 23.09 tok/s | 16.21 / 15.10 tok/s | 4,639 | Flash-Decoding multi-warp parallel-KV `attention_sel` + `float4` K/V loads |
+| Stage 4a | `ed3e681` | 31.24 tok/s (2.049s) | 33.76 tok/s | 23.93 tok/s (21.399s) | 23.09 tok/s | 16.21 / 15.10 tok/s | 4,639 | Flash-Decoding multi-warp parallel-KV `attention_sel` + `float4` K/V loads |
+| Stage 4b | (4b) | 31.97 tok/s (2.002s) | 35.05 tok/s | 24.98 tok/s (20.495s) | 24.35 tok/s | 14.64 / 17.84 tok/s | 4,811 | BF16 resident `hc` weights (-685 MiB VRAM, +172 slots) + fused `scale_split_silu`, `hc_sigmoid_mul_reduce`, `hc_combine_raw_f32` (-320 launches/tok) |

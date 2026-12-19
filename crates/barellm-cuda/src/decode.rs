@@ -799,10 +799,10 @@ where
                                     &HcMlpGpu {
                                         w_norm: &blk.hc_attn_norm,
                                         w_norm_dev: Some(b.hc_attn_norm.ptr),
-                                        w_up: WeightSrc::Dev { ptr: b.hc_attn_up.ptr, rows: b.hc_attn_up.rows, cols: b.hc_attn_up.cols },
+                                        w_up: weight_src(&blk.hc_attn_up, Some(b.hc_attn_up)),
                                         w_down: None,
                                         w_inject: None,
-                                        w_down_inject: Some(WeightSrc::Dev { ptr: b.hc_attn_down_inject.ptr, rows: b.hc_attn_down_inject.rows, cols: b.hc_attn_down_inject.cols }),
+                                        w_down_inject: Some(weight_src(&blk.hc_attn_down_inject, Some(b.hc_attn_down_inject))),
                                     },
                                     dim, hc, nt, cfg.rms_eps, &act.ws, &gpu.exec,
                                 )?;
@@ -825,10 +825,10 @@ where
                                     &HcMlpGpu {
                                         w_norm: &blk.hc_ffn_norm,
                                         w_norm_dev: Some(b.hc_ffn_norm.ptr),
-                                        w_up: WeightSrc::Dev { ptr: b.hc_ffn_up.ptr, rows: b.hc_ffn_up.rows, cols: b.hc_ffn_up.cols },
+                                        w_up: weight_src(&blk.hc_ffn_up, Some(b.hc_ffn_up)),
                                         w_down: None,
                                         w_inject: None,
-                                        w_down_inject: Some(WeightSrc::Dev { ptr: b.hc_ffn_down_inject.ptr, rows: b.hc_ffn_down_inject.rows, cols: b.hc_ffn_down_inject.cols }),
+                                        w_down_inject: Some(weight_src(&blk.hc_ffn_down_inject, Some(b.hc_ffn_down_inject))),
                                     },
                                     dim, hc, nt, cfg.rms_eps, &act.ws, &gpu.exec,
                                 )?;
@@ -2159,7 +2159,7 @@ mod tests {
     // Totals: launches 144 + 33 + 11 + 9 = 197, pinned exactly.
     // Syncs 12 + 15 + 4 + 1 = 32 (GDN 15, QSA 4, router 4, moe 4,
     // shared 4, logits 1), pinned with `<=`.
-    const LAUNCHES_PER_STEP: u64 = 196;
+    const LAUNCHES_PER_STEP: u64 = 161;
     const SYNCS_PER_STEP_BUDGET: u64 = 6;
 
     /// gpu-gated: one synthetic decode step with the launch counter on — the

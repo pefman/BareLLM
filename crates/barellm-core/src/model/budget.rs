@@ -546,13 +546,13 @@ pub fn resident_vram_bytes(cfg: &ModelConfig, top: &TopWeights) -> u64 {
     let hc = cfg.hc_count;
     let lr = cfg.hc_lowrank;
     let mut bytes = 0usize;
-    // Top: logits output (BF16 = 2 B/elem) + head-mix up/down (f32 = 4 B/elem).
+    // Top: logits output + head-mix up/down (all BF16 = 2 B/elem).
     bytes += top.output.len() * 2;
-    bytes += top.out_hc_up.len() * 4;
-    bytes += top.out_hc_down.len() * 4;
-    // Per block: hc mixes (f32 = 4 B/elem) + router & shared expert (BF16 = 2 B/elem).
+    bytes += top.out_hc_up.len() * 2;
+    bytes += top.out_hc_down.len() * 2;
+    // Per block: hc mixes + router & shared expert (all BF16 = 2 B/elem).
     let shared = (cfg.n_ff_shared * dim * 3 + dim) * 2;
-    let common = (hc_dim * lr * 2 + (lr + hc) * hc_dim * 2) * 4
+    let common = (hc_dim * lr * 2 + (lr + hc) * hc_dim * 2) * 2
         + (cfg.n_experts * dim) * 2
         + shared;
     // GDN extras (BF16 = 2 B/elem): qkv+z gate, beta+alpha, output projection.
@@ -1202,7 +1202,7 @@ Buffers:          100000 kB\n";
         let top = top_stub(2, 2048, 16, 16);
         // Blocks 7,125,401,600 (the pre-shared-expert 6,621,757,440 plus
         // 40 × 12,591,104 of shared gate/up/down/score) + stub top 16,512.
-        assert_eq!(resident_vram_bytes(&cfg, &top), 4_239_040_640);
+        assert_eq!(resident_vram_bytes(&cfg, &top), 3_562_709_056);
     }
 
     fn qwen_cfg() -> ModelConfig {

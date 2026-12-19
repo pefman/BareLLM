@@ -249,9 +249,9 @@ pub struct ResidentTop {
     /// `output.weight` `[vocab_size × n_embd]` — BF16 logits matvec.
     output: MatBf16,
     /// `output_hc_up.weight` `[hc_dim × hc_lr]` (f32 matmul).
-    out_hc_up: Mat,
+    out_hc_up: MatBf16,
     /// `output_hc_down.weight` `[hc_lr × hc_dim]` (f32 matmul).
-    out_hc_down: Mat,
+    out_hc_down: MatBf16,
 }
 
 impl ResidentTop {
@@ -261,8 +261,8 @@ impl ResidentTop {
         let lr = cfg.hc_lowrank;
         Ok(ResidentTop {
             output: MatBf16::upload("output", &top.output, top.vocab_size, dim)?,
-            out_hc_up: Mat::upload("output_hc_up", &top.out_hc_up, hc_dim, lr)?,
-            out_hc_down: Mat::upload("output_hc_down", &top.out_hc_down, lr, hc_dim)?,
+            out_hc_up: MatBf16::upload("output_hc_up", &top.out_hc_up, hc_dim, lr)?,
+            out_hc_down: MatBf16::upload("output_hc_down", &top.out_hc_down, lr, hc_dim)?,
         })
     }
 
@@ -284,11 +284,11 @@ impl ResidentTop {
 pub struct ResidentBlock {
     // Hyper-connection mix weights (matmul operands + norms), attention + ffn mix.
     hc_attn_norm: Mat,
-    hc_attn_up: Mat,
-    hc_attn_down_inject: Mat,
+    hc_attn_up: MatBf16,
+    hc_attn_down_inject: MatBf16,
     hc_ffn_norm: Mat,
-    hc_ffn_up: Mat,
-    hc_ffn_down_inject: Mat,
+    hc_ffn_up: MatBf16,
+    hc_ffn_down_inject: MatBf16,
     // Router (BF16).
     ffn_gate_inp: MatBf16,
     // GDN (linear-layer) extras (BF16 + small f32 gate/conv/norm vectors).
@@ -334,16 +334,16 @@ impl ResidentBlock {
         let lr = cfg.hc_lowrank;
         let mut b = ResidentBlock {
             hc_attn_norm: Mat::upload("hc_attn_norm", &blk.hc_attn_norm, hc_dim, 1)?,
-            hc_attn_up: Mat::upload("hc_attn_up", &blk.hc_attn_up, hc_dim, lr)?,
-            hc_attn_down_inject: Mat::upload(
+            hc_attn_up: MatBf16::upload("hc_attn_up", &blk.hc_attn_up, hc_dim, lr)?,
+            hc_attn_down_inject: MatBf16::upload(
                 "hc_attn_down_inject",
                 &blk.hc_attn_down_inject,
                 lr + hc,
                 hc_dim,
             )?,
             hc_ffn_norm: Mat::upload("hc_ffn_norm", &blk.hc_ffn_norm, hc_dim, 1)?,
-            hc_ffn_up: Mat::upload("hc_ffn_up", &blk.hc_ffn_up, hc_dim, lr)?,
-            hc_ffn_down_inject: Mat::upload(
+            hc_ffn_up: MatBf16::upload("hc_ffn_up", &blk.hc_ffn_up, hc_dim, lr)?,
+            hc_ffn_down_inject: MatBf16::upload(
                 "hc_ffn_down_inject",
                 &blk.hc_ffn_down_inject,
                 lr + hc,
@@ -827,8 +827,8 @@ mod tests {
     fn resident_bytes_matches_hand_computation() {
         let cfg = verified_cfg();
         let top = top_stub(2, 2048, 16, 16);
-        let blocks_expected: usize = 30 * 108_531_712 + 10 * 98_308_096;
-        assert_eq!(resident_bytes(&cfg, &top), blocks_expected + 8_320);
+        let blocks_expected: usize = 30 * 91_623_424 + 10 * 81_399_808;
+        assert_eq!(resident_bytes(&cfg, &top), blocks_expected + 8_256);
     }
 
     /// The sizing math tracks the model shape: doubling the trunk count
@@ -849,7 +849,7 @@ mod tests {
         cfg2.compress_ratios.resize(cfg2.block_count, 0);
         assert_eq!(
             resident_bytes(&cfg2, &top),
-            base + (30 * 108_531_712 + 10 * 98_308_096),
+            base + (30 * 91_623_424 + 10 * 81_399_808),
             "doubling the trunk must add one more trunk's worth of block bytes"
         );
     }

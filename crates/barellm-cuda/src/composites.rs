@@ -197,6 +197,67 @@ extern "C" __global__ void hc_combine_f32(
     float prod = block[(size_t)d * (size_t)nt + (size_t)t] * w;
     out[idx] = residual[idx] + prod;
 }
+
+extern "C" __global__ void scale_split_silu(
+    const float* __restrict__ li,
+    float* __restrict__ lo2,
+    float* __restrict__ inject,
+    int lo_n,
+    int inj_n,
+    float inv)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < lo_n) {
+        float v = li[i] * inv;
+        lo2[i] = v / (1.0f + expf(-v));
+    } else if (i < lo_n + inj_n) {
+        inject[i - lo_n] = li[i] * inv;
+    }
+}
+
+extern "C" __global__ void hc_sigmoid_mul_reduce(
+    const float* __restrict__ xn,
+    const float* __restrict__ gate,
+    float* __restrict__ mixed,
+    int dim,
+    int hc,
+    int nt,
+    float inv)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = dim * nt;
+    if (idx >= total) return;
+    int d = idx / nt;
+    int t = idx % nt;
+    float acc = 0.0f;
+    for (int s = 0; s < hc; ++s) {
+        size_t off = ((size_t)d * (size_t)hc + (size_t)s) * (size_t)nt + (size_t)t;
+        float sig = 1.0f / (1.0f + expf(-gate[off]));
+        acc = fmaf(xn[off], sig, acc);
+    }
+    mixed[idx] = acc * inv;
+}
+
+extern "C" __global__ void hc_combine_raw_f32(
+    const float* __restrict__ residual,
+    const float* __restrict__ block,
+    const float* __restrict__ inject,
+    float* __restrict__ out,
+    int dim,
+    int hc,
+    int nt)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = dim * hc * nt;
+    if (idx >= total) return;
+    int t = idx % nt;
+    int ds = idx / nt;
+    int s = ds % hc;
+    int d = ds / hc;
+    float sig = 1.0f / (1.0f + expf(-inject[(size_t)s * (size_t)nt + (size_t)t]));
+    float w = 2.0f * sig;
+    out[idx] = fmaf(block[(size_t)d * (size_t)nt + (size_t)t], w, residual[idx]);
+}
 "#;
 
 fn launch_glue(
@@ -279,6 +340,7 @@ fn launch_rms(
 fn launch_matmul(
     kernels: &HcMixKernels,
     a: CUdeviceptr,
+    bf16: bool,
     b: CUdeviceptr,
     c: CUdeviceptr,
     m: usize,
@@ -303,7 +365,8 @@ fn launch_matmul(
         let bd = block_dim.max(32) & !31;
         let warps_per_block = bd / 32;
         let grid = ((m as u32) + warps_per_block - 1) / warps_per_block;
-        return launch_glue(&kernels.matvec, grid, bd, &args, ctx, "hc_mix matvec");
+        let mk = if bf16 { &kernels.matvec_bf16 } else { &kernels.matvec };
+        return launch_glue(mk, grid, bd, &args, ctx, "hc_mix matvec");
     }
     let total = m * n;
     let mut aa = a;
@@ -324,6 +387,7 @@ fn launch_matmul(
     launch_glue(&kernels.matmul, grid, block_dim, &args, ctx, "hc_mix matmul")
 }
 
+#[allow(dead_code)]
 fn launch_unary(
     kernel: &Kernel,
     x: CUdeviceptr,
@@ -380,22 +444,27 @@ pub fn gpu_hc_mix_dev(
     )?;
 
     let (lo_n, inj_n) = if let Some(w_di) = mlp.w_down_inject {
+        let bf16 = matches!(w_di, WeightSrc::DevBf16 { .. });
         let w = weight_ptr(ctx, w_di, &mut hold)?;
-        launch_matmul(kernels, w, ws.xn, ws.li, hc_lr + hc, hc_dim, nt, bd, ctx)?;
+        launch_matmul(kernels, w, bf16, ws.xn, ws.li, hc_lr + hc, hc_dim, nt, bd, ctx)?;
         (hc_lr * nt, hc * nt)
     } else {
-        let w = weight_ptr(ctx, mlp.w_down.unwrap(), &mut hold)?;
-        launch_matmul(kernels, w, ws.xn, ws.li, hc_lr, hc_dim, nt, bd, ctx)?;
+        let w_d = mlp.w_down.unwrap();
+        let bf16 = matches!(w_d, WeightSrc::DevBf16 { .. });
+        let w = weight_ptr(ctx, w_d, &mut hold)?;
+        launch_matmul(kernels, w, bf16, ws.xn, ws.li, hc_lr, hc_dim, nt, bd, ctx)?;
         (hc_lr * nt, 0)
     };
     {
         let mut li = ws.li;
+        let mut lo2 = ws.lo2;
         let mut inject = ws.inject;
         let mut alo = lo_n as i32;
         let mut ainj = inj_n as i32;
         let mut ainv = inv;
-        let args: [*mut std::ffi::c_void; 5] = [
+        let args: [*mut std::ffi::c_void; 6] = [
             &mut li as *mut CUdeviceptr as *mut _,
+            &mut lo2 as *mut CUdeviceptr as *mut _,
             &mut inject as *mut CUdeviceptr as *mut _,
             &mut alo as *mut i32 as *mut _,
             &mut ainj as *mut i32 as *mut _,
@@ -403,40 +472,24 @@ pub fn gpu_hc_mix_dev(
         ];
         let n = (lo_n + inj_n) as u32;
         let grid = (n + bd - 1) / bd;
-        launch_glue(&kernels.scale_split, grid, bd, &args, ctx, "hc_mix scale")?;
+        launch_glue(&kernels.scale_split_silu, grid, bd, &args, ctx, "hc_mix scale_split_silu")?;
     }
 
-    launch_unary(&kernels.silu, ws.li, ws.lo2, lo_n, bd, ctx, "hc_mix silu")?;
+    let up_bf16 = matches!(mlp.w_up, WeightSrc::DevBf16 { .. });
     let w_up = weight_ptr(ctx, mlp.w_up, &mut hold)?;
-    launch_matmul(kernels, w_up, ws.lo2, ws.gate, hc_dim, hc_lr, nt, bd, ctx)?;
-    launch_unary(
-        &kernels.sigmoid, ws.gate, ws.gate_sig, hc_dim * nt, bd, ctx, "hc_mix sigmoid",
-    )?;
+    launch_matmul(kernels, w_up, up_bf16, ws.lo2, ws.gate, hc_dim, hc_lr, nt, bd, ctx)?;
     {
-        let n = hc_dim * nt;
-        let mut a = ws.xn;
-        let mut b = ws.gate_sig;
-        let mut o = ws.gated;
-        let mut an = n as i32;
-        let args: [*mut std::ffi::c_void; 4] = [
-            &mut a as *mut CUdeviceptr as *mut _,
-            &mut b as *mut CUdeviceptr as *mut _,
-            &mut o as *mut CUdeviceptr as *mut _,
-            &mut an as *mut i32 as *mut _,
-        ];
-        let grid = ((n as u32) + bd - 1) / bd;
-        launch_glue(&kernels.mul, grid, bd, &args, ctx, "hc_mix mul")?;
-    }
-    {
-        let mut g = ws.gated;
-        let mut m = ws.mixed;
+        let mut axn = ws.xn;
+        let mut ag = ws.gate;
+        let mut am = ws.mixed;
         let mut adim = dim as i32;
         let mut ahc = hc as i32;
         let mut ant = nt as i32;
         let mut ainv = inv;
-        let args: [*mut std::ffi::c_void; 6] = [
-            &mut g as *mut CUdeviceptr as *mut _,
-            &mut m as *mut CUdeviceptr as *mut _,
+        let args: [*mut std::ffi::c_void; 7] = [
+            &mut axn as *mut CUdeviceptr as *mut _,
+            &mut ag as *mut CUdeviceptr as *mut _,
+            &mut am as *mut CUdeviceptr as *mut _,
             &mut adim as *mut i32 as *mut _,
             &mut ahc as *mut i32 as *mut _,
             &mut ant as *mut i32 as *mut _,
@@ -444,15 +497,16 @@ pub fn gpu_hc_mix_dev(
         ];
         let total = (dim * nt) as u32;
         let grid = (total + bd - 1) / bd;
-        launch_glue(&kernels.reduce, grid, bd, &args, ctx, "hc_mix reduce")?;
+        launch_glue(&kernels.sigmoid_mul_reduce, grid, bd, &args, ctx, "hc_mix sigmoid_mul_reduce")?;
     }
 
     let mut has_inject = inj_n > 0;
     if !has_inject {
         if let Some(w_inj) = mlp.w_inject {
+            let bf16 = matches!(w_inj, WeightSrc::DevBf16 { .. });
             let w = weight_ptr(ctx, w_inj, &mut hold)?;
-            // `gate` is free: the reduce already consumed `gated`.
-            launch_matmul(kernels, w, ws.xn, ws.gate, hc, hc_dim, nt, bd, ctx)?;
+            // `gate` is free: the reduce already consumed `gate`.
+            launch_matmul(kernels, w, bf16, ws.xn, ws.gate, hc, hc_dim, nt, bd, ctx)?;
             let n = hc * nt;
             let mut src = ws.gate;
             let mut dst = ws.inject;
@@ -480,19 +534,17 @@ pub fn gpu_hc_combine_dev(
     block_out: CUdeviceptr,
     inject: CUdeviceptr,
     out: CUdeviceptr,
-    sig: CUdeviceptr,
+    _sig: CUdeviceptr,
     dim: usize,
     hc: usize,
     nt: usize,
     ctx: &ExecCtx,
 ) -> Result<(), CudaError> {
     let bd = kernels.block_dim;
-    let nsig = hc * nt;
-    launch_unary(&kernels.sigmoid, inject, sig, nsig, bd, ctx, "hc_combine sigmoid")?;
     let total = dim * hc * nt;
     let mut ar = residual;
     let mut ab = block_out;
-    let mut asig = sig;
+    let mut ainj = inject;
     let mut aout = out;
     let mut adim = dim as i32;
     let mut ahc = hc as i32;
@@ -500,14 +552,14 @@ pub fn gpu_hc_combine_dev(
     let args: [*mut std::ffi::c_void; 7] = [
         &mut ar as *mut CUdeviceptr as *mut _,
         &mut ab as *mut CUdeviceptr as *mut _,
-        &mut asig as *mut CUdeviceptr as *mut _,
+        &mut ainj as *mut CUdeviceptr as *mut _,
         &mut aout as *mut CUdeviceptr as *mut _,
         &mut adim as *mut i32 as *mut _,
         &mut ahc as *mut i32 as *mut _,
         &mut ant as *mut i32 as *mut _,
     ];
     let grid = ((total as u32) + bd - 1) / bd;
-    launch_glue(&kernels.combine, grid, bd, &args, ctx, "hc_combine")
+    launch_glue(&kernels.combine_raw, grid, bd, &args, ctx, "hc_combine_raw")
 }
 
 /// Output of a GPU `hc_mix`, mirroring
@@ -622,6 +674,10 @@ pub struct HcMixKernels {
     pub reduce: Kernel,
     /// `out = residual + block * (2 * sigmoid(inject))`, one thread per index.
     pub combine: Kernel,
+    pub matvec_bf16: Kernel,
+    pub scale_split_silu: Kernel,
+    pub sigmoid_mul_reduce: Kernel,
+    pub combine_raw: Kernel,
     pub block_dim: u32,
 }
 
@@ -643,6 +699,10 @@ impl HcMixKernels {
             mul: Kernel::load(HC_GLUE_KERNEL_SRC, "mul_f32", arch)?,
             reduce: Kernel::load(HC_GLUE_KERNEL_SRC, "hc_reduce", arch)?,
             combine: Kernel::load(HC_GLUE_KERNEL_SRC, "hc_combine_f32", arch)?,
+            matvec_bf16: Kernel::load(crate::kernels::MATVEC_BF16_KERNEL_SRC, "matvec_bf16", arch)?,
+            scale_split_silu: Kernel::load(HC_GLUE_KERNEL_SRC, "scale_split_silu", arch)?,
+            sigmoid_mul_reduce: Kernel::load(HC_GLUE_KERNEL_SRC, "hc_sigmoid_mul_reduce", arch)?,
+            combine_raw: Kernel::load(HC_GLUE_KERNEL_SRC, "hc_combine_raw_f32", arch)?,
             block_dim,
         })
     }
