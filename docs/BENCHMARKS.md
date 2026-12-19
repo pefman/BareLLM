@@ -1,0 +1,27 @@
+# BareLLM Blackwell Benchmarks (`perf/blackwell`)
+
+## Hardware & Environment
+- **Host:** `omarchy-4090` (Linux x86_64)
+- **GPU:** NVIDIA GeForce RTX 5080 (16 GB VRAM, Blackwell `sm_120`, CUDA 13.5)
+- **Model:** `./model.barellm` (Qwen4-35B-A3B MoE, 68 GB; BF16 trunk/LM-head/PLE, NVFP4 experts)
+- **Background GPU services:** `basalt` stopped during every run
+
+## Benchmark Command
+```bash
+./target/release/barellm gen ./model.barellm "Explain the theory of relativity in simple terms." --max-tokens 64 --seed 42 --temp 0 --chat
+```
+
+- **Overall tok/s:** 64 tokens / total decode elapsed time reported at `64/64 tokens`.
+- **Steady-state tok/s:** tokens 33–64 (32 tokens / elapsed delta between `32/64` and `64/64`).
+- **Coherence:** every commit verified to produce coherent, deterministic output (`--temp 0 --seed 42`) and pass `cargo test --workspace` + zero-warning `cargo build --release -p barellm-cli --features gpu`.
+
+## Results per Commit
+
+| Stage | Commit | Overall (64 tok) | Steady-State (tok 33–64) | VRAM Expert Slots | Host Syncs / Token | Summary |
+|---|---|---:|---:|---:|---:|---|
+| Baseline (`main`) | `33be373` | 3.11 tok/s (20.585s) | 3.02 tok/s | 2,162 | 312 | Unmodified baseline on `sm_120` |
+| Stage 1 | `1d72821` | 5.35 tok/s (11.964s) | 5.38 tok/s | 2,162 | 312 | Enable FMA; coalesced warp-per-row `float4` `matvec_f32` & NVFP4 kernels; single-pass online-softmax `attention_sel` |
+| Stage 2a | `a3eaf8a` | 6.63 tok/s (9.654s) | 6.66 tok/s | 2,162 | 312 | VRAM expert slot recycling (0 alloc/free after warmup) + pinned staging + async H2D batching + LRU fixes |
+| Stage 2b.1 | `93c2224` / `d5b23eb` | 7.43 tok/s (8.615s) | 7.43 tok/s | 4,638 | 312 | BF16 resident trunk + LM head + vectorized `matvec_bf16` + `budget.rs` update (+114.5% VRAM slots) |
+| Stage 2b.2 | `1b54447` | 9.40 tok/s (6.811s) | 9.64 tok/s | 4,639 | 312 | GPU-resident GDN `ssm_state` (60 MiB) + `conv_hist` (2.88 MiB) + inplace conv roll (eliminated 120 MiB/tok PCIe ping-pong) |
+| Stage 2b.3 | `2458106` | 9.25 tok/s (6.921s) | 9.27 tok/s | 4,638 | 312 | `mmap` PLE n-gram table instead of serial `read_at` syscalls (within ~2% NVMe/page-cache jitter; wall time 38.56s) |
