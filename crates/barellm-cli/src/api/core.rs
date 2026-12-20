@@ -674,6 +674,34 @@ pub(crate) trait Decoder {
         }
         Ok(logits)
     }
+    /// Speculative draft length `k` (> 0 when MTP speculative decoding is active).
+    fn spec_k(&self) -> usize {
+        0
+    }
+    /// Reset speculative drafter KV state at the start of a new generation.
+    fn spec_reset(&mut self) {}
+    /// True when the target's post-trunk residual is currently on GPU.
+    fn spec_has_residual(&self) -> bool {
+        false
+    }
+    /// Run one MTP speculative draft + verify + rollback round starting from
+    /// `anchor_tok`. Returns `(emitted, committed, last_logits, accept_result)`.
+    fn spec_step(
+        &mut self,
+        _state: &mut barellm_core::model::graph::DecodeState,
+        _anchor_tok: u32,
+        _k: usize,
+    ) -> std::result::Result<
+        (
+            Vec<u32>,
+            Vec<u32>,
+            Vec<f32>,
+            barellm_core::model::mtp::SpecAcceptResult,
+        ),
+        String,
+    > {
+        Err("speculative decoding not supported".into())
+    }
 }
 
 /// CPU reference decoder: a thin wrapper over
@@ -742,6 +770,131 @@ pub(crate) struct GpuDecoder<'a> {
     >,
     pub(crate) ple_rows: &'a dyn barellm_core::model::loader::PleRowSource,
     pub(crate) experts: &'a std::cell::RefCell<barellm_cuda::BarellmExpertProvider>,
+    pub(crate) mtp: Option<&'a std::cell::RefCell<Option<barellm_cuda::MtpGpu>>>,
+    pub(crate) verify_scratch: Option<&'a std::cell::RefCell<Option<barellm_cuda::VerifyScratch>>>,
+    pub(crate) spec_k: usize,
+}
+
+/// Shared MTP speculative round (used by `GpuDecoder` for `gen`/`serve` and by `bench`).
+#[cfg(feature = "gpu")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spec_step_gpu<F>(
+    gpu: &barellm_cuda::DecodeGpu,
+    cfg: &barellm_core::model::loader::ModelConfig,
+    ple: &barellm_core::model::loader::PleConfig,
+    top: &barellm_core::model::loader::TopWeights,
+    mut load_block: F,
+    ple_rows: &dyn barellm_core::model::loader::PleRowSource,
+    experts: &std::cell::RefCell<barellm_cuda::BarellmExpertProvider>,
+    mtp_cell: &std::cell::RefCell<Option<barellm_cuda::MtpGpu>>,
+    scratch_cell: &std::cell::RefCell<Option<barellm_cuda::VerifyScratch>>,
+    state: &mut barellm_core::model::graph::DecodeState,
+    anchor_tok: u32,
+    k: usize,
+) -> std::result::Result<
+    (
+        Vec<u32>,
+        Vec<u32>,
+        Vec<f32>,
+        barellm_core::model::mtp::SpecAcceptResult,
+    ),
+    String,
+>
+where
+    F: FnMut(usize) -> std::result::Result<
+        Arc<barellm_core::model::loader::BlockWeights>,
+        barellm_cuda::DecodeError,
+    >,
+{
+    let res_ptr = gpu
+        .last_residual_ptr()
+        .ok_or_else(|| "spec_step_gpu: missing post-trunk residual on GPU".to_string())?;
+
+    // 1. Draft k tokens with MtpGpu.
+    let mut drafts = Vec::with_capacity(k);
+    let (mtp_commit_pos, mtp_commit_rings) = {
+        let mut mtp_guard = mtp_cell.borrow_mut();
+        let mtp = mtp_guard
+            .as_mut()
+            .ok_or_else(|| "spec_step_gpu: MTP drafter not initialized".to_string())?;
+        let d0 = mtp
+            .step_gpu(gpu, cfg, top, &state.inv_freq, res_ptr, anchor_tok, true)
+            .map_err(|e| format!("MTP draft step 0 failed: {e}"))?
+            .ok_or_else(|| "MTP draft step 0 returned no token".to_string())?;
+        drafts.push(d0);
+        let commit_pos = mtp.position();
+        let commit_rings = mtp.snapshot_rings().unwrap_or_default();
+        let mut prev_tok = d0;
+        for step in 1..k {
+            let res_in = mtp.res_out_ptr();
+            let di = mtp
+                .step_gpu(gpu, cfg, top, &state.inv_freq, res_in, prev_tok, true)
+                .map_err(|e| format!("MTP draft step {step} failed: {e}"))?
+                .ok_or_else(|| format!("MTP draft step {step} returned no token"))?;
+            drafts.push(di);
+            prev_tok = di;
+        }
+        (commit_pos, commit_rings)
+    };
+
+    // 2. Verify [anchor_tok, draft_1, ..., draft_k] in one batched pass.
+    let mut verify_toks = Vec::with_capacity(k + 1);
+    verify_toks.push(anchor_tok);
+    verify_toks.extend_from_slice(&drafts);
+
+    let mut scratch_guard = scratch_cell.borrow_mut();
+    let scratch = scratch_guard
+        .as_mut()
+        .ok_or_else(|| "spec_step_gpu: VerifyScratch not initialized".to_string())?;
+    let mut ex = experts.borrow_mut();
+    let out = barellm_cuda::verify_tokens_gpu(
+        gpu,
+        cfg,
+        ple,
+        top,
+        &mut load_block,
+        ple_rows,
+        state,
+        &verify_toks,
+        &mut *ex,
+        scratch,
+    )
+    .map_err(|e| format!("verify_tokens_gpu failed: {e}"))?;
+    drop(ex);
+
+    // 3. Greedy accept + target rollback.
+    let acc = barellm_core::model::mtp::spec_accept_greedy(&drafts, &out.logits);
+    let accepted_len = acc.accepted_drafts + 1;
+    barellm_cuda::commit_verify_gpu(gpu, cfg, top, state, &out, accepted_len, scratch)
+        .map_err(|e| format!("commit_verify_gpu failed: {e}"))?;
+
+    // 4. Truncate MTP KV back to commit_pos and catch up on accepted drafts
+    //    using the TRUE target residuals out.res_ptrs[0..acc.accepted_drafts].
+    {
+        let mut mtp_guard = mtp_cell.borrow_mut();
+        if let Some(mtp) = mtp_guard.as_mut() {
+            mtp.truncate_to(mtp_commit_pos, &mtp_commit_rings, cfg.indexer_key_dim);
+            for j in 0..acc.accepted_drafts {
+                mtp.step_gpu(
+                    gpu,
+                    cfg,
+                    top,
+                    &state.inv_freq,
+                    out.res_ptrs[j],
+                    drafts[j],
+                    false,
+                )
+                .map_err(|e| format!("MTP catch-up step {j} failed: {e}"))?;
+            }
+        }
+    }
+
+    let mut committed = Vec::with_capacity(accepted_len);
+    committed.push(anchor_tok);
+    committed.extend_from_slice(&drafts[..acc.accepted_drafts]);
+    let last_logits = out.logits[acc.accepted_drafts].clone();
+    let emitted = acc.emitted.clone();
+    Ok((emitted, committed, last_logits, acc))
 }
 
 #[cfg(feature = "gpu")]
@@ -805,6 +958,64 @@ impl<'a> Decoder for GpuDecoder<'a> {
             on_progress,
         )
         .map_err(|e| e.to_string())
+    }
+
+    fn spec_k(&self) -> usize {
+        if self.mtp.is_some_and(|m| m.borrow().is_some())
+            && self.verify_scratch.is_some_and(|s| s.borrow().is_some())
+        {
+            self.spec_k
+        } else {
+            0
+        }
+    }
+
+    fn spec_reset(&mut self) {
+        if let Some(mtp_cell) = self.mtp {
+            if let Some(mtp) = mtp_cell.borrow_mut().as_mut() {
+                mtp.reset();
+            }
+        }
+    }
+
+    fn spec_has_residual(&self) -> bool {
+        self.gpu.last_residual_ptr().is_some()
+    }
+
+    fn spec_step(
+        &mut self,
+        state: &mut barellm_core::model::graph::DecodeState,
+        anchor_tok: u32,
+        k: usize,
+    ) -> std::result::Result<
+        (
+            Vec<u32>,
+            Vec<u32>,
+            Vec<f32>,
+            barellm_core::model::mtp::SpecAcceptResult,
+        ),
+        String,
+    > {
+        let mtp_cell = self
+            .mtp
+            .ok_or_else(|| "GpuDecoder: missing mtp".to_string())?;
+        let scratch_cell = self
+            .verify_scratch
+            .ok_or_else(|| "GpuDecoder: missing verify_scratch".to_string())?;
+        spec_step_gpu(
+            self.gpu,
+            self.config,
+            self.ple,
+            self.top,
+            &mut *self.load_block,
+            self.ple_rows,
+            self.experts,
+            mtp_cell,
+            scratch_cell,
+            state,
+            anchor_tok,
+            k,
+        )
     }
 }
 
@@ -961,6 +1172,86 @@ pub(crate) fn run_decode_with_prefix<D: Decoder>(
     // generated. The prefix cache indexes checkpoints by this stream.
     let mut fed_tokens = pf_tokens;
 
+    let use_spec = temp == 0.0 && decoder.spec_k() > 0 && max_tokens > 1;
+    let mut spec_stats = barellm_core::model::mtp::SpecStats::default();
+    if use_spec {
+        decoder.spec_reset();
+        let mut next = sample_next(&last_logits, 0.0, &mut rng);
+        let mut push_tok = |tok: u32,
+                            raw: &mut String,
+                            emitted: &mut usize,
+                            tokens_generated: &mut usize,
+                            hit_stop: &mut bool|
+         -> bool {
+            let piece = vocab.decode(&[tok as i32]);
+            raw.push_str(&piece);
+            *tokens_generated += 1;
+            if let Some(pos) = stop_hit(raw, stop) {
+                emit(&raw[*emitted..pos]);
+                raw.truncate(pos);
+                *hit_stop = true;
+                return false;
+            }
+            emit(&piece);
+            *emitted = raw.len();
+            *tokens_generated < max_tokens
+        };
+
+        let mut keep_going = push_tok(next, &mut raw, &mut emitted, &mut tokens_generated, &mut hit_stop);
+        decode_meter.redraw(tokens_generated);
+
+        if keep_going && !decoder.spec_has_residual() {
+            last_logits = decoder
+                .decode(state, next)
+                .map_err(|e| format!("decode failed: {e}"))?;
+            fed_tokens.push(next);
+            next = sample_next(&last_logits, 0.0, &mut rng);
+            keep_going = push_tok(next, &mut raw, &mut emitted, &mut tokens_generated, &mut hit_stop);
+            decode_meter.redraw(tokens_generated);
+        }
+
+        while keep_going {
+            let remaining = max_tokens - tokens_generated;
+            if remaining == 1 {
+                last_logits = decoder
+                    .decode(state, next)
+                    .map_err(|e| format!("decode failed: {e}"))?;
+                fed_tokens.push(next);
+                next = sample_next(&last_logits, 0.0, &mut rng);
+                keep_going = push_tok(next, &mut raw, &mut emitted, &mut tokens_generated, &mut hit_stop);
+                decode_meter.redraw(tokens_generated);
+                break;
+            }
+            let k = decoder.spec_k().min(remaining - 1);
+            let (emitted_toks, committed_toks, step_logits, acc) = decoder
+                .spec_step(state, next, k)
+                .map_err(|e| format!("spec decode failed: {e}"))?;
+            spec_stats.record(&acc);
+            fed_tokens.extend_from_slice(&committed_toks);
+            last_logits = step_logits;
+            for &tok in &emitted_toks {
+                keep_going = push_tok(tok, &mut raw, &mut emitted, &mut tokens_generated, &mut hit_stop);
+                if !keep_going {
+                    break;
+                }
+            }
+            next = *emitted_toks.last().unwrap();
+            decode_meter.redraw(tokens_generated);
+            if last_status.elapsed() >= Duration::from_secs(10) {
+                last_status = Instant::now();
+            }
+        }
+        if spec_stats.rounds > 0 {
+            crate::status_log::status(&format!(
+                "barellm: spec rounds={} accepted={}/{} ({:.1}%) tokens/step={:.2}",
+                spec_stats.rounds,
+                spec_stats.accepted,
+                spec_stats.proposed,
+                spec_stats.acceptance_rate_pct(),
+                spec_stats.tokens_per_step(),
+            ));
+        }
+    } else {
     for _ in 0..max_tokens {
         let next = sample_next(&last_logits, temp, &mut rng);
         // Decode this token to text; accumulate RAW (think markers included —
@@ -1025,6 +1316,7 @@ pub(crate) fn run_decode_with_prefix<D: Decoder>(
 
             last_status = Instant::now();
         }
+    }
     }
     decode_meter.finish();
     let _ = std::io::stdout().flush();
@@ -1115,6 +1407,9 @@ pub struct GpuCtx {
     /// requests); `None` when disabled (`BARELLM_NO_PREFIX_CACHE` at
     /// construction, or the runtime toggle).
     pub(crate) prefix_cache: std::cell::RefCell<Option<crate::prefix_cache::PrefixCache>>,
+    pub(crate) mtp: std::cell::RefCell<Option<barellm_cuda::MtpGpu>>,
+    pub(crate) verify_scratch: std::cell::RefCell<Option<barellm_cuda::VerifyScratch>>,
+    pub(crate) spec_k: usize,
 }
 
 /// VRAM held back for the non-expert decode state — per-token block
@@ -1611,6 +1906,54 @@ impl GpuCtx {
             );
         }
 
+        let spec_k: usize = std::env::var("BARELLM_SPEC_K")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|k| k.clamp(1, barellm_cuda::MAX_VERIFY_TOKENS - 1))
+            .unwrap_or(3);
+        let (mtp, verify_scratch) = if std::env::var_os("BARELLM_NO_SPEC").is_none()
+            && want_vram
+            && model.has_mtp_block()
+        {
+            match (
+                model.load_mtp_block_streaming(),
+                model.load_mtp_experts_nvfp4_slab(),
+            ) {
+                (Ok(mtp_blk), Ok(slab)) => {
+                    match (
+                        barellm_cuda::MtpGpu::new(&model.config, &mtp_blk, &slab, model.top.vocab_size),
+                        barellm_cuda::VerifyScratch::new(
+                            &model.config,
+                            &model.top,
+                            barellm_cuda::MAX_VERIFY_TOKENS,
+                        ),
+                    ) {
+                        (Ok(m), Ok(vs)) => {
+                            crate::status_log::status(&format!(
+                                "barellm gpu: MTP speculative decoding ready ({:.0} MiB drafter VRAM, k={spec_k})",
+                                (m.vram_bytes() as f64) / (1024.0 * 1024.0)
+                            ));
+                            (Some(m), Some(vs))
+                        }
+                        (Err(e), _) | (_, Err(e)) => {
+                            crate::status_log::status(&format!(
+                                "barellm gpu: MTP disabled (GPU init failed: {e})"
+                            ));
+                            (None, None)
+                        }
+                    }
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    crate::status_log::status(&format!(
+                        "barellm gpu: MTP disabled (load failed: {e})"
+                    ));
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
+
         Ok(Self {
             gpu,
             experts: std::cell::RefCell::new(experts),
@@ -1624,6 +1967,9 @@ impl GpuCtx {
                     Some(crate::prefix_cache::PrefixCache::new())
                 },
             ),
+            mtp: std::cell::RefCell::new(mtp),
+            verify_scratch: std::cell::RefCell::new(verify_scratch),
+            spec_k,
         })
     }
 }
@@ -1927,6 +2273,9 @@ impl Engine {
                 load_block: &mut gpu_load_block,
                 ple_rows: &ple_rows,
                 experts: &ctx.experts,
+                mtp: Some(&ctx.mtp),
+                verify_scratch: Some(&ctx.verify_scratch),
+                spec_k: ctx.spec_k,
             };
 
             // Conversation prefix reuse: this request's prompt may start

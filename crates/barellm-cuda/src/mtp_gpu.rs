@@ -1256,6 +1256,10 @@ mod tests {
 
     #[test]
     fn mtp_gpu_matches_cpu_reference() {
+        if crate::Cuda::init().is_err() {
+            eprintln!("mtp_gpu_matches_cpu_reference skipped (no usable CUDA device)");
+            return;
+        }
         let gpu = match DecodeGpu::new(ARCH_BLACKWELL_5080, 256) {
             Ok(g) => g,
             Err(e) => {

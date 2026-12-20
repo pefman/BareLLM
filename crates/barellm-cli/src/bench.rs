@@ -35,6 +35,8 @@ Options:
   --vram-reserve-mb N    Override VRAM reserve in MiB (default: 1536)
   --eviction MODE        Expert cache eviction policy: lru (default) or lfu-lru
   --no-graphs            Disable CUDA graph capture/replay for GDN layers
+  --no-spec              Disable MTP speculative decoding (also BARELLM_NO_SPEC=1)
+  --spec-k N             MTP draft length k (default: 3, also BARELLM_SPEC_K=N)
   --long-prompt-tok N    Target token length for the longer-context scenario (default: 256)
   --long                 Also run a ~2048-token prefill + 64-token decode scenario (prefill_2k)
   --compare A.json B.json  Print a side-by-side diff table of two benchmark JSON files
@@ -51,6 +53,8 @@ struct BenchOpts {
     vram_reserve_mb: Option<u64>,
     eviction: String,
     no_graphs: bool,
+    no_spec: bool,
+    spec_k: Option<usize>,
     long_prompt_tok: usize,
     include_long_2k: bool,
 }
@@ -87,6 +91,8 @@ pub fn bench_cmd(args: &[String]) -> i32 {
     let mut vram_reserve_mb: Option<u64> = None;
     let mut eviction = String::from("lru");
     let mut no_graphs = false;
+    let mut no_spec = false;
+    let mut spec_k: Option<usize> = None;
     let mut long_prompt_tok: usize = 256;
     let mut include_long_2k = false;
 
@@ -130,6 +136,13 @@ pub fn bench_cmd(args: &[String]) -> i32 {
                 }
             }
             "--no-graphs" => { no_graphs = true; i += 1; }
+            "--no-spec" => { no_spec = true; i += 1; }
+            "--spec-k" => {
+                match args.get(i + 1).and_then(|s| s.parse::<usize>().ok()).filter(|&n| (1..=7).contains(&n)) {
+                    Some(n) => { spec_k = Some(n); i += 2; }
+                    None => { eprintln!("barellm bench: --spec-k needs an integer in 1..=7"); return 1; }
+                }
+            }
             "--long" => { include_long_2k = true; i += 1; }
             "--long-prompt-tok" => {
                 match args.get(i + 1).and_then(|s| s.parse::<usize>().ok()).filter(|n| *n >= 32) {
@@ -173,6 +186,8 @@ pub fn bench_cmd(args: &[String]) -> i32 {
         vram_reserve_mb,
         eviction,
         no_graphs,
+        no_spec,
+        spec_k,
         long_prompt_tok,
         include_long_2k,
     };
@@ -196,6 +211,12 @@ fn run_bench(opts: &BenchOpts) -> i32 {
     }
     if opts.no_graphs {
         unsafe { std::env::set_var("BARELLM_NO_GRAPHS", "1"); }
+    }
+    if opts.no_spec {
+        unsafe { std::env::set_var("BARELLM_NO_SPEC", "1"); }
+    }
+    if let Some(k) = opts.spec_k {
+        unsafe { std::env::set_var("BARELLM_SPEC_K", k.to_string()); }
     }
     unsafe { std::env::set_var("BARELLM_EVICTION", &opts.eviction); }
 
@@ -283,6 +304,11 @@ fn run_bench(opts: &BenchOpts) -> i32 {
         hit_rate_pct: f64,
         misses_per_tok: f64,
         miss_ms_per_tok: f64,
+        spec_rounds: u64,
+        spec_proposed: u64,
+        spec_accepted: u64,
+        spec_acceptance_pct: f64,
+        spec_tokens_per_step: f64,
         sample_prefix: String,
     }
 
@@ -314,25 +340,86 @@ fn run_bench(opts: &BenchOpts) -> i32 {
         let mut token_ms: Vec<f64> = Vec::with_capacity(max_tokens);
         let mut out_ids: Vec<u32> = Vec::with_capacity(max_tokens);
         let dec_t0 = Instant::now();
+        let mut spec_stats = barellm_core::model::mtp::SpecStats::default();
+        let use_spec = gpu_ctx.mtp.borrow().is_some()
+            && gpu_ctx.verify_scratch.borrow().is_some()
+            && gpu_ctx.spec_k > 0
+            && max_tokens > 1;
         let mut next = crate::api::core::sample_next(&logits, 0.0, &mut rng_seed);
-        for _ in 0..max_tokens {
+        if use_spec {
+            if let Some(m) = gpu_ctx.mtp.borrow_mut().as_mut() {
+                m.reset();
+            }
             out_ids.push(next);
-            let t_tok = Instant::now();
-            let mut ex = gpu_ctx.experts.borrow_mut();
-            logits = barellm_cuda::decode_token_gpu(
-                &gpu_ctx.gpu,
-                &model.config,
-                &model.ple,
-                &model.top,
-                |bid| blocks.block(bid).map_err(barellm_cuda::DecodeError::Other),
-                &ple_rows,
-                &mut state,
-                next,
-                &mut *ex,
-            )
-            .map_err(|e| format!("decode failed: {e}"))?;
-            token_ms.push(t_tok.elapsed().as_secs_f64() * 1000.0);
-            next = crate::api::core::sample_next(&logits, 0.0, &mut rng_seed);
+            while out_ids.len() < max_tokens {
+                let remaining = max_tokens - out_ids.len();
+                let t_step = Instant::now();
+                if remaining == 1 {
+                    let mut ex = gpu_ctx.experts.borrow_mut();
+                    logits = barellm_cuda::decode_token_gpu(
+                        &gpu_ctx.gpu,
+                        &model.config,
+                        &model.ple,
+                        &model.top,
+                        |bid| blocks.block(bid).map_err(barellm_cuda::DecodeError::Other),
+                        &ple_rows,
+                        &mut state,
+                        next,
+                        &mut *ex,
+                    )
+                    .map_err(|e| format!("decode failed: {e}"))?;
+                    token_ms.push(t_step.elapsed().as_secs_f64() * 1000.0);
+                    next = crate::api::core::sample_next(&logits, 0.0, &mut rng_seed);
+                    out_ids.push(next);
+                    break;
+                }
+                let k = gpu_ctx.spec_k.min(remaining - 1);
+                let (emitted_toks, _committed, _step_logits, acc) =
+                    crate::api::core::spec_step_gpu(
+                        &gpu_ctx.gpu,
+                        &model.config,
+                        &model.ple,
+                        &model.top,
+                        |bid| blocks.block(bid).map_err(barellm_cuda::DecodeError::Other),
+                        &ple_rows,
+                        &gpu_ctx.experts,
+                        &gpu_ctx.mtp,
+                        &gpu_ctx.verify_scratch,
+                        &mut state,
+                        next,
+                        k,
+                    )?;
+                let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
+                spec_stats.record(&acc);
+                let per_tok_ms = step_ms / (emitted_toks.len().max(1) as f64);
+                for &tok in &emitted_toks {
+                    if out_ids.len() < max_tokens {
+                        out_ids.push(tok);
+                        token_ms.push(per_tok_ms);
+                    }
+                }
+                next = *emitted_toks.last().unwrap();
+            }
+        } else {
+            for _ in 0..max_tokens {
+                out_ids.push(next);
+                let t_tok = Instant::now();
+                let mut ex = gpu_ctx.experts.borrow_mut();
+                logits = barellm_cuda::decode_token_gpu(
+                    &gpu_ctx.gpu,
+                    &model.config,
+                    &model.ple,
+                    &model.top,
+                    |bid| blocks.block(bid).map_err(barellm_cuda::DecodeError::Other),
+                    &ple_rows,
+                    &mut state,
+                    next,
+                    &mut *ex,
+                )
+                .map_err(|e| format!("decode failed: {e}"))?;
+                token_ms.push(t_tok.elapsed().as_secs_f64() * 1000.0);
+                next = crate::api::core::sample_next(&logits, 0.0, &mut rng_seed);
+            }
         }
         let decode_s = dec_t0.elapsed().as_secs_f64();
         let (h1, m1, ms1) = gpu_ctx.experts.borrow().profile_stats().unwrap_or((0, 0, 0.0));
@@ -374,6 +461,11 @@ fn run_bench(opts: &BenchOpts) -> i32 {
             hit_rate_pct,
             misses_per_tok,
             miss_ms_per_tok,
+            spec_rounds: spec_stats.rounds,
+            spec_proposed: spec_stats.proposed,
+            spec_accepted: spec_stats.accepted,
+            spec_acceptance_pct: spec_stats.acceptance_rate_pct(),
+            spec_tokens_per_step: spec_stats.tokens_per_step(),
             sample_prefix,
         })
     };
@@ -465,6 +557,20 @@ fn run_bench(opts: &BenchOpts) -> i32 {
     let agg_p10_ms = results.iter().map(|r| r.p10_ms).fold(f64::INFINITY, f64::min);
     let agg_p90_ms = results.iter().map(|r| r.p90_ms).fold(0.0f64, f64::max);
     let short_ttft_ms = results.first().map(|r| r.ttft_ms).unwrap_or(0.0);
+    let tot_spec_rounds: u64 = results.iter().map(|r| r.spec_rounds).sum();
+    let tot_spec_proposed: u64 = results.iter().map(|r| r.spec_proposed).sum();
+    let tot_spec_accepted: u64 = results.iter().map(|r| r.spec_accepted).sum();
+    let agg_spec_acc_pct = if tot_spec_proposed > 0 {
+        (tot_spec_accepted as f64) * 100.0 / (tot_spec_proposed as f64)
+    } else {
+        0.0
+    };
+    let agg_spec_tok_per_step = if tot_spec_rounds > 0 {
+        ((tot_spec_accepted + tot_spec_rounds) as f64) / (tot_spec_rounds as f64)
+    } else {
+        1.0
+    };
+    let spec_enabled = gpu_ctx.mtp.borrow().is_some();
 
     let peak_ram_mib = read_peak_ram_mib();
     let hw = probe_hardware();
@@ -501,6 +607,8 @@ fn run_bench(opts: &BenchOpts) -> i32 {
             "vram_reserve_mb": opts.vram_reserve_mb.unwrap_or(1536),
             "eviction": opts.eviction,
             "graphs_enabled": !opts.no_graphs,
+            "spec_enabled": spec_enabled,
+            "spec_k": if spec_enabled { gpu_ctx.spec_k } else { 0 },
             "long_prompt_tok": opts.long_prompt_tok,
         },
         "summary": {
@@ -519,6 +627,12 @@ fn run_bench(opts: &BenchOpts) -> i32 {
             "vram_slots": gpu_ctx.vram_experts,
             "peak_vram_mib": peak_vram_mib,
             "peak_ram_mib": peak_ram_mib,
+            "spec_enabled": spec_enabled,
+            "spec_rounds": tot_spec_rounds,
+            "spec_proposed": tot_spec_proposed,
+            "spec_accepted": tot_spec_accepted,
+            "spec_acceptance_pct": round2(agg_spec_acc_pct),
+            "spec_tokens_per_step": round2(agg_spec_tok_per_step),
         },
         "scenarios": results.iter().map(|r| json!({
             "name": r.name,
@@ -539,6 +653,11 @@ fn run_bench(opts: &BenchOpts) -> i32 {
             "vram_hit_rate_pct": round2(r.hit_rate_pct),
             "misses_per_tok": round2(r.misses_per_tok),
             "miss_ms_per_tok": round2(r.miss_ms_per_tok),
+            "spec_rounds": r.spec_rounds,
+            "spec_proposed": r.spec_proposed,
+            "spec_accepted": r.spec_accepted,
+            "spec_acceptance_pct": round2(r.spec_acceptance_pct),
+            "spec_tokens_per_step": round2(r.spec_tokens_per_step),
             "sample_prefix": r.sample_prefix,
         })).collect::<Vec<_>>(),
     });
@@ -593,6 +712,13 @@ fn run_bench(opts: &BenchOpts) -> i32 {
         "AGGREGATE", agg_prefill_tok_s, agg_decode_tok_s, agg_median_ms, agg_p10_ms, agg_p90_ms,
         agg_hit_rate_pct, agg_misses_per_tok, agg_miss_ms_per_tok
     );
+    if spec_enabled {
+        println!(
+            "Speculative (MTP k={}): rounds={} accepted={}/{} ({:.1}%) tokens/step={:.2}",
+            gpu_ctx.spec_k, tot_spec_rounds, tot_spec_accepted, tot_spec_proposed,
+            agg_spec_acc_pct, agg_spec_tok_per_step
+        );
+    }
     println!("Saved JSON: {}", out_path.display());
     0
 }

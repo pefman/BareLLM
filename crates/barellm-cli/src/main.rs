@@ -465,6 +465,7 @@ fn gen_cmd(args: &[String]) -> i32 {
     let mut use_gpu: Option<bool> = None; // None = auto-detect
     let mut expert_cache: Option<usize> = None; // None = memory budget
     let mut use_chat_template = false;
+    let mut no_spec = false;
     let mut prompt_parts: Vec<&str> = Vec::new();
 
     let mut i = 0;
@@ -541,6 +542,10 @@ fn gen_cmd(args: &[String]) -> i32 {
                 use_chat_template = true;
                 i += 1;
             }
+            "--no-spec" => {
+                no_spec = true;
+                i += 1;
+            }
             "--context" => {
                 match rest.get(i + 1).and_then(|s| s.parse::<u64>().ok()).filter(|n| *n > 0) {
                     Some(n) => context_request = n,
@@ -572,6 +577,9 @@ fn gen_cmd(args: &[String]) -> i32 {
 
     // Auto-detect the GPU. The expert cache, trunk home, n-gram home and
     // context cap are one budget computed after the model config is known.
+    if no_spec {
+        unsafe { std::env::set_var("BARELLM_NO_SPEC", "1"); }
+    }
     let use_gpu = match use_gpu {
         Some(explicit) => explicit,
         None => {
@@ -771,6 +779,9 @@ fn gen_cmd(args: &[String]) -> i32 {
                 load_block: &mut gpu_load_block,
                 ple_rows: &ple_rows,
                 experts: &ctx.experts,
+                mtp: Some(&ctx.mtp),
+                verify_scratch: Some(&ctx.verify_scratch),
+                spec_k: ctx.spec_k,
             };
             let outcome = crate::api::core::run_decode(
                 &mut decoder,
@@ -990,6 +1001,7 @@ fn serve_cmd(args: &[String]) -> i32 {
                 None => { eprintln!("barellm serve: --context needs a positive number of tokens"); return 1; }
             },
             "--no-prefix-cache" => { no_prefix_cache = true; i += 1; }
+            "--no-spec" => { unsafe { std::env::set_var("BARELLM_NO_SPEC", "1"); } i += 1; }
             "-h" | "--help" => { print!("{SERVE_USAGE}"); return 0; }
             other if other.starts_with("--") => {
                 eprintln!("barellm serve: unknown option '{other}'");

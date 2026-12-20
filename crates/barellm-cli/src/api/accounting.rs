@@ -87,7 +87,19 @@ pub(crate) fn build_workload(model: &BarellmLoadedModel) -> Workload {
         experts_per_token: (cfg.trunk_layers * cfg.top_k) as u64,
         bytes_per_context_token: kv_bytes_per_token(cfg),
         context_limit: cfg.context_length as u64,
-        runtime_vram_bytes: gpu_runtime_vram_bytes(cfg, model.ple.ple_layers.len(), model.ple.conv_kernel, PREFILL_CHUNK),
+        runtime_vram_bytes: gpu_runtime_vram_bytes(
+            cfg,
+            model.ple.ple_layers.len(),
+            model.ple.conv_kernel,
+            PREFILL_CHUNK,
+        )
+        .saturating_add(
+            if std::env::var_os("BARELLM_NO_SPEC").is_none() && model.has_mtp_block() {
+                barellm_core::model::budget::mtp_vram_bytes(cfg)
+            } else {
+                0
+            },
+        ),
     }
 }
 

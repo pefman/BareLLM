@@ -659,6 +659,73 @@ impl BarellmLoadedModel {
         self.load_block_inner(self.config.trunk_layers, false)
     }
 
+    /// Read all routed experts of the MTP/nextn block (`bid = trunk_layers`)
+    /// and pack/quantize them into a single contiguous NVFP4 slab with layout
+    /// `[expert][gate | up | down]` (matching `MtpGpu::new`). Streams one
+    /// expert matrix at a time to avoid a multi-GiB f32 host spike.
+    pub fn load_mtp_experts_nvfp4_slab(&self) -> Result<Vec<u8>> {
+        use barellm_core::quant::nvfp4::quantize_row_nvfp4;
+        let bid = self.config.trunk_layers;
+        let n_experts = self.config.n_experts;
+        let n_ff = self.config.n_ff_expert;
+        let dim = self.config.n_embd;
+        let mat_elems = n_ff * dim;
+        if mat_elems % NVFP4_BLOCK_ELEMS != 0 {
+            return Err(LoadError::BadTensor {
+                name: format!("blk.{bid}.ffn_*_exps.weight"),
+                detail: format!(
+                    "MTP expert elements {mat_elems} not divisible by {NVFP4_BLOCK_ELEMS}"
+                ),
+            });
+        }
+        let mat_nvfp4_bytes = (mat_elems / NVFP4_BLOCK_ELEMS) * NVFP4_BLOCK_BYTES;
+        let mut slab = vec![0u8; n_experts * 3 * mat_nvfp4_bytes];
+
+        let plans_guard = self.plans.borrow();
+        let built_plan;
+        let plan = match plans_guard.get(bid) {
+            Some(p) => p,
+            None => {
+                built_plan = self.build_plan(bid);
+                &built_plan
+            }
+        };
+
+        let mut reader = self.reader.borrow_mut();
+        for (proj_idx, slot_idx) in [
+            (0usize, slot::GATE_EXPS),
+            (1usize, slot::UP_EXPS),
+            (2usize, slot::DOWN_EXPS),
+        ] {
+            let desc = plan.slot_or_err(bid, slot_idx)?;
+            let per_exp_raw = match desc.dtype.as_str() {
+                "NVFP4" => mat_nvfp4_bytes,
+                "BF16" | "F16" => mat_elems * 2,
+                "F32" => mat_elems * 4,
+                other => {
+                    return Err(LoadError::BadTensor {
+                        name: desc.name.clone(),
+                        detail: format!("unsupported MTP expert dtype {other}"),
+                    });
+                }
+            };
+            for e in 0..n_experts {
+                let file_off = desc.offset + (e as u64) * (per_exp_raw as u64);
+                reader.read_raw_scratch(file_off, per_exp_raw)?;
+                let dst_off = (e * 3 + proj_idx) * mat_nvfp4_bytes;
+                let dst = &mut slab[dst_off..dst_off + mat_nvfp4_bytes];
+                if desc.dtype == "NVFP4" {
+                    dst.copy_from_slice(&reader.raw_scratch[..mat_nvfp4_bytes]);
+                } else {
+                    let f32_vals = decode_to_f32(&desc.dtype, &reader.raw_scratch, mat_elems)?;
+                    quantize_row_nvfp4(dst, &f32_vals);
+                }
+            }
+            self.io_trunk_bytes.fetch_add(desc.size, Ordering::Relaxed);
+        }
+        Ok(slab)
+    }
+
     /// Read + dequantize ONE routed expert (gate/up/down) from the fused
     /// NVFP4 tensors `blk.{bid}.ffn_{proj}_exps.weight` (task 1.3
     /// route-then-fetch: the CPU decoder calls this only for the ids the
