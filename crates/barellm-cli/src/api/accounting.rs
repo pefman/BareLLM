@@ -58,6 +58,17 @@ fn expert_nvfp4_bytes(n_ff: usize, n_embd: usize) -> u64 {
     reason = "only GpuCtx::new (cfg feature = gpu) calls this; the default build keeps the pure sizing tests runnable"
 )]
 pub(crate) fn build_workload(model: &BarellmLoadedModel) -> Workload {
+    build_workload_for_context(model, model.config.context_length as u64)
+}
+
+#[allow(
+    dead_code,
+    reason = "only GpuCtx::new (cfg feature = gpu) calls this; the default build keeps the pure sizing tests runnable"
+)]
+pub(crate) fn build_workload_for_context(
+    model: &BarellmLoadedModel,
+    context_limit: u64,
+) -> Workload {
     let cfg = &model.config;
     let top = &model.top;
     let ngram_bytes = match model.ple_rows() {
@@ -86,16 +97,22 @@ pub(crate) fn build_workload(model: &BarellmLoadedModel) -> Workload {
         expert_count: (cfg.trunk_layers * cfg.n_experts) as u64,
         experts_per_token: (cfg.trunk_layers * cfg.top_k) as u64,
         bytes_per_context_token: kv_bytes_per_token(cfg),
-        context_limit: cfg.context_length as u64,
+        context_limit,
         runtime_vram_bytes: gpu_runtime_vram_bytes(
             cfg,
             model.ple.ple_layers.len(),
             model.ple.conv_kernel,
             PREFILL_CHUNK,
+            top.vocab_size,
+            context_limit as usize,
         )
         .saturating_add(
             if std::env::var_os("BARELLM_NO_SPEC").is_none() && model.has_mtp_block() {
-                barellm_core::model::budget::mtp_vram_bytes(cfg)
+                barellm_core::model::budget::mtp_vram_bytes(
+                    cfg,
+                    top.vocab_size,
+                    context_limit as usize,
+                )
             } else {
                 0
             },
@@ -344,8 +361,8 @@ mod tests {
         // GENERATED pins (floor((14 GiB − 48,537,600 device-KV hold-back)
         // / bytes-per-slot), uncapped at this geometry): the NVFP4 cache
         // fits ~7.1× more slots on the same VRAM.
-        assert_eq!(plan_f32.vram_expert_slots, 1190);
-        assert_eq!(plan_nvfp4.vram_expert_slots, 8467);
+        assert_eq!(plan_f32.vram_expert_slots, 597);
+        assert_eq!(plan_nvfp4.vram_expert_slots, 4247);
         assert!(
             plan_nvfp4.vram_expert_slots > plan_f32.vram_expert_slots * 6,
             "expected ~7× growth: {} vs {}",

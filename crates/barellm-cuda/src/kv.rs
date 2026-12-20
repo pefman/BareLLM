@@ -859,6 +859,16 @@ impl KvCacheManager {
         }
     }
 
+    /// Reset every layer slot to position 0 while keeping allocated device
+    /// buffers (used by MtpGpu::reset on a new request).
+    pub fn reset_all(&mut self) {
+        for slot in &mut self.slots {
+            let has_buffers = slot.k.is_some() && slot.v.is_some();
+            reset_slot_state(&mut slot.filled, &mut slot.cap, has_buffers);
+            slot.ring_cells = 0;
+        }
+    }
+
     /// Capacity gate + growth for one layer (the KV-reclaim path): ensure
     /// the slot holds at least `need` cells with live buffers, growing with
     /// doubling. Unlike the old inline gate, the budget check compares the

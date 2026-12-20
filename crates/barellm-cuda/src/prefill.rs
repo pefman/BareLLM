@@ -414,54 +414,62 @@ where
     // Allocate chunk scratch buffers sized for max_nt = min(tokens.len(), PREFILL_CHUNK).
     let t0_all = std::time::Instant::now();
     let max_nt = tokens.len().min(PREFILL_CHUNK);
-    let d_res: DeviceBuf<f32> = DeviceBuf::new(hc_dim * max_nt).map_err(cuda_err)?;
-    let d_block: DeviceBuf<f32> = DeviceBuf::new(dim * max_nt).map_err(cuda_err)?;
-    let d_sig: DeviceBuf<f32> = DeviceBuf::new(hc_dim * max_nt).map_err(cuda_err)?;
+    let d_res: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(hc_dim * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_block: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(dim * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_sig: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(hc_dim * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
     // HcWorkspace buffers
-    let d_xn: DeviceBuf<f32> = DeviceBuf::new(hc_dim * max_nt).map_err(cuda_err)?;
-    let d_li: DeviceBuf<f32> = DeviceBuf::new((hc_lr + hc) * max_nt).map_err(cuda_err)?;
-    let d_lo2: DeviceBuf<f32> = DeviceBuf::new(hc_lr * max_nt).map_err(cuda_err)?;
-    let d_gate: DeviceBuf<f32> = DeviceBuf::new(hc_dim * max_nt).map_err(cuda_err)?;
+    let d_xn: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(hc_dim * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_li: DeviceBuf<f32> = DeviceBuf::new_with_reclaim((hc_lr + hc) * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_lo2: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(hc_lr * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_gate: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(hc_dim * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
     // hc_sigmoid_mul_reduce is fused and never touches gate_sig/gated
-    let d_mixed: DeviceBuf<f32> = DeviceBuf::new(dim * max_nt).map_err(cuda_err)?;
-    let d_inject: DeviceBuf<f32> = DeviceBuf::new(hc * max_nt).map_err(cuda_err)?;
+    let d_mixed: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(dim * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_inject: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(hc * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
     let ws = HcWorkspace {
         xn: d_xn.as_ptr(), li: d_li.as_ptr(), lo2: d_lo2.as_ptr(),
         gate: d_gate.as_ptr(), gate_sig: d_gate.as_ptr(), gated: d_gate.as_ptr(),
         mixed: d_mixed.as_ptr(), inject: d_inject.as_ptr(),
     };
     let max_k = hc_dim.max(gdn_v_dim).max(n_head * head_dim).max(d_ff);
-    let d_x_bf16: DeviceBuf<u16> = DeviceBuf::new(max_k * max_nt).map_err(cuda_err)?;
+    let d_x_bf16: DeviceBuf<u16> = DeviceBuf::new_with_reclaim(max_k * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
 
     // GDN scratch
-    let d_qkvz: DeviceBuf<f32> = DeviceBuf::new(gdn_qkvz_dim * max_nt).map_err(cuda_err)?;
-    let d_ba: DeviceBuf<f32> = DeviceBuf::new(2 * n_v_heads * max_nt).map_err(cuda_err)?;
-    let d_g: DeviceBuf<f32> = DeviceBuf::new(n_v_heads * max_nt).map_err(cuda_err)?;
-    let d_beta: DeviceBuf<f32> = DeviceBuf::new(n_v_heads * max_nt).map_err(cuda_err)?;
-    let d_conv_out: DeviceBuf<f32> = DeviceBuf::new(gdn_conv_dim * max_nt).map_err(cuda_err)?;
-    let d_gdn_out: DeviceBuf<f32> = DeviceBuf::new(gdn_v_dim * max_nt).map_err(cuda_err)?;
+    let d_qkvz: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(gdn_qkvz_dim * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_ba: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(2 * n_v_heads * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_g: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(n_v_heads * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_beta: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(n_v_heads * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_conv_out: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(gdn_conv_dim * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_gdn_out: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(gdn_v_dim * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
 
     // QSA scratch
-    let d_k_raw: DeviceBuf<f32> = DeviceBuf::new(idx_dim * max_nt).map_err(cuda_err)?;
-    let d_q_idx: DeviceBuf<f32> = DeviceBuf::new(n_idx_h * idx_dim * max_nt).map_err(cuda_err)?;
-    let d_q_idx_rot: DeviceBuf<f32> = DeviceBuf::new(n_idx_h * idx_dim * max_nt).map_err(cuda_err)?;
-    let d_wq: DeviceBuf<f32> = DeviceBuf::new(2 * n_head * head_dim * max_nt).map_err(cuda_err)?;
-    let d_q_rot: DeviceBuf<f32> = DeviceBuf::new(n_head * head_dim * max_nt).map_err(cuda_err)?;
-    let d_q_gate: DeviceBuf<f32> = DeviceBuf::new(n_head * head_dim * max_nt).map_err(cuda_err)?;
-    let d_k_in: DeviceBuf<f32> = DeviceBuf::new(n_head_kv * head_dim * max_nt).map_err(cuda_err)?;
-    let d_v_in: DeviceBuf<f32> = DeviceBuf::new(n_head_kv * head_dim * max_nt).map_err(cuda_err)?;
-    let d_k_rot: DeviceBuf<f32> = DeviceBuf::new(n_head_kv * head_dim * max_nt).map_err(cuda_err)?;
-    let d_v_rot: DeviceBuf<f32> = DeviceBuf::new(n_head_kv * head_dim * max_nt).map_err(cuda_err)?;
-    let d_attn_out: DeviceBuf<f32> = DeviceBuf::new(n_head * head_dim * max_nt).map_err(cuda_err)?;
-    let d_attn_t: DeviceBuf<f32> = DeviceBuf::new(n_head * head_dim * max_nt).map_err(cuda_err)?;
+    let d_k_raw: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(idx_dim * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_q_idx: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(n_idx_h * idx_dim * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_q_idx_rot: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(n_idx_h * idx_dim * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_wq: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(2 * n_head * head_dim * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_q_rot: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(n_head * head_dim * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_q_gate: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(n_head * head_dim * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_k_in: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(n_head_kv * head_dim * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_v_in: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(n_head_kv * head_dim * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_k_rot: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(n_head_kv * head_dim * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_v_rot: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(n_head_kv * head_dim * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_attn_out: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(n_head * head_dim * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_attn_t: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(n_head * head_dim * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
     let q_half = state.inv_freq.len();
-    let d_idx_ang: DeviceBuf<f32> = DeviceBuf::new(max_nt * q_half).map_err(cuda_err)?;
-    let d_q_ang: DeviceBuf<f32> = DeviceBuf::new(max_nt * q_half).map_err(cuda_err)?;
+    let d_idx_ang: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(max_nt * q_half, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_q_ang: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(max_nt * q_half, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
     let max_kv_total = state.position + tokens.len();
-    let d_sel: DeviceBuf<f32> = DeviceBuf::new(max_nt * max_kv_total).map_err(cuda_err)?;
-    let d_kpool: DeviceBuf<f32> = DeviceBuf::new((max_kv_total * idx_dim).max(1)).map_err(cuda_err)?;
-    let d_n_pool_at: DeviceBuf<i32> = DeviceBuf::new(max_nt.max(1)).map_err(cuda_err)?;
-    let d_idx_w: DeviceBuf<f32> = DeviceBuf::new(n_idx_h.max(1)).map_err(cuda_err)?;
+    let d_sel: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(max_nt * max_kv_total, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let min_kpool = cfg
+        .compress_ratios
+        .iter()
+        .copied()
+        .filter(|&r| r > 0)
+        .min()
+        .unwrap_or(1) as usize;
+    let max_n_pool = (max_kv_total / min_kpool) + 1;
+    let d_kpool: DeviceBuf<f32> = DeviceBuf::new_with_reclaim((max_n_pool * idx_dim).max(1), &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_n_pool_at: DeviceBuf<i32> = DeviceBuf::new_with_reclaim(max_nt.max(1), &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_idx_w: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(n_idx_h.max(1), &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
     let idx_weights_host = vec![1.0f32 / (idx_dim as f32).sqrt(); n_idx_h];
     if n_idx_h > 0 {
         upload_prefix(&d_idx_w, &idx_weights_host).map_err(cuda_err)?;
@@ -470,20 +478,20 @@ where
     // MoE scratch. Gather/gate/up/down hold every routed pair in the chunk
     // (max_nt * top_k rows), not one expert.
     let routed_rows = max_nt * cfg.top_k;
-    let d_router: DeviceBuf<f32> = DeviceBuf::new(cfg.n_experts * max_nt).map_err(cuda_err)?;
-    let d_gather: DeviceBuf<f32> = DeviceBuf::new(routed_rows * dim).map_err(cuda_err)?;
-    let d_gate_e: DeviceBuf<f32> = DeviceBuf::new(routed_rows * d_ff).map_err(cuda_err)?;
-    let d_up_e: DeviceBuf<f32> = DeviceBuf::new(routed_rows * d_ff).map_err(cuda_err)?;
-    let d_down_e: DeviceBuf<f32> = DeviceBuf::new(routed_rows * dim).map_err(cuda_err)?;
-    let d_tok_idxs: DeviceBuf<i32> = DeviceBuf::new(routed_rows).map_err(cuda_err)?;
-    let d_tok_w: DeviceBuf<f32> = DeviceBuf::new(routed_rows).map_err(cuda_err)?;
-    let d_groups: DeviceBuf<Nvfp4Group> = DeviceBuf::new(EXPERT_BATCH_CAP * 3).map_err(cuda_err)?;
-    let d_slot_rows: DeviceBuf<i32> = DeviceBuf::new(routed_rows).map_err(cuda_err)?;
-    let d_slot_w: DeviceBuf<f32> = DeviceBuf::new(routed_rows).map_err(cuda_err)?;
-    let d_sh_score: DeviceBuf<f32> = DeviceBuf::new(max_nt).map_err(cuda_err)?;
-    let d_sh_gate: DeviceBuf<f32> = DeviceBuf::new(d_ff * max_nt).map_err(cuda_err)?;
-    let d_sh_up: DeviceBuf<f32> = DeviceBuf::new(d_ff * max_nt).map_err(cuda_err)?;
-    let d_sh_out: DeviceBuf<f32> = DeviceBuf::new(dim * max_nt).map_err(cuda_err)?;
+    let d_router: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(cfg.n_experts * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_gather: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(routed_rows * dim, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_gate_e: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(routed_rows * d_ff, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_up_e: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(routed_rows * d_ff, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_down_e: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(routed_rows * dim, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_tok_idxs: DeviceBuf<i32> = DeviceBuf::new_with_reclaim(routed_rows, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_tok_w: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(routed_rows, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_groups: DeviceBuf<Nvfp4Group> = DeviceBuf::new_with_reclaim(EXPERT_BATCH_CAP * 3, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_slot_rows: DeviceBuf<i32> = DeviceBuf::new_with_reclaim(routed_rows, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_slot_w: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(routed_rows, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_sh_score: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_sh_gate: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(d_ff * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_sh_up: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(d_ff * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
+    let d_sh_out: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(dim * max_nt, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
 
     let prof = std::env::var_os("BARELLM_PREFILL_PROF").is_some();
     let t_alloc = t0_all.elapsed().as_secs_f64() * 1000.0;
@@ -492,6 +500,11 @@ where
         (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0usize, 0usize);
     let mut last_nt = 0usize;
     let mut done = 0usize;
+    let d_res_col: Option<DeviceBuf<f32>> = if mtp.is_some() && tokens.len() > 1 {
+        Some(DeviceBuf::new_with_reclaim(hc_dim, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?)
+    } else {
+        None
+    };
     for chunk in tokens.chunks(PREFILL_CHUNK) {
         let nt = chunk.len();
         last_nt = nt;
@@ -1057,9 +1070,8 @@ where
             gpu_hc_combine_dev(&gpu.hc_mix, d_res.as_ptr(), d_block.as_ptr(), ws.inject, d_res.as_ptr(), d_sig.as_ptr(), dim, hc, nt, &gpu.exec).map_err(cuda_err)?;
         }
 
-        if let Some(ref mut mtp_gpu) = mtp {
-            if tokens.len() > 1 {
-                let d_res_col: DeviceBuf<f32> = DeviceBuf::new(hc_dim).map_err(cuda_err)?;
+        if let (Some(mtp_gpu), Some(d_res_col)) = (mtp.as_mut(), d_res_col.as_ref()) {
+            {
                 for j in 0..nt {
                     let global_i = done + j;
                     if global_i + 1 >= tokens.len() {
@@ -1087,6 +1099,7 @@ where
                         d_res_col.as_ptr(),
                         tokens[global_i + 1],
                         false,
+                        &mut |bytes| experts.release_vram_bytes(bytes),
                     )?;
                 }
             }
@@ -1098,7 +1111,7 @@ where
     }
 
     // ---- Final head mix + lm_head on the LAST token only ----
-    let d_res_last: DeviceBuf<f32> = DeviceBuf::new(hc_dim).map_err(cuda_err)?;
+    let d_res_last: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(hc_dim, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
     {
         let mut asrc = d_res.as_ptr(); let mut adst = d_res_last.as_ptr();
         let mut ar = hc_dim as i32; let mut ant = last_nt as i32; let mut acol = (last_nt - 1) as i32;
@@ -1127,7 +1140,7 @@ where
     ).map_err(cuda_err)?;
     hold.append(mix_hold);
 
-    let d_logits: DeviceBuf<f32> = DeviceBuf::new(top.vocab_size).map_err(cuda_err)?;
+    let d_logits: DeviceBuf<f32> = DeviceBuf::new_with_reclaim(top.vocab_size, &mut |bytes| experts.release_vram_bytes(bytes)).map_err(cuda_err)?;
     let out_w = top_res.ok_or_else(|| DecodeError::Other("prefill: top weights not resident".into()))?.output.ptr;
     {
         let mut aw = out_w; let mut ax = ws.mixed; let mut ay = d_logits.as_ptr();

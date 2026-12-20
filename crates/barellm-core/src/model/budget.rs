@@ -404,9 +404,8 @@ pub fn device_kv_vram_reserve(
     context_limit: usize,
     remaining_vram: usize,
 ) -> usize {
-    let working_tokens = context_limit.min(KV_INITIAL_CELLS);
-    let want = bytes_per_context_token.saturating_mul(working_tokens);
-    want.min(remaining_vram / KV_VRAM_BUDGET_DIVISOR)
+    let want = bytes_per_context_token.saturating_mul(context_limit);
+    want.min(remaining_vram / 2)
 }
 
 /// Build the plan. Same function for every card; only `input` changes.
@@ -449,6 +448,12 @@ pub fn plan(input: &PlanInput<'_>) -> Result<MemoryPlan, BudgetError> {
     // back its working set before the leftover is sized as expert cache —
     // otherwise KV growth evicts every VRAM expert. The CPU consumer's KV is
     // host-RAM-only: no hold-back.
+    let runtime_vram = if input.consumer == Consumer::Gpu {
+        w.runtime_vram_bytes
+    } else {
+        0
+    };
+    vram = vram.saturating_sub(runtime_vram);
     let kv_vram = if input.consumer == Consumer::Gpu {
         device_kv_vram_reserve(
             w.bytes_per_context_token as usize,
@@ -458,12 +463,7 @@ pub fn plan(input: &PlanInput<'_>) -> Result<MemoryPlan, BudgetError> {
     } else {
         0
     };
-    let runtime_vram = if input.consumer == Consumer::Gpu {
-        w.runtime_vram_bytes
-    } else {
-        0
-    };
-    vram = vram.saturating_sub(kv_vram).saturating_sub(runtime_vram);
+    vram = vram.saturating_sub(kv_vram);
     let vram_expert_slots = (vram / w.expert_bytes).min(w.expert_count);
     let max_by_ram = ram / tier_bytes;
     let fast_slots = w.experts_per_token.min(max_by_ram);
@@ -476,10 +476,15 @@ pub fn plan(input: &PlanInput<'_>) -> Result<MemoryPlan, BudgetError> {
 
     let expert_ram_bytes = ram_expert_slots.saturating_mul(tier_bytes);
     let context_bytes = ram.saturating_sub(expert_ram_bytes);
-    let max_context_tokens = if w.bytes_per_context_token == 0 {
+    let ram_context_tokens = if w.bytes_per_context_token == 0 {
         w.context_limit
     } else {
         (context_bytes / w.bytes_per_context_token).min(w.context_limit)
+    };
+    let max_context_tokens = if input.consumer == Consumer::Gpu && w.bytes_per_context_token > 0 {
+        ram_context_tokens.min(kv_vram / w.bytes_per_context_token)
+    } else {
+        ram_context_tokens
     };
 
     Ok(MemoryPlan {
@@ -681,8 +686,13 @@ pub fn gdn_state_vram_bytes(cfg: &ModelConfig) -> u64 {
         .saturating_mul(4)
 }
 
-/// Device VRAM bytes for one batched prefill chunk at max_nt = prefill_chunk.
-pub fn prefill_scratch_vram_bytes(cfg: &ModelConfig, prefill_chunk: usize) -> u64 {
+/// Device VRAM bytes for one batched prefill chunk at max_nt = prefill_chunk
+/// and worst-case context length max_context (includes d_sel and d_kpool).
+pub fn prefill_scratch_vram_bytes(
+    cfg: &ModelConfig,
+    prefill_chunk: usize,
+    max_context: usize,
+) -> u64 {
     let nt = prefill_chunk as u64;
     let dim = cfg.n_embd as u64;
     let hc = cfg.hc_count as u64;
@@ -717,15 +727,32 @@ pub fn prefill_scratch_vram_bytes(cfg: &ModelConfig, prefill_chunk: usize) -> u6
         + routed * dim * 2
         + routed * d_ff * 2
         + d_ff_sh * nt * 2;
+    let min_kpool = cfg
+        .compress_ratios
+        .iter()
+        .copied()
+        .filter(|&r| r > 0)
+        .min()
+        .unwrap_or(1);
+    let ctx = max_context as u64;
+    let max_n_pool = (ctx / min_kpool).saturating_add(1);
+    let ctx_f32_elems = nt
+        .saturating_mul(ctx)
+        .saturating_add(max_n_pool.saturating_mul(idx_d))
+        .saturating_add(routed.saturating_mul(4))
+        .saturating_add(hc_dim.saturating_mul(2));
     let max_k = hc_dim.max(gdn_v).max(n_head * hd).max(d_ff);
     let bf16_bytes = max_k.saturating_mul(nt).saturating_mul(2);
-    f32_elems.saturating_mul(4).saturating_add(bf16_bytes)
+    f32_elems
+        .saturating_add(ctx_f32_elems)
+        .saturating_mul(4)
+        .saturating_add(bf16_bytes)
 }
 
 /// Device VRAM bytes for the optional Qwen4 MTP (nextn blk.40) drafter when
 /// resident on GPU: non-expert BF16 QSA + HC + shared + eh_proj + nextn head
 /// weights, plus 256 routed experts quantized to NVFP4, plus 1-layer initial KV.
-pub fn mtp_vram_bytes(cfg: &ModelConfig) -> u64 {
+pub fn mtp_vram_bytes(cfg: &ModelConfig, vocab_size: usize, max_context: usize) -> u64 {
     let dim = cfg.n_embd as u64;
     let hc = cfg.hc_count as u64;
     let hc_dim = dim.saturating_mul(hc);
@@ -744,18 +771,27 @@ pub fn mtp_vram_bytes(cfg: &ModelConfig) -> u64 {
     let nextn_extra = (dim * 2 * dim + hc_dim * lr * 2) * 2 + (dim + hc_dim * 2) * 4;
     let exp_blocks = ((cfg.n_ff_expert as u64) * dim) / 64;
     let exp_nvfp4 = (cfg.n_experts as u64) * exp_blocks * 36 * 3;
-    let kv_init = (KV_INITIAL_CELLS as u64) * (cfg.n_head_kv as u64) * (cfg.key_length as u64) * 2 * 4;
-    // VerifyScratch: GDN pre-verify snapshots + saved qkv/g/beta + batched scratch for M=8.
+    let kv_full = (max_context as u64)
+        .saturating_mul(cfg.n_head_kv as u64)
+        .saturating_mul(cfg.key_length as u64)
+        .saturating_mul(2)
+        .saturating_mul(4);
+    // VerifyScratch: GDN pre-verify snapshots + saved qkv/g/beta + batched scratch for M=8
+    // + d_logits/d_logits_t (2 * vocab * 8 * f32) + MtpGpu d_logits (vocab * f32).
     let n_gdn = (0..cfg.trunk_layers).filter(|&b| cfg.layer_is_linear(b)).count() as u64;
     let gdn_snap = gdn_state_vram_bytes(cfg);
     let gdn_saved = n_gdn
         .saturating_mul(GDN_CONV_DIM as u64 + 2 * (cfg.ssm_dt_rank as u64))
         .saturating_mul(8)
         .saturating_mul(4);
+    let logits_bytes = (vocab_size as u64)
+        .saturating_mul(17)
+        .saturating_mul(4);
     let verify_scratch = gdn_snap
         .saturating_add(gdn_saved)
-        .saturating_add(prefill_scratch_vram_bytes(cfg, 8));
-    common + qsa + nextn_extra + exp_nvfp4 + kv_init + verify_scratch
+        .saturating_add(prefill_scratch_vram_bytes(cfg, 8, max_context))
+        .saturating_add(logits_bytes);
+    common + qsa + nextn_extra + exp_nvfp4 + kv_full + verify_scratch
 }
 
 /// Total persistent/working GPU runtime VRAM outside trunk, KV, and experts.
@@ -764,10 +800,13 @@ pub fn gpu_runtime_vram_bytes(
     ple_layers: usize,
     ple_conv_kernel: usize,
     prefill_chunk: usize,
+    vocab_size: usize,
+    max_context: usize,
 ) -> u64 {
     ple_vram_bytes(cfg, ple_layers, ple_conv_kernel)
         .saturating_add(gdn_state_vram_bytes(cfg))
-        .saturating_add(prefill_scratch_vram_bytes(cfg, prefill_chunk))
+        .saturating_add(prefill_scratch_vram_bytes(cfg, prefill_chunk, max_context))
+        .saturating_add((vocab_size as u64).saturating_mul(4))
 }
 
 /// Host bytes added per token by the QSA caches (K, V, indexer key, and the
@@ -1145,12 +1184,12 @@ mod tests {
         w.bytes_per_context_token = 1;
         let p = run_gpu(&m, &w, 700, None);
         assert_eq!(p.trunk, Placement::Vram, "{p}");
-        assert_eq!(p.vram_expert_slots, 7, "{p}");
+        assert_eq!(p.vram_expert_slots, 5, "{p}");
         assert_eq!(p.ram_after_weights, 7_000 - 787, "{p}");
         // Slow disk tier: max 621, working set 2, half 310 → 310 slots;
         // context = (6213 − 310 × 10) / 1.
         assert_eq!(p.ram_expert_slots, 310, "{p}");
-        assert_eq!(p.max_context_tokens, 3_113, "{p}");
+        assert_eq!(p.max_context_tokens, 50, "{p}");
     }
 
     #[test]
@@ -1170,7 +1209,7 @@ mod tests {
         let in_ram = run_gpu(&m, &w, 700, None);
         assert_eq!(in_ram.trunk, Placement::Ram, "{in_ram}");
         assert_eq!(in_ram.ram_after_weights, 7_000 - 787, "{in_ram}");
-        assert_eq!(in_ram.vram_expert_slots, 22, "{in_ram}");
+        assert_eq!(in_ram.vram_expert_slots, 15, "{in_ram}");
 
         // Sub-case 2: usable ram 800 − 100 = 700 < 787 → Stream. Only the
         // eager top is charged: padded(200) = 225.
@@ -1212,52 +1251,40 @@ mod tests {
 
     #[test]
     fn gpu_plan_reserves_device_kv_in_vram() {
-        // Pure hold-back: the KV_INITIAL_CELLS-token working set, capped at
-        // one KV_VRAM_BUDGET_DIVISOR-th of the remaining VRAM so KV never
-        // starves the expert cache. Dev-box-like: 47,400 B/tok ×
-        // KV_INITIAL_CELLS ≈ 46 MiB want, under the 2 GiB cap of an 8 GiB
-        // remainder → the want binds.
+        // Full planned context is reserved up to remaining_vram / 2:
+        // 47,400 B/tok × 65,536 ≈ 2.89 GiB ≤ 4 GiB (half of 8 GiB) → want binds.
         assert_eq!(
-            device_kv_vram_reserve(47_400, 1_048_576, 8 << 30),
-            47_400 * KV_INITIAL_CELLS
+            device_kv_vram_reserve(47_400, 65_536, 8 << 30),
+            47_400 * 65_536
         );
-        // A short context limit shrinks the working set.
+        // A short context limit shrinks the reserve proportionally.
         assert_eq!(device_kv_vram_reserve(47_400, 100, 8 << 30), 47_400 * 100);
-        // The cap binds when the remainder is small: 64 MiB /
-        // KV_VRAM_BUDGET_DIVISOR = 16 MiB, under the ~46 MiB want.
+        // The half-VRAM cap binds when the full context would exceed half of
+        // remaining VRAM, keeping room for expert cache.
         assert_eq!(
             device_kv_vram_reserve(47_400, 1_048_576, 64 << 20),
-            (64 << 20) / KV_VRAM_BUDGET_DIVISOR
+            (64 << 20) / 2
         );
-        // A remainder too small to fund even 1/4 of a byte reserves nothing.
-        assert_eq!(device_kv_vram_reserve(100, KV_INITIAL_CELLS, 3), 0);
+        // A 1-byte remainder reserves nothing.
+        assert_eq!(device_kv_vram_reserve(100, KV_INITIAL_CELLS, 1), 0);
 
-        // plan(): the GPU consumer holds the reserve back; the CPU consumer
-        // (KV host-only) does not — same measurements, same workload.
+        // plan(): GPU reserves full context KV (clamping max_context_tokens if
+        // VRAM binds); CPU does not charge KV to VRAM.
         let m = machine(16 << 30, 500_000, 64 << 30, 48 << 30, NVME_SLOW_BPS);
         let mut w = workload();
         w.expert_bytes = 10;
         w.expert_count = 100_000;
-        // usable vram 500_000; want = 10 B/tok × min(1_000_000,
-        // KV_INITIAL_CELLS) = 10,240 ≤ 500_000/4 = 125,000 → the want binds.
-        assert_eq!(
-            device_kv_vram_reserve(
-                w.bytes_per_context_token as usize,
-                w.context_limit as usize,
-                500_000,
-            ),
-            10 * KV_INITIAL_CELLS
-        );
-        let reserve_bytes = 10 * KV_INITIAL_CELLS as u64;
+        w.context_limit = 10_000; // want = 10 * 10_000 = 100_000 <= 250_000
+        let reserve_bytes = 10 * 10_000u64;
         let cpu = run(&m, &w, 0, None);
         let gpu = run_gpu(&m, &w, 0, None);
         assert_eq!(cpu.vram_expert_slots, 500_000 / 10);
         assert_eq!(gpu.vram_expert_slots, (500_000 - reserve_bytes) / 10);
-        assert_eq!(
-            cpu.vram_expert_slots - gpu.vram_expert_slots,
-            reserve_bytes / 10,
-            "the GPU plan must reserve exactly the device-KV bytes"
-        );
+        assert_eq!(gpu.max_context_tokens, 10_000);
+        // When context_limit exceeds half-VRAM, GPU clamps max_context_tokens dynamically.
+        w.context_limit = 1_000_000;
+        let clamped = run_gpu(&m, &w, 0, None);
+        assert_eq!(clamped.max_context_tokens, 250_000 / 10);
     }
 
     #[test]
@@ -1274,7 +1301,7 @@ mod tests {
         w.experts_per_token = 8;
 
         for bps in [0u64, NVME_SLOW_BPS, NVME_FAST_BPS] {
-            let m = machine(16 << 30, 2_000, 64 << 30, 8_000, bps);
+            let m = machine(16 << 30, 20_000, 64 << 30, 8_000, bps);
             let p = run_gpu(&m, &w, 1_000, Some(w.expert_count));
             // Override wins over the lerp: 50 slots at every probe rate.
             assert_eq!(p.ram_expert_slots, 50, "bps {bps}: {p}");
@@ -1448,12 +1475,12 @@ Buffers:          100000 kB\n";
         let cfg = qwen_cfg();
         let ple = ple_vram_bytes(&cfg, 1, 4);
         let gdn = gdn_state_vram_bytes(&cfg);
-        let pref = prefill_scratch_vram_bytes(&cfg, PREFILL_CHUNK);
+        let pref = prefill_scratch_vram_bytes(&cfg, PREFILL_CHUNK, 65_536);
         assert!(ple > 60 * 1024 * 1024 && ple < 80 * 1024 * 1024, "ple={ple}");
         assert!(gdn > 60 * 1024 * 1024 && gdn < 70 * 1024 * 1024, "gdn={gdn}");
-        assert!(pref > 60 * 1024 * 1024 && pref < 100 * 1024 * 1024, "pref={pref}");
-        let mtp = mtp_vram_bytes(&cfg);
-        assert!(mtp > 500 * 1024 * 1024 && mtp < 650 * 1024 * 1024, "mtp={mtp}");
+        assert!(pref > 100 * 1024 * 1024 && pref < 140 * 1024 * 1024, "pref={pref}");
+        let mtp = mtp_vram_bytes(&cfg, 248_320, 65_536);
+        assert!(mtp > 750 * 1024 * 1024 && mtp < 950 * 1024 * 1024, "mtp={mtp}");
     }
 
     #[test]

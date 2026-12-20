@@ -600,7 +600,7 @@ impl MtpGpu {
         self.qsa_host.kpool.clear();
         self.qsa_host.pool_idxs.clear();
         self.qsa_host.n_pool = 0;
-        self.kv.truncate_to(0, &[]);
+        self.kv.reset_all();
     }
 
     /// Truncate MTP's 1-layer KV + indexer state back to `cells` tokens.
@@ -665,6 +665,7 @@ impl MtpGpu {
         res_in_ptr: CUdeviceptr,
         token: u32,
         need_logits: bool,
+        reclaim_vram: &mut dyn FnMut(usize) -> usize,
     ) -> Result<()> {
         let dim = self.dim;
         let hc = self.hc;
@@ -840,7 +841,7 @@ impl MtpGpu {
                 qsa_work.k_normed,
                 qsa_work.v_cur,
                 &gpu.exec,
-                &mut |_bytes| 0,
+                reclaim_vram,
             )
             .ok_or_else(|| DecodeError::Other("MtpGpu: KV append failed".into()))?;
 
@@ -1136,8 +1137,18 @@ impl MtpGpu {
         res_in_ptr: CUdeviceptr,
         token: u32,
         need_logits: bool,
+        reclaim_vram: &mut dyn FnMut(usize) -> usize,
     ) -> Result<Option<u32>> {
-        self.run_step_core(gpu, cfg, top, inv_freq, res_in_ptr, token, need_logits)?;
+        self.run_step_core(
+            gpu,
+            cfg,
+            top,
+            inv_freq,
+            res_in_ptr,
+            token,
+            need_logits,
+            reclaim_vram,
+        )?;
         if !need_logits {
             return Ok(None);
         }
@@ -1204,7 +1215,7 @@ impl MtpGpu {
         res_in_ptr: CUdeviceptr,
         token: u32,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
-        self.run_step_core(gpu, cfg, top, inv_freq, res_in_ptr, token, true)?;
+        self.run_step_core(gpu, cfg, top, inv_freq, res_in_ptr, token, true, &mut |_| 0)?;
         let mut logits = vec![0.0f32; self.vocab_size];
         gpu.exec.d2h_sync_ptr(
             self.d_logits.as_ptr(),
@@ -1473,7 +1484,7 @@ mod tests {
         )
         .expect("cpu after truncate");
         let gpu_tok = mtp_gpu
-            .step_gpu(&gpu, &cfg, &top, &inv_freq, d_res_a0.as_ptr(), 19, true)
+            .step_gpu(&gpu, &cfg, &top, &inv_freq, d_res_a0.as_ptr(), 19, true, &mut |_| 0)
             .expect("gpu after truncate")
             .unwrap();
         assert_eq!(gpu_tok, greedy_argmax(&cpu_l1));

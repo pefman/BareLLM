@@ -916,7 +916,10 @@ where
             .as_mut()
             .ok_or_else(|| "spec_step_gpu: MTP drafter not initialized".to_string())?;
         let d0 = mtp
-            .step_gpu(gpu, cfg, top, &state.inv_freq, res_ptr, anchor_tok, true)
+            .step_gpu(gpu, cfg, top, &state.inv_freq, res_ptr, anchor_tok, true, &mut |bytes| {
+                use barellm_cuda::ExpertProvider;
+                experts.borrow_mut().release_vram_bytes(bytes)
+            })
             .map_err(|e| format!("MTP draft step 0 failed: {e}"))?
             .ok_or_else(|| "MTP draft step 0 returned no token".to_string())?;
         drafts.push(d0);
@@ -926,7 +929,10 @@ where
         for step in 1..k {
             let res_in = mtp.res_out_ptr();
             let di = mtp
-                .step_gpu(gpu, cfg, top, &state.inv_freq, res_in, prev_tok, true)
+                .step_gpu(gpu, cfg, top, &state.inv_freq, res_in, prev_tok, true, &mut |bytes| {
+                    use barellm_cuda::ExpertProvider;
+                    experts.borrow_mut().release_vram_bytes(bytes)
+                })
                 .map_err(|e| format!("MTP draft step {step} failed: {e}"))?
                 .ok_or_else(|| format!("MTP draft step {step} returned no token"))?;
             drafts.push(di);
@@ -981,6 +987,10 @@ where
                     out.res_ptrs[j],
                     drafts[j],
                     false,
+                    &mut |bytes| {
+                        use barellm_cuda::ExpertProvider;
+                        experts.borrow_mut().release_vram_bytes(bytes)
+                    },
                 )
                 .map_err(|e| format!("MTP catch-up step {j} failed: {e}"))?;
             }
@@ -1833,12 +1843,9 @@ impl GpuCtx {
         // Size the run: workload derived from the loaded structs, plan from
         // budget::plan. Log the plan once — gen and serve share this
         // constructor, so both report identically.
-        let mut workload = crate::api::accounting::build_workload(model);
-        // Cap the planner's displayed (and returned) window. Slot counts are
-        // chosen before this limit is applied, so a shorter context does not
-        // resize the expert tiers.
-        workload.context_limit =
-            resolve_context_tokens(context_tokens, workload.context_limit);
+        let resolved_ctx =
+            resolve_context_tokens(context_tokens, model.config.context_length as u64);
+        let workload = crate::api::accounting::build_workload_for_context(model, resolved_ctx);
         let (plan_out, vram_experts, ram_tier) = size_run(&machine, &workload, expert_cache)?;
         crate::status_log::status(&format!("barellm gpu: {plan_out}"));
         if plan_out.max_context_tokens < workload.context_limit {
@@ -2295,7 +2302,8 @@ impl Engine {
             let cfg = &self.model.config;
             let n_kv = (0..cfg.trunk_layers)
                 .filter(|&i| cfg.layer_is_full_attention(i))
-                .count();
+                .count()
+                + usize::from(gpu.mtp.borrow().is_some());
             let bytes_per_cell = cfg
                 .n_head_kv
                 .saturating_mul(cfg.key_length)
@@ -3157,10 +3165,10 @@ mod tests {
     }
 
     #[test]
-    fn context_window_does_not_resize_expert_slots() {
-        // The context cap is applied after expert slots are chosen. A 65,536
-        // window on the dev-box workload must leave the slot counts alone
-        // and show up only as max_context_tokens.
+    fn context_window_reserves_worst_case_kv_in_vram() {
+        // Reserving worst-case KV for the planned context means a 65,536
+        // window fits in VRAM by construction and leaves more VRAM expert
+        // slots than an uncapped 1M request, while RAM tier stays untouched.
         let machine = dev_machine(dev_free_vram(), NVME_SLOW_BPS);
         let open = dev_workload();
         let mut capped = open;
@@ -3169,15 +3177,12 @@ mod tests {
             size_run(&machine, &open, None).expect("floor passes");
         let (capped_plan, capped_vram, capped_ram) =
             size_run(&machine, &capped, None).expect("floor passes");
-        assert!(
-            open_plan.max_context_tokens > DEFAULT_CONTEXT_TOKENS,
-            "dev-box leftover should exceed 65k, got {}",
-            open_plan.max_context_tokens
-        );
         assert_eq!(capped_plan.max_context_tokens, DEFAULT_CONTEXT_TOKENS);
-        assert_eq!(capped_vram, open_vram);
+        assert!(
+            capped_vram >= open_vram,
+            "smaller context should reserve <= VRAM for KV: {capped_vram} vs {open_vram}"
+        );
         assert_eq!(capped_ram, open_ram);
-        assert_eq!(capped_plan.vram_expert_slots, open_plan.vram_expert_slots);
         assert_eq!(capped_plan.ram_expert_slots, open_plan.ram_expert_slots);
         assert_eq!(capped_plan.trunk, open_plan.trunk);
     }
@@ -3467,8 +3472,8 @@ mod tests {
                 rms_eps: 1e-6,
                 n_experts: 8, // small for the test
                 top_k: 2,
-                n_ff_expert: 16,
-                n_ff_shared: 16,
+                n_ff_expert: 64,
+                n_ff_shared: 64,
                 ssm_conv_kernel: 4,
                 ssm_state: 128,
                 ssm_groups: 16,
@@ -3705,6 +3710,9 @@ mod tests {
                 load_block: &mut load_arc,
                 ple_rows: &ple_rows,
                 experts: &experts,
+                mtp: None,
+                verify_scratch: None,
+                spec_k: 0,
             };
             let logits_a = dec_a
                 .decode(&mut state_a, token)
@@ -3725,6 +3733,9 @@ mod tests {
                 load_block: &mut load_owned,
                 ple_rows: &ple_rows,
                 experts: &experts,
+                mtp: None,
+                verify_scratch: None,
+                spec_k: 0,
             };
             let logits_b = dec_b
                 .decode(&mut state_b, token)

@@ -222,16 +222,26 @@ impl VerifyScratch {
         })
     }
 
-    fn ensure_kv_scratch(&mut self, nt: usize, n_kv: usize, idx_dim: usize) -> Result<()> {
+    fn ensure_kv_scratch(
+        &mut self,
+        nt: usize,
+        n_kv: usize,
+        idx_dim: usize,
+        min_kpool: usize,
+        reclaim: &mut dyn FnMut(usize) -> usize,
+    ) -> Result<()> {
         let need_sel = nt * n_kv;
         if need_sel > self.d_sel.len() {
             let cap = need_sel.next_power_of_two();
-            self.d_sel = DeviceBuf::new(cap).map_err(cuda_err)?;
+            self.d_sel = DeviceBuf::empty();
+            self.d_sel = DeviceBuf::new_with_reclaim(cap, reclaim).map_err(cuda_err)?;
         }
-        let need_kp = n_kv * idx_dim;
+        let n_pool = (n_kv / min_kpool.max(1)) + 1;
+        let need_kp = (n_pool * idx_dim).max(1);
         if need_kp > self.d_kpool.len() {
             let cap = need_kp.next_power_of_two();
-            self.d_kpool = DeviceBuf::new(cap).map_err(cuda_err)?;
+            self.d_kpool = DeviceBuf::empty();
+            self.d_kpool = DeviceBuf::new_with_reclaim(cap, reclaim).map_err(cuda_err)?;
         }
         Ok(())
     }
@@ -416,7 +426,20 @@ where
 
     let gdn_ptrs = gpu.sync_gdn_dev(&state.gdn, state.position)?;
     let kv_rings = gpu.kv.borrow().snapshot_rings().unwrap_or_default();
-    scratch.ensure_kv_scratch(nt, t0 + nt, idx_dim)?;
+    let min_kpool = cfg
+        .compress_ratios
+        .iter()
+        .copied()
+        .filter(|&r| r > 0)
+        .min()
+        .unwrap_or(1) as usize;
+    scratch.ensure_kv_scratch(
+        nt,
+        t0 + nt,
+        idx_dim,
+        min_kpool,
+        &mut |bytes| experts.release_vram_bytes(bytes),
+    )?;
     let ws = scratch.ws();
 
     // 1. Build initial residual [dim, hc, nt] from token embeddings.

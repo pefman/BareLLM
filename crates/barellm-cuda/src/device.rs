@@ -124,15 +124,47 @@ pub struct DeviceBuf<T> {
 }
 
 impl<T> DeviceBuf<T> {
+    /// An empty (null) device buffer that owns no VRAM.
+    pub fn empty() -> DeviceBuf<T> {
+        DeviceBuf { ptr: 0, len: 0, _marker: PhantomData }
+    }
+
     /// Allocate `len` elements of `T` on the device.
     pub fn new(len: usize) -> Result<DeviceBuf<T>, CudaError> {
         let bytes = len * std::mem::size_of::<T>();
         let mut p: CUdeviceptr = 0;
-        // No sticky-error clearing here: an unrelated earlier CUDA error
-        // must stay visible. OOM recovery clears it selectively via
-        // [`clear_cuda_oom`].
-        check(unsafe { cudaMalloc(&mut p, bytes) }, "cudaMalloc")?;
-        Ok(DeviceBuf { ptr: p, len, _marker: PhantomData })
+        match check(unsafe { cudaMalloc(&mut p, bytes) }, "cudaMalloc") {
+            Ok(()) => Ok(DeviceBuf { ptr: p, len, _marker: PhantomData }),
+            Err(e) => {
+                // cudaMalloc OOM (code 2) sets the per-thread sticky error.
+                // Clear ONLY code 2 here so unwinding Drops can cudaFree and
+                // the next request does not trip on a stale OOM in its first
+                // kernel launch; non-OOM errors stay untouched.
+                let _ = clear_cuda_oom(&e);
+                Err(e)
+            }
+        }
+    }
+
+    /// Allocate `len` elements of `T`, reclaiming provider-held VRAM on OOM
+    /// and retrying while each reclaim round frees bytes.
+    pub(crate) fn new_with_reclaim(
+        len: usize,
+        reclaim: &mut dyn FnMut(usize) -> usize,
+    ) -> Result<DeviceBuf<T>, CudaError> {
+        let bytes = len.saturating_mul(std::mem::size_of::<T>()).max(1);
+        loop {
+            match Self::new(len) {
+                Ok(buf) => return Ok(buf),
+                Err(e) if e.code == CUDA_ERROR_OUT_OF_MEMORY => {
+                    let freed = reclaim(bytes);
+                    if freed == 0 {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Raw device pointer.
