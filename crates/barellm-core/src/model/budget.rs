@@ -722,6 +722,32 @@ pub fn prefill_scratch_vram_bytes(cfg: &ModelConfig, prefill_chunk: usize) -> u6
     f32_elems.saturating_mul(4).saturating_add(bf16_bytes)
 }
 
+/// Device VRAM bytes for the optional Qwen4 MTP (nextn blk.40) drafter when
+/// resident on GPU: non-expert BF16 QSA + HC + shared + eh_proj + nextn head
+/// weights, plus 256 routed experts quantized to NVFP4, plus 1-layer initial KV.
+pub fn mtp_vram_bytes(cfg: &ModelConfig) -> u64 {
+    let dim = cfg.n_embd as u64;
+    let hc = cfg.hc_count as u64;
+    let hc_dim = dim.saturating_mul(hc);
+    let lr = cfg.hc_lowrank as u64;
+    let common = ((hc_dim * lr * 2 + (lr + hc) * hc_dim * 2)
+        + (cfg.n_experts as u64) * dim
+        + (cfg.n_ff_shared as u64) * dim * 3
+        + dim)
+        * 2;
+    let qsa = ((cfg.n_head as u64 * 2 * cfg.key_length as u64) * dim
+        + 2 * (cfg.n_head_kv as u64 * cfg.key_length as u64) * dim
+        + dim * (cfg.n_head as u64 * cfg.key_length as u64)
+        + (cfg.indexer_heads as u64 * cfg.indexer_key_dim as u64) * dim
+        + (cfg.indexer_key_dim as u64) * dim)
+        * 2;
+    let nextn_extra = (dim * 2 * dim + hc_dim * lr * 2) * 2 + (dim + hc_dim * 2) * 4;
+    let exp_blocks = ((cfg.n_ff_expert as u64) * dim) / 64;
+    let exp_nvfp4 = (cfg.n_experts as u64) * exp_blocks * 36 * 3;
+    let kv_init = (KV_INITIAL_CELLS as u64) * (cfg.n_head_kv as u64) * (cfg.key_length as u64) * 2 * 4;
+    common + qsa + nextn_extra + exp_nvfp4 + kv_init
+}
+
 /// Total persistent/working GPU runtime VRAM outside trunk, KV, and experts.
 pub fn gpu_runtime_vram_bytes(
     cfg: &ModelConfig,
@@ -1407,6 +1433,19 @@ Buffers:          100000 kB\n";
     /// before the move on exactly (this cfg, this stub) — task-2 report, TDD
     /// evidence; never hand-written. The weights.rs delegation test and its
     /// hand-computation pin close the loop from the other side.
+    #[test]
+    fn runtime_and_mtp_vram_bytes_are_nonzero_and_derived() {
+        let cfg = qwen_cfg();
+        let ple = ple_vram_bytes(&cfg, 1, 4);
+        let gdn = gdn_state_vram_bytes(&cfg);
+        let pref = prefill_scratch_vram_bytes(&cfg, PREFILL_CHUNK);
+        assert!(ple > 60 * 1024 * 1024 && ple < 80 * 1024 * 1024, "ple={ple}");
+        assert!(gdn > 60 * 1024 * 1024 && gdn < 70 * 1024 * 1024, "gdn={gdn}");
+        assert!(pref > 60 * 1024 * 1024 && pref < 100 * 1024 * 1024, "pref={pref}");
+        let mtp = mtp_vram_bytes(&cfg);
+        assert!(mtp > 500 * 1024 * 1024 && mtp < 650 * 1024 * 1024, "mtp={mtp}");
+    }
+
     #[test]
     fn resident_vram_bytes_matches_weights_arithmetic() {
         let cfg = qwen_cfg();

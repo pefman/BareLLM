@@ -648,6 +648,17 @@ impl BarellmLoadedModel {
         self.load_block_inner(bid, false)
     }
 
+    /// True when the container carries the Qwen4 nextn/MTP layer (`blk.<trunk_layers>.nextn.eh_proj.weight`).
+    pub fn has_mtp_block(&self) -> bool {
+        let key = format!("blk.{}.nextn.eh_proj.weight", self.config.trunk_layers);
+        self.reader.borrow().tensors.contains_key(&key)
+    }
+
+    /// Load the MTP/nextn block (`bid = trunk_layers`) without routed experts.
+    pub fn load_mtp_block_streaming(&self) -> Result<BlockWeights> {
+        self.load_block_inner(self.config.trunk_layers, false)
+    }
+
     /// Read + dequantize ONE routed expert (gate/up/down) from the fused
     /// NVFP4 tensors `blk.{bid}.ffn_{proj}_exps.weight` (task 1.3
     /// route-then-fetch: the CPU decoder calls this only for the ids the
@@ -730,11 +741,17 @@ impl BarellmLoadedModel {
 
     fn load_block_inner(&self, bid: usize, include_experts: bool) -> Result<BlockWeights> {
         // Capture config values without holding a borrow on self.
-        let is_linear = self.config.layer_is_linear(bid);
-        let is_full_attn = self.config.layer_is_full_attention(bid);
-        let is_ple = self.ple.ple_layers.contains(&bid);
-        let conv_kernel = self.ple.conv_kernel;
         let is_mtp = bid >= self.config.trunk_layers;
+        let is_linear = !is_mtp && self.config.layer_is_linear(bid);
+        let is_full_attn = self.config.layer_is_full_attention(bid)
+            || (is_mtp
+                && self
+                    .reader
+                    .borrow()
+                    .tensors
+                    .contains_key(&format!("blk.{bid}.attn_q.weight")));
+        let is_ple = !is_mtp && self.ple.ple_layers.contains(&bid);
+        let conv_kernel = self.ple.conv_kernel;
 
         // Descriptor table (task 1.8 F5/A5/X3): one `plans` borrow for the
         // whole load; every tensor is array-indexed by slot — no `format!`,
