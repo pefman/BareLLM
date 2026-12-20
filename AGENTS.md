@@ -142,6 +142,7 @@ in `barellm-container`; GGUF legacy reader in `barellm-gguf`. Full map: README
   test actually exercises the claimed behavior.
 - Reserve only the initial working KV/scratch slice (`KV_INITIAL_CELLS`, capped by `remaining_vram / KV_VRAM_BUDGET_DIVISOR`) at startup; reserving full 64k KV up front costs ~1,900 VRAM expert slots (~25% decode speed). Let KV, MTP KV, prefill, and verify scratch grow on demand by reclaiming expert tail slabs via `DeviceBuf::new_with_reclaim` / `release_vram_bytes`.
 - NVFP4 experts in unit tests must have `n_ff >= 64` (one NVFP4 block); smaller experts cause out-of-bounds reads into neighboring experts and flaky parity tests.
+- Stage B (CPU missed-expert NVFP4 matvec) was benchmarked and rejected: on RTX 5080 with page-locked zero-memcpy `RamExpertTier` PCIe DMA and 92–95% VRAM hit rate, uploading a 1.69 MiB NVFP4 expert over PCIe (~60–90 us) beats 8-thread AVX2+FMA CPU compute + D2H/H2D sync (66.2 vs 67.9 tok/s no-spec, 68.2 vs 68.4 tok/s spec). Focus next on GPU router + whole-token CUDA graph (Stage C) and FP8 trunk/lm_head (Stage D).
 
 ## Machine notes (dev box)
 
