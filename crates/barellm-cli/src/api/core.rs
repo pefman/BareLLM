@@ -678,8 +678,6 @@ pub(crate) trait Decoder {
     fn spec_k(&self) -> usize {
         0
     }
-    /// Reset speculative drafter KV state at the start of a new generation.
-    fn spec_reset(&mut self) {}
     /// True when the target's post-trunk residual is currently on GPU.
     fn spec_has_residual(&self) -> bool {
         false
@@ -945,7 +943,17 @@ impl<'a> Decoder for GpuDecoder<'a> {
         tokens: &[u32],
         on_progress: &mut dyn FnMut(usize, usize),
     ) -> std::result::Result<Vec<f32>, String> {
-        barellm_cuda::prefill_tokens_gpu(
+        let mut mtp_guard = self.mtp.map(|m| m.borrow_mut());
+        let mtp_ref = match mtp_guard.as_mut() {
+            Some(g) => {
+                if let Some(m) = g.as_mut() {
+                    m.reset();
+                }
+                g.as_mut()
+            }
+            None => None,
+        };
+        barellm_cuda::prefill_tokens_gpu_with_mtp(
             self.gpu,
             self.config,
             self.ple,
@@ -955,6 +963,7 @@ impl<'a> Decoder for GpuDecoder<'a> {
             state,
             tokens,
             &mut *self.experts.borrow_mut(),
+            mtp_ref,
             on_progress,
         )
         .map_err(|e| e.to_string())
@@ -970,13 +979,6 @@ impl<'a> Decoder for GpuDecoder<'a> {
         }
     }
 
-    fn spec_reset(&mut self) {
-        if let Some(mtp_cell) = self.mtp {
-            if let Some(mtp) = mtp_cell.borrow_mut().as_mut() {
-                mtp.reset();
-            }
-        }
-    }
 
     fn spec_has_residual(&self) -> bool {
         self.gpu.last_residual_ptr().is_some()
@@ -1175,7 +1177,6 @@ pub(crate) fn run_decode_with_prefix<D: Decoder>(
     let use_spec = temp == 0.0 && decoder.spec_k() > 0 && max_tokens > 1;
     let mut spec_stats = barellm_core::model::mtp::SpecStats::default();
     if use_spec {
-        decoder.spec_reset();
         let mut next = sample_next(&last_logits, 0.0, &mut rng);
         let mut push_tok = |tok: u32,
                             raw: &mut String,
@@ -1218,7 +1219,7 @@ pub(crate) fn run_decode_with_prefix<D: Decoder>(
                     .map_err(|e| format!("decode failed: {e}"))?;
                 fed_tokens.push(next);
                 next = sample_next(&last_logits, 0.0, &mut rng);
-                keep_going = push_tok(next, &mut raw, &mut emitted, &mut tokens_generated, &mut hit_stop);
+                let _ = push_tok(next, &mut raw, &mut emitted, &mut tokens_generated, &mut hit_stop);
                 decode_meter.redraw(tokens_generated);
                 break;
             }

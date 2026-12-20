@@ -93,5 +93,5 @@ mod tests {
 }
 
 pub use mtp_gpu::{MtpGpu, mtp_expert_mat_nvfp4_bytes, quantize_experts_to_nvfp4_slab};
-pub use prefill::prefill_tokens_gpu;
+pub use prefill::{prefill_tokens_gpu, prefill_tokens_gpu_with_mtp};
 pub use verify::{commit_verify_gpu, verify_tokens_gpu, VerifyOutput, VerifyRollback, VerifyScratch, MAX_VERIFY_TOKENS};

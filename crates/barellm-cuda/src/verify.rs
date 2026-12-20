@@ -1071,6 +1071,7 @@ where
             .d2h_sync_ptr(scratch.d_router.as_ptr(), cfg.n_experts * nt * 4, &mut router_host)
             .map_err(cuda_err)?;
 
+        let mut tok_routes: Vec<(Vec<usize>, Vec<f32>)> = Vec::with_capacity(nt);
         let mut groups: BTreeMap<usize, (Vec<i32>, Vec<f32>)> = BTreeMap::new();
         let mut r_col = vec![0.0f32; cfg.n_experts];
         for j in 0..nt {
@@ -1078,63 +1079,151 @@ where
                 r_col[e] = router_host[e * nt + j];
             }
             let (ids, weights) = router_topk(&r_col, cfg.top_k, None, 1.0);
-            for (eid, w) in ids.into_iter().zip(weights.into_iter()) {
+            for (&eid, &w) in ids.iter().zip(weights.iter()) {
                 let entry = groups.entry(eid).or_insert_with(|| (Vec::new(), Vec::new()));
                 entry.0.push(j as i32);
                 entry.1.push(w);
             }
+            tok_routes.push((ids, weights));
         }
 
-        unsafe {
-            let rc = cudaMemsetAsync(scratch.d_block.as_ptr() as *mut c_void, 0, dim * nt * 4, stream);
-            if rc != CUDA_SUCCESS {
-                return Err(DecodeError::Other(format!("verify cudaMemsetAsync failed: {rc}")));
-            }
-        }
+        let use_moe8 = cfg.top_k == 8
+            && dim <= 2048
+            && dim % 64 == 0
+            && d_ff <= 512
+            && d_ff % 64 == 0
+            && groups.len() <= EXPERT_BATCH_CAP;
 
-        let group_list: Vec<(usize, Vec<i32>, Vec<f32>)> =
-            groups.into_iter().map(|(e, (i, w))| (e, i, w)).collect();
-        for batch in group_list.chunks(EXPERT_BATCH_CAP) {
-            let batch_id_counts: Vec<(usize, usize)> =
-                batch.iter().map(|(e, idxs, _)| (*e, idxs.len())).collect();
-            let ready = experts.moe_prefill_ready(bid, &batch_id_counts)?;
+        if use_moe8 {
+            let batch_ids: Vec<usize> = groups.keys().copied().collect();
+            let ready = experts.moe_ready(bid, &batch_ids)?;
             match ready {
                 MoEReady::Dev(dev_experts) => {
-                    let uniform = batch.iter().all(|(eid, _, _)| {
-                        matches!(
-                            dev_experts.get(*eid).and_then(|e| e.as_ref()),
-                            Some(ExpertDev::Packed { n_ff, n_embd, .. })
-                                if *n_ff == d_ff && *n_embd == dim
-                        )
-                    });
-                    if !uniform {
-                        return Err(DecodeError::Other("verify: non-uniform expert shapes".into()));
-                    }
                     experts.wait_ready_on(stream)?;
-                    prefill_moe_grouped(
-                        pf,
-                        stream,
-                        batch,
-                        &dev_experts,
-                        &scratch.d_gather,
-                        &scratch.d_gate_e,
-                        &scratch.d_up_e,
-                        &scratch.d_down_e,
-                        &scratch.d_tok_idxs,
-                        &scratch.d_groups,
-                        &scratch.d_slot_rows,
-                        &scratch.d_slot_w,
-                        ws.mixed,
-                        scratch.d_block.as_ptr(),
-                        dim,
-                        d_ff,
-                        nt,
-                        cfg.top_k,
-                        bd,
-                    )?;
+                    // Transpose ws.mixed [dim, nt] -> d_gather [nt, dim] (contiguous per token).
+                    {
+                        let mut asrc = ws.mixed;
+                        let mut adst = scratch.d_gather.as_ptr();
+                        let mut ar = dim as i32;
+                        let mut ac = nt as i32;
+                        let args: [*mut c_void; 4] = [
+                            &mut asrc as *mut CUdeviceptr as *mut _,
+                            &mut adst as *mut CUdeviceptr as *mut _,
+                            &mut ar as *mut i32 as *mut _,
+                            &mut ac as *mut i32 as *mut _,
+                        ];
+                        let total = (dim * nt) as u32;
+                        pf.transpose_rows_cols
+                            .launch(((total + bd - 1) / bd, 1, 1), (bd, 1, 1), &args, stream)
+                            .map_err(cuda_err)?;
+                    }
+                    // Fused register-dequant NVFP4 MoE per token: zero H2D copies,
+                    // zero activation quantization, bit-exact with single-token decode,
+                    // and shared experts stay L2-hot across tokens.
+                    for j in 0..nt {
+                        let (ref ids, ref weights) = tok_routes[j];
+                        let mut params = crate::moe8_fused::Moe8Params {
+                            gate: [0; 8],
+                            up: [0; 8],
+                            down: [0; 8],
+                            w: [0.0; 8],
+                        };
+                        for s in 0..8 {
+                            let eid = ids[s];
+                            let Some(ExpertDev::Packed { gate, up, down, n_ff, n_embd }) =
+                                dev_experts.get(eid).and_then(|e| e.as_ref())
+                            else {
+                                return Err(DecodeError::Other(format!(
+                                    "verify moe8: expert {eid} not packed"
+                                )));
+                            };
+                            if *n_ff != d_ff || *n_embd != dim {
+                                return Err(DecodeError::Other("verify moe8: shape mismatch".into()));
+                            }
+                            params.gate[s] = *gate as u64;
+                            params.up[s] = *up as u64;
+                            params.down[s] = *down as u64;
+                            params.w[s] = weights[s];
+                        }
+                        let x_t = scratch.d_gather.as_ptr() + j * dim * 4;
+                        let out_t = scratch.d_down_e.as_ptr() + j * dim * 4;
+                        gpu.moe
+                            .moe8_fused
+                            .launch(params, x_t, out_t, dim, d_ff, &gpu.exec)
+                            .map_err(cuda_err)?;
+                    }
+                    // Transpose d_down_e [nt, dim] -> d_block [dim, nt].
+                    {
+                        let mut asrc = scratch.d_down_e.as_ptr();
+                        let mut adst = scratch.d_block.as_ptr();
+                        let mut ar = nt as i32;
+                        let mut ac = dim as i32;
+                        let args: [*mut c_void; 4] = [
+                            &mut asrc as *mut CUdeviceptr as *mut _,
+                            &mut adst as *mut CUdeviceptr as *mut _,
+                            &mut ar as *mut i32 as *mut _,
+                            &mut ac as *mut i32 as *mut _,
+                        ];
+                        let total = (dim * nt) as u32;
+                        pf.transpose_rows_cols
+                            .launch(((total + bd - 1) / bd, 1, 1), (bd, 1, 1), &args, stream)
+                            .map_err(cuda_err)?;
+                    }
                 }
                 MoEReady::Host(_) => {
                     return Err(DecodeError::Other("verify: expected Dev experts".into()));
+                }
+            }
+        } else {
+            unsafe {
+                let rc = cudaMemsetAsync(scratch.d_block.as_ptr() as *mut c_void, 0, dim * nt * 4, stream);
+                if rc != CUDA_SUCCESS {
+                    return Err(DecodeError::Other(format!("verify cudaMemsetAsync failed: {rc}")));
+                }
+            }
+            let group_list: Vec<(usize, Vec<i32>, Vec<f32>)> =
+                groups.into_iter().map(|(e, (i, w))| (e, i, w)).collect();
+            for batch in group_list.chunks(EXPERT_BATCH_CAP) {
+                let batch_ids: Vec<usize> = batch.iter().map(|(e, _, _)| *e).collect();
+                let ready = experts.moe_ready(bid, &batch_ids)?;
+                match ready {
+                    MoEReady::Dev(dev_experts) => {
+                        let uniform = batch.iter().all(|(eid, _, _)| {
+                            matches!(
+                                dev_experts.get(*eid).and_then(|e| e.as_ref()),
+                                Some(ExpertDev::Packed { n_ff, n_embd, .. })
+                                    if *n_ff == d_ff && *n_embd == dim
+                            )
+                        });
+                        if !uniform {
+                            return Err(DecodeError::Other("verify: non-uniform expert shapes".into()));
+                        }
+                        experts.wait_ready_on(stream)?;
+                        prefill_moe_grouped(
+                            pf,
+                            stream,
+                            batch,
+                            &dev_experts,
+                            &scratch.d_gather,
+                            &scratch.d_gate_e,
+                            &scratch.d_up_e,
+                            &scratch.d_down_e,
+                            &scratch.d_tok_idxs,
+                            &scratch.d_groups,
+                            &scratch.d_slot_rows,
+                            &scratch.d_slot_w,
+                            ws.mixed,
+                            scratch.d_block.as_ptr(),
+                            dim,
+                            d_ff,
+                            nt,
+                            cfg.top_k,
+                            bd,
+                        )?;
+                    }
+                    MoEReady::Host(_) => {
+                        return Err(DecodeError::Other("verify: expected Dev experts".into()));
+                    }
                 }
             }
         }

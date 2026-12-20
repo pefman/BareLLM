@@ -865,6 +865,10 @@ impl MtpGpu {
                 }
                 self.qsa_host.n_pool += 1;
             }
+            if !need_logits {
+                self.position += 1;
+                return Ok(());
+            }
             let n_pool = self.qsa_host.n_pool;
             let kpool_slice = &self.qsa_host.kpool[..n_pool * idx_dim];
             let score = if n_pool > 0 {
@@ -894,6 +898,10 @@ impl MtpGpu {
             );
             sel
         } else {
+            if !need_logits {
+                self.position += 1;
+                return Ok(());
+            }
             vec![0.0f32; t + 1]
         };
 

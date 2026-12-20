@@ -303,11 +303,34 @@ pub fn prefill_tokens_gpu<EP, F>(
     cfg: &ModelConfig,
     ple_cfg: &PleConfig,
     top: &TopWeights,
+    load_block: F,
+    ple_rows: &dyn PleRowSource,
+    state: &mut DecodeState,
+    tokens: &[u32],
+    experts: &mut EP,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> Result<Vec<f32>>
+where
+    EP: ExpertProvider,
+    F: FnMut(usize) -> Result<Arc<BlockWeights>>,
+{
+    prefill_tokens_gpu_with_mtp(gpu, cfg, ple_cfg, top, load_block, ple_rows, state, tokens, experts, None, on_progress)
+}
+
+/// Batched prompt prefill on GPU, optionally populating the MTP drafter's
+/// 1-layer KV cache from each prompt token's post-trunk residual.
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_tokens_gpu_with_mtp<EP, F>(
+    gpu: &DecodeGpu,
+    cfg: &ModelConfig,
+    ple_cfg: &PleConfig,
+    top: &TopWeights,
     mut load_block: F,
     ple_rows: &dyn PleRowSource,
     state: &mut DecodeState,
     tokens: &[u32],
     experts: &mut EP,
+    mut mtp: Option<&mut crate::MtpGpu>,
     on_progress: &mut dyn FnMut(usize, usize),
 ) -> Result<Vec<f32>>
 where
@@ -1034,6 +1057,40 @@ where
             gpu_hc_combine_dev(&gpu.hc_mix, d_res.as_ptr(), d_block.as_ptr(), ws.inject, d_res.as_ptr(), d_sig.as_ptr(), dim, hc, nt, &gpu.exec).map_err(cuda_err)?;
         }
 
+        if let Some(ref mut mtp_gpu) = mtp {
+            if tokens.len() > 1 {
+                let d_res_col: DeviceBuf<f32> = DeviceBuf::new(hc_dim).map_err(cuda_err)?;
+                for j in 0..nt {
+                    let global_i = done + j;
+                    if global_i + 1 >= tokens.len() {
+                        break;
+                    }
+                    let mut asrc = d_res.as_ptr();
+                    let mut adst = d_res_col.as_ptr();
+                    let mut ar = hc_dim as i32;
+                    let mut ant = nt as i32;
+                    let mut acol = j as i32;
+                    let args: [*mut c_void; 5] = [
+                        &mut asrc as *mut CUdeviceptr as *mut _,
+                        &mut adst as *mut CUdeviceptr as *mut _,
+                        &mut ar as *mut i32 as *mut _,
+                        &mut ant as *mut i32 as *mut _,
+                        &mut acol as *mut i32 as *mut _,
+                    ];
+                    let gx = ((hc_dim as u32) + bd - 1) / bd;
+                    pf.extract_col.launch((gx, 1, 1), (bd, 1, 1), &args, stream).map_err(cuda_err)?;
+                    mtp_gpu.step_gpu(
+                        gpu,
+                        cfg,
+                        top,
+                        &state.inv_freq,
+                        d_res_col.as_ptr(),
+                        tokens[global_i + 1],
+                        false,
+                    )?;
+                }
+            }
+        }
         state.position += nt;
         gpu.advance_gdn_dev_pos(state.position);
         done += nt;

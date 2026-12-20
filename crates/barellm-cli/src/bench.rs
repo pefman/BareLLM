@@ -317,9 +317,19 @@ fn run_bench(opts: &BenchOpts) -> i32 {
         let mut rng_seed = seed;
         let blocks = &gpu_ctx.blocks;
 
+        let use_spec = gpu_ctx.mtp.borrow().is_some()
+            && gpu_ctx.verify_scratch.borrow().is_some()
+            && gpu_ctx.spec_k > 0
+            && max_tokens > 1;
         let pf_t0 = Instant::now();
         let mut ex = gpu_ctx.experts.borrow_mut();
-        let mut logits = barellm_cuda::prefill_tokens_gpu(
+        let mut mtp_guard = gpu_ctx.mtp.borrow_mut();
+        if use_spec {
+            if let Some(m) = mtp_guard.as_mut() {
+                m.reset();
+            }
+        }
+        let mut logits = barellm_cuda::prefill_tokens_gpu_with_mtp(
             &gpu_ctx.gpu,
             &model.config,
             &model.ple,
@@ -329,9 +339,11 @@ fn run_bench(opts: &BenchOpts) -> i32 {
             &mut state,
             prompt_ids,
             &mut *ex,
+            if use_spec { mtp_guard.as_mut() } else { None },
             &mut |_, _| {},
         )
         .map_err(|e| format!("prefill failed: {e}"))?;
+        drop(mtp_guard);
         drop(ex);
         let prefill_s = pf_t0.elapsed().as_secs_f64();
         let ttft_ms = prefill_s * 1000.0;
@@ -341,15 +353,8 @@ fn run_bench(opts: &BenchOpts) -> i32 {
         let mut out_ids: Vec<u32> = Vec::with_capacity(max_tokens);
         let dec_t0 = Instant::now();
         let mut spec_stats = barellm_core::model::mtp::SpecStats::default();
-        let use_spec = gpu_ctx.mtp.borrow().is_some()
-            && gpu_ctx.verify_scratch.borrow().is_some()
-            && gpu_ctx.spec_k > 0
-            && max_tokens > 1;
         let mut next = crate::api::core::sample_next(&logits, 0.0, &mut rng_seed);
         if use_spec {
-            if let Some(m) = gpu_ctx.mtp.borrow_mut().as_mut() {
-                m.reset();
-            }
             out_ids.push(next);
             while out_ids.len() < max_tokens {
                 let remaining = max_tokens - out_ids.len();
