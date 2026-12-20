@@ -104,15 +104,10 @@ pub(crate) fn build_workload_for_context(
             model.ple.conv_kernel,
             PREFILL_CHUNK,
             top.vocab_size,
-            context_limit as usize,
         )
         .saturating_add(
             if std::env::var_os("BARELLM_NO_SPEC").is_none() && model.has_mtp_block() {
-                barellm_core::model::budget::mtp_vram_bytes(
-                    cfg,
-                    top.vocab_size,
-                    context_limit as usize,
-                )
+                barellm_core::model::budget::mtp_vram_bytes(cfg, top.vocab_size)
             } else {
                 0
             },
@@ -361,8 +356,8 @@ mod tests {
         // GENERATED pins (floor((14 GiB − 48,537,600 device-KV hold-back)
         // / bytes-per-slot), uncapped at this geometry): the NVFP4 cache
         // fits ~7.1× more slots on the same VRAM.
-        assert_eq!(plan_f32.vram_expert_slots, 597);
-        assert_eq!(plan_nvfp4.vram_expert_slots, 4247);
+        assert_eq!(plan_f32.vram_expert_slots, 1190);
+        assert_eq!(plan_nvfp4.vram_expert_slots, 8467);
         assert!(
             plan_nvfp4.vram_expert_slots > plan_f32.vram_expert_slots * 6,
             "expected ~7× growth: {} vs {}",

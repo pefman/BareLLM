@@ -404,8 +404,9 @@ pub fn device_kv_vram_reserve(
     context_limit: usize,
     remaining_vram: usize,
 ) -> usize {
-    let want = bytes_per_context_token.saturating_mul(context_limit);
-    want.min(remaining_vram / 2)
+    let working_tokens = context_limit.min(KV_INITIAL_CELLS);
+    let want = bytes_per_context_token.saturating_mul(working_tokens);
+    want.min(remaining_vram / KV_VRAM_BUDGET_DIVISOR)
 }
 
 /// Build the plan. Same function for every card; only `input` changes.
@@ -476,15 +477,10 @@ pub fn plan(input: &PlanInput<'_>) -> Result<MemoryPlan, BudgetError> {
 
     let expert_ram_bytes = ram_expert_slots.saturating_mul(tier_bytes);
     let context_bytes = ram.saturating_sub(expert_ram_bytes);
-    let ram_context_tokens = if w.bytes_per_context_token == 0 {
+    let max_context_tokens = if w.bytes_per_context_token == 0 {
         w.context_limit
     } else {
         (context_bytes / w.bytes_per_context_token).min(w.context_limit)
-    };
-    let max_context_tokens = if input.consumer == Consumer::Gpu && w.bytes_per_context_token > 0 {
-        ram_context_tokens.min(kv_vram / w.bytes_per_context_token)
-    } else {
-        ram_context_tokens
     };
 
     Ok(MemoryPlan {
@@ -752,7 +748,7 @@ pub fn prefill_scratch_vram_bytes(
 /// Device VRAM bytes for the optional Qwen4 MTP (nextn blk.40) drafter when
 /// resident on GPU: non-expert BF16 QSA + HC + shared + eh_proj + nextn head
 /// weights, plus 256 routed experts quantized to NVFP4, plus 1-layer initial KV.
-pub fn mtp_vram_bytes(cfg: &ModelConfig, vocab_size: usize, max_context: usize) -> u64 {
+pub fn mtp_vram_bytes(cfg: &ModelConfig, vocab_size: usize) -> u64 {
     let dim = cfg.n_embd as u64;
     let hc = cfg.hc_count as u64;
     let hc_dim = dim.saturating_mul(hc);
@@ -771,7 +767,7 @@ pub fn mtp_vram_bytes(cfg: &ModelConfig, vocab_size: usize, max_context: usize) 
     let nextn_extra = (dim * 2 * dim + hc_dim * lr * 2) * 2 + (dim + hc_dim * 2) * 4;
     let exp_blocks = ((cfg.n_ff_expert as u64) * dim) / 64;
     let exp_nvfp4 = (cfg.n_experts as u64) * exp_blocks * 36 * 3;
-    let kv_full = (max_context as u64)
+    let kv_init = (KV_INITIAL_CELLS as u64)
         .saturating_mul(cfg.n_head_kv as u64)
         .saturating_mul(cfg.key_length as u64)
         .saturating_mul(2)
@@ -789,9 +785,9 @@ pub fn mtp_vram_bytes(cfg: &ModelConfig, vocab_size: usize, max_context: usize) 
         .saturating_mul(4);
     let verify_scratch = gdn_snap
         .saturating_add(gdn_saved)
-        .saturating_add(prefill_scratch_vram_bytes(cfg, 8, max_context))
+        .saturating_add(prefill_scratch_vram_bytes(cfg, 8, KV_INITIAL_CELLS))
         .saturating_add(logits_bytes);
-    common + qsa + nextn_extra + exp_nvfp4 + kv_full + verify_scratch
+    common + qsa + nextn_extra + exp_nvfp4 + kv_init + verify_scratch
 }
 
 /// Total persistent/working GPU runtime VRAM outside trunk, KV, and experts.
@@ -801,11 +797,10 @@ pub fn gpu_runtime_vram_bytes(
     ple_conv_kernel: usize,
     prefill_chunk: usize,
     vocab_size: usize,
-    max_context: usize,
 ) -> u64 {
     ple_vram_bytes(cfg, ple_layers, ple_conv_kernel)
         .saturating_add(gdn_state_vram_bytes(cfg))
-        .saturating_add(prefill_scratch_vram_bytes(cfg, prefill_chunk, max_context))
+        .saturating_add(prefill_scratch_vram_bytes(cfg, prefill_chunk, KV_INITIAL_CELLS))
         .saturating_add((vocab_size as u64).saturating_mul(4))
 }
 
@@ -1184,12 +1179,12 @@ mod tests {
         w.bytes_per_context_token = 1;
         let p = run_gpu(&m, &w, 700, None);
         assert_eq!(p.trunk, Placement::Vram, "{p}");
-        assert_eq!(p.vram_expert_slots, 5, "{p}");
+        assert_eq!(p.vram_expert_slots, 7, "{p}");
         assert_eq!(p.ram_after_weights, 7_000 - 787, "{p}");
         // Slow disk tier: max 621, working set 2, half 310 → 310 slots;
         // context = (6213 − 310 × 10) / 1.
         assert_eq!(p.ram_expert_slots, 310, "{p}");
-        assert_eq!(p.max_context_tokens, 50, "{p}");
+        assert_eq!(p.max_context_tokens, 3_113, "{p}");
     }
 
     #[test]
@@ -1209,7 +1204,7 @@ mod tests {
         let in_ram = run_gpu(&m, &w, 700, None);
         assert_eq!(in_ram.trunk, Placement::Ram, "{in_ram}");
         assert_eq!(in_ram.ram_after_weights, 7_000 - 787, "{in_ram}");
-        assert_eq!(in_ram.vram_expert_slots, 15, "{in_ram}");
+        assert_eq!(in_ram.vram_expert_slots, 22, "{in_ram}");
 
         // Sub-case 2: usable ram 800 − 100 = 700 < 787 → Stream. Only the
         // eager top is charged: padded(200) = 225.
@@ -1251,40 +1246,36 @@ mod tests {
 
     #[test]
     fn gpu_plan_reserves_device_kv_in_vram() {
-        // Full planned context is reserved up to remaining_vram / 2:
-        // 47,400 B/tok × 65,536 ≈ 2.89 GiB ≤ 4 GiB (half of 8 GiB) → want binds.
+        // Startup slice is KV_INITIAL_CELLS tokens, capped by remaining_vram / KV_VRAM_BUDGET_DIVISOR.
+        // 47,400 B/tok × 1024 ≈ 46.3 MiB ≤ 2 GiB (1/4 of 8 GiB) → want binds.
         assert_eq!(
             device_kv_vram_reserve(47_400, 65_536, 8 << 30),
-            47_400 * 65_536
+            47_400 * KV_INITIAL_CELLS
         );
         // A short context limit shrinks the reserve proportionally.
         assert_eq!(device_kv_vram_reserve(47_400, 100, 8 << 30), 47_400 * 100);
-        // The half-VRAM cap binds when the full context would exceed half of
-        // remaining VRAM, keeping room for expert cache.
+        // The quarter-VRAM cap binds on tight remaining VRAM.
         assert_eq!(
             device_kv_vram_reserve(47_400, 1_048_576, 64 << 20),
-            (64 << 20) / 2
+            (64 << 20) / KV_VRAM_BUDGET_DIVISOR
         );
         // A 1-byte remainder reserves nothing.
         assert_eq!(device_kv_vram_reserve(100, KV_INITIAL_CELLS, 1), 0);
 
-        // plan(): GPU reserves full context KV (clamping max_context_tokens if
-        // VRAM binds); CPU does not charge KV to VRAM.
+        // plan(): GPU reserves only the startup KV slice (larger contexts grow
+        // on demand by reclaiming expert slots) and does not clamp max_context_tokens
+        // to the startup slice; CPU does not charge KV to VRAM.
         let m = machine(16 << 30, 500_000, 64 << 30, 48 << 30, NVME_SLOW_BPS);
         let mut w = workload();
         w.expert_bytes = 10;
         w.expert_count = 100_000;
-        w.context_limit = 10_000; // want = 10 * 10_000 = 100_000 <= 250_000
-        let reserve_bytes = 10 * 10_000u64;
+        w.context_limit = 10_000;
+        let reserve_bytes = 10 * KV_INITIAL_CELLS as u64;
         let cpu = run(&m, &w, 0, None);
         let gpu = run_gpu(&m, &w, 0, None);
         assert_eq!(cpu.vram_expert_slots, 500_000 / 10);
         assert_eq!(gpu.vram_expert_slots, (500_000 - reserve_bytes) / 10);
         assert_eq!(gpu.max_context_tokens, 10_000);
-        // When context_limit exceeds half-VRAM, GPU clamps max_context_tokens dynamically.
-        w.context_limit = 1_000_000;
-        let clamped = run_gpu(&m, &w, 0, None);
-        assert_eq!(clamped.max_context_tokens, 250_000 / 10);
     }
 
     #[test]
@@ -1475,12 +1466,12 @@ Buffers:          100000 kB\n";
         let cfg = qwen_cfg();
         let ple = ple_vram_bytes(&cfg, 1, 4);
         let gdn = gdn_state_vram_bytes(&cfg);
-        let pref = prefill_scratch_vram_bytes(&cfg, PREFILL_CHUNK, 65_536);
+        let pref = prefill_scratch_vram_bytes(&cfg, PREFILL_CHUNK, KV_INITIAL_CELLS);
         assert!(ple > 60 * 1024 * 1024 && ple < 80 * 1024 * 1024, "ple={ple}");
         assert!(gdn > 60 * 1024 * 1024 && gdn < 70 * 1024 * 1024, "gdn={gdn}");
-        assert!(pref > 100 * 1024 * 1024 && pref < 140 * 1024 * 1024, "pref={pref}");
-        let mtp = mtp_vram_bytes(&cfg, 248_320, 65_536);
-        assert!(mtp > 750 * 1024 * 1024 && mtp < 950 * 1024 * 1024, "mtp={mtp}");
+        assert!(pref > 60 * 1024 * 1024 && pref < 100 * 1024 * 1024, "pref={pref}");
+        let mtp = mtp_vram_bytes(&cfg, 248_320);
+        assert!(mtp > 500 * 1024 * 1024 && mtp < 750 * 1024 * 1024, "mtp={mtp}");
     }
 
     #[test]

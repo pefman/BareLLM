@@ -140,6 +140,8 @@ in `barellm-container`; GGUF legacy reader in `barellm-gguf`. Full map: README
 - Review the FULL diff line by line before merging; every benchmark regression
   is explained and fixed or explicitly accepted by the user; verify each new
   test actually exercises the claimed behavior.
+- Reserve only the initial working KV/scratch slice (`KV_INITIAL_CELLS`, capped by `remaining_vram / KV_VRAM_BUDGET_DIVISOR`) at startup; reserving full 64k KV up front costs ~1,900 VRAM expert slots (~25% decode speed). Let KV, MTP KV, prefill, and verify scratch grow on demand by reclaiming expert tail slabs via `DeviceBuf::new_with_reclaim` / `release_vram_bytes`.
+- NVFP4 experts in unit tests must have `n_ff >= 64` (one NVFP4 block); smaller experts cause out-of-bounds reads into neighboring experts and flaky parity tests.
 
 ## Machine notes (dev box)
 

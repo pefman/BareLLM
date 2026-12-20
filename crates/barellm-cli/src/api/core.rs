@@ -3165,10 +3165,10 @@ mod tests {
     }
 
     #[test]
-    fn context_window_reserves_worst_case_kv_in_vram() {
-        // Reserving worst-case KV for the planned context means a 65,536
-        // window fits in VRAM by construction and leaves more VRAM expert
-        // slots than an uncapped 1M request, while RAM tier stays untouched.
+    fn context_window_reserves_startup_kv_slice_only() {
+        // Only the startup KV slice is reserved up front; larger contexts grow
+        // on demand by reclaiming expert slots, so 65,536 and 1M leave the
+        // same VRAM expert slots and RAM tier at startup.
         let machine = dev_machine(dev_free_vram(), NVME_SLOW_BPS);
         let open = dev_workload();
         let mut capped = open;
@@ -3177,12 +3177,15 @@ mod tests {
             size_run(&machine, &open, None).expect("floor passes");
         let (capped_plan, capped_vram, capped_ram) =
             size_run(&machine, &capped, None).expect("floor passes");
-        assert_eq!(capped_plan.max_context_tokens, DEFAULT_CONTEXT_TOKENS);
         assert!(
-            capped_vram >= open_vram,
-            "smaller context should reserve <= VRAM for KV: {capped_vram} vs {open_vram}"
+            open_plan.max_context_tokens > DEFAULT_CONTEXT_TOKENS,
+            "dev-box leftover should exceed 65k, got {}",
+            open_plan.max_context_tokens
         );
+        assert_eq!(capped_plan.max_context_tokens, DEFAULT_CONTEXT_TOKENS);
+        assert_eq!(capped_vram, open_vram);
         assert_eq!(capped_ram, open_ram);
+        assert_eq!(capped_plan.vram_expert_slots, open_plan.vram_expert_slots);
         assert_eq!(capped_plan.ram_expert_slots, open_plan.ram_expert_slots);
         assert_eq!(capped_plan.trunk, open_plan.trunk);
     }
