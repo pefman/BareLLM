@@ -87,11 +87,50 @@ pub fn bind_held(
 /// Serve parked and future connections, one at a time, on this thread.
 pub fn serve_held(incoming: mpsc::Receiver<TcpStream>, engine: Arc<Engine>) -> std::io::Result<()> {
     while let Ok(conn) = incoming.recv() {
-        if let Err(e) = handle_connection(conn, &engine) {
-            crate::status_log::status(&format!("barellm serve: connection error: {e}"));
+        // Last line of defense: a panic while serving one request must not
+        // take the server down. The request's connection is dropped and the
+        // panic is logged; the next connection is served normally.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle_connection(conn, &engine)
+        }));
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => log_connection_error(&e),
+            Err(panic) => {
+                let msg = panic
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                crate::status_log::status(&format!(
+                    "barellm serve: request handler panicked ({msg}); connection dropped, server continues"
+                ));
+            }
         }
     }
     Ok(())
+}
+
+/// A client that hangs up early (broken pipe / reset) is routine, so it is
+/// only logged with BARELLM_DEBUG; anything else is logged.
+fn log_connection_error(e: &std::io::Error) {
+    use std::io::ErrorKind;
+    let routine = matches!(
+        e.kind(),
+        ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+    );
+    if !routine || std::env::var_os("BARELLM_DEBUG").is_some() {
+        crate::status_log::status(&format!("barellm serve: connection error: {e}"));
+    }
+}
+
+/// Read one header line as bytes and decode it lossily. A non-UTF-8 byte
+/// (a TLS hello or a port probe) must not abort the read with an error.
+fn read_line_lossy<R: BufRead>(reader: &mut R, line: &mut String) -> std::io::Result<usize> {
+    let mut buf = Vec::new();
+    let n = reader.read_until(b'\n', &mut buf)?;
+    line.push_str(&String::from_utf8_lossy(&buf));
+    Ok(n)
 }
 
 /// Read one HTTP request (request line + headers + body) from `stream`,
@@ -104,8 +143,12 @@ fn handle_connection(
 
     // Request line: METHOD PATH HTTP/1.1
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
+    if read_line_lossy(&mut reader, &mut request_line)? == 0 {
         return Ok(()); // peer closed cleanly
+    }
+    if !request_line.is_ascii() || !request_line.contains("HTTP/") {
+        // Not HTTP (TLS hello, probe): answer 400 and move on quietly.
+        return write_error(&mut stream, 400, &error_body("not an HTTP/1.x request"));
     }
     let mut parts = request_line.trim().split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
@@ -116,7 +159,7 @@ fn handle_connection(
     let mut content_length = 0usize;
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
+        let n = read_line_lossy(&mut reader, &mut line)?;
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }

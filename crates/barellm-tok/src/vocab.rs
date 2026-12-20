@@ -693,6 +693,13 @@ impl Vocab {
     /// glyphs (e.g. a literal U+0020 inside a piece), so its UTF-8 bytes
     /// pass through unchanged. Ids are bounds-filtered (strictly `id >= 0`).
     pub fn decode(&self, ids: &[i32]) -> String {
+        String::from_utf8_lossy(&self.decode_bytes(ids)).into_owned()
+    }
+
+    /// Raw bytes of 'ids'. One token can end in the middle of a multi-byte
+    /// UTF-8 character, so streaming callers join bytes across tokens
+    /// before turning them into text.
+    pub fn decode_bytes(&self, ids: &[i32]) -> Vec<u8> {
         let mut bytes: Vec<u8> = Vec::with_capacity(ids.len() * 4);
         for &id in ids {
             if id < 0 {
@@ -709,7 +716,7 @@ impl Vocab {
                 }
             }
         }
-        String::from_utf8_lossy(&bytes).into_owned()
+        bytes
     }
 
     pub fn n_tokens(&self) -> usize {

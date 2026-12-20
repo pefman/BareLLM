@@ -145,6 +145,84 @@ pub fn stop_hit(text: &str, stop: &[String]) -> Option<usize> {
     best
 }
 
+/// Move the complete UTF-8 text at the front of 'pending' out as a String.
+/// An incomplete character at the end (a token boundary inside a multi-byte
+/// char) stays pending; bytes that can never be valid become U+FFFD. With
+/// 'flush', everything left is decoded lossily.
+pub(crate) fn utf8_take(pending: &mut Vec<u8>, flush: bool) -> String {
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(text) => {
+                out.push_str(text);
+                pending.clear();
+                return out;
+            }
+            Err(e) => {
+                let good = e.valid_up_to();
+                out.push_str(&String::from_utf8_lossy(&pending[..good]));
+                match e.error_len() {
+                    Some(bad) => {
+                        out.push(char::REPLACEMENT_CHARACTER);
+                        pending.drain(..good + bad);
+                    }
+                    None => {
+                        pending.drain(..good);
+                        if flush {
+                            out.push_str(&String::from_utf8_lossy(pending));
+                            pending.clear();
+                        }
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Holdback length: the longest suffix of 'text' that is a proper prefix of
+/// some stop candidate (it may still grow into a stop match), rounded so
+/// the split stays on a char boundary.
+fn stop_holdback(text: &str, stop: &[String]) -> usize {
+    let mut hold = 0usize;
+    for s in stop {
+        let max = s.len().saturating_sub(1).min(text.len());
+        for k in (hold + 1..=max).rev() {
+            let start = text.len() - k;
+            if text.is_char_boundary(start) && s.as_bytes().starts_with(&text.as_bytes()[start..]) {
+                hold = k;
+                break;
+            }
+        }
+    }
+    hold
+}
+
+/// Append one decoded token piece to the RAW text and work out what can be
+/// streamed. Returns '(text_to_emit, hit_stop)'. Text that could still
+/// become the start of a stop sequence is held back, so a stop string that
+/// spans several tokens (or several tokens of one speculative round) is
+/// never partly streamed, and every slice is 'emitted <= end' on char
+/// boundaries. On a stop hit 'raw' is truncated at the match.
+pub(crate) fn push_piece(
+    raw: &mut String,
+    emitted: &mut usize,
+    piece: &str,
+    stop: &[String],
+) -> (String, bool) {
+    raw.push_str(piece);
+    if let Some(pos) = stop_hit(raw, stop) {
+        let out = if pos > *emitted { raw[*emitted..pos].to_string() } else { String::new() };
+        raw.truncate(pos);
+        *emitted = (*emitted).min(pos);
+        return (out, true);
+    }
+    let safe_end = raw.len() - stop_holdback(raw, stop);
+    let out = if safe_end > *emitted { raw[*emitted..safe_end].to_string() } else { String::new() };
+    *emitted = (*emitted).max(safe_end);
+    (out, false)
+}
+
 /// Termination precedence. PINNED MATRIX (brief test step):
 /// (false,0,false)->Stop (false,>0,false)->ToolCalls (false,0,true)->Length
 /// (true,>0,*)->ToolCalls (true,0,false)->Stop (true,0,true)->Stop.
@@ -1169,6 +1247,8 @@ pub(crate) fn run_decode_with_prefix<D: Decoder>(
     let mut raw = String::new();
     let mut emitted = 0usize;
     let mut hit_stop = false;
+    // Token bytes not yet forming a complete UTF-8 character.
+    let mut pending: Vec<u8> = Vec::new();
 
     // Every token fed to the decoder: reused prefix + new prefill +
     // generated. The prefix cache indexes checkpoints by this stream.
@@ -1179,26 +1259,27 @@ pub(crate) fn run_decode_with_prefix<D: Decoder>(
     if use_spec {
         let mut next = sample_next(&last_logits, 0.0, &mut rng);
         let mut push_tok = |tok: u32,
+                            pending: &mut Vec<u8>,
                             raw: &mut String,
                             emitted: &mut usize,
                             tokens_generated: &mut usize,
                             hit_stop: &mut bool|
          -> bool {
-            let piece = vocab.decode(&[tok as i32]);
-            raw.push_str(&piece);
+            pending.extend_from_slice(&vocab.decode_bytes(&[tok as i32]));
+            let piece = utf8_take(pending, false);
             *tokens_generated += 1;
-            if let Some(pos) = stop_hit(raw, stop) {
-                emit(&raw[*emitted..pos]);
-                raw.truncate(pos);
+            let (out, stopped) = push_piece(raw, emitted, &piece, stop);
+            if !out.is_empty() {
+                emit(&out);
+            }
+            if stopped {
                 *hit_stop = true;
                 return false;
             }
-            emit(&piece);
-            *emitted = raw.len();
             *tokens_generated < max_tokens
         };
 
-        let mut keep_going = push_tok(next, &mut raw, &mut emitted, &mut tokens_generated, &mut hit_stop);
+        let mut keep_going = push_tok(next, &mut pending, &mut raw, &mut emitted, &mut tokens_generated, &mut hit_stop);
         decode_meter.redraw(tokens_generated);
 
         if keep_going && !decoder.spec_has_residual() {
@@ -1207,7 +1288,7 @@ pub(crate) fn run_decode_with_prefix<D: Decoder>(
                 .map_err(|e| format!("decode failed: {e}"))?;
             fed_tokens.push(next);
             next = sample_next(&last_logits, 0.0, &mut rng);
-            keep_going = push_tok(next, &mut raw, &mut emitted, &mut tokens_generated, &mut hit_stop);
+            keep_going = push_tok(next, &mut pending, &mut raw, &mut emitted, &mut tokens_generated, &mut hit_stop);
             decode_meter.redraw(tokens_generated);
         }
 
@@ -1219,7 +1300,7 @@ pub(crate) fn run_decode_with_prefix<D: Decoder>(
                     .map_err(|e| format!("decode failed: {e}"))?;
                 fed_tokens.push(next);
                 next = sample_next(&last_logits, 0.0, &mut rng);
-                let _ = push_tok(next, &mut raw, &mut emitted, &mut tokens_generated, &mut hit_stop);
+                push_tok(next, &mut pending, &mut raw, &mut emitted, &mut tokens_generated, &mut hit_stop);
                 decode_meter.redraw(tokens_generated);
                 break;
             }
@@ -1231,12 +1312,15 @@ pub(crate) fn run_decode_with_prefix<D: Decoder>(
             fed_tokens.extend_from_slice(&committed_toks);
             last_logits = step_logits;
             for &tok in &emitted_toks {
-                keep_going = push_tok(tok, &mut raw, &mut emitted, &mut tokens_generated, &mut hit_stop);
+                keep_going = push_tok(tok, &mut pending, &mut raw, &mut emitted, &mut tokens_generated, &mut hit_stop);
                 if !keep_going {
                     break;
                 }
             }
-            next = *emitted_toks.last().unwrap();
+            next = match emitted_toks.last() {
+                Some(&t) => t,
+                None => return Err("spec decode emitted no tokens".to_string()),
+            };
             decode_meter.redraw(tokens_generated);
             if last_status.elapsed() >= Duration::from_secs(10) {
                 last_status = Instant::now();
@@ -1257,21 +1341,21 @@ pub(crate) fn run_decode_with_prefix<D: Decoder>(
         let next = sample_next(&last_logits, temp, &mut rng);
         // Decode this token to text; accumulate RAW (think markers included —
         // stop sequences are checked against exactly this text).
-        let piece = vocab.decode(&[next as i32]);
-        raw.push_str(&piece);
+        pending.extend_from_slice(&vocab.decode_bytes(&[next as i32]));
+        let piece = utf8_take(&mut pending, false);
         tokens_generated += 1;
 
-        if let Some(pos) = stop_hit(&raw, stop) {
-            // Emit only the pre-match prefix of this piece; the stop
-            // sequence and everything after it never reach the stream.
-            emit(&raw[emitted..pos]);
-            raw.truncate(pos);
+        // Only the pre-match text reaches the stream; a possible stop
+        // prefix is held back until it is resolved.
+        let (out, stopped) = push_piece(&mut raw, &mut emitted, &piece, stop);
+        if !out.is_empty() {
+            emit(&out);
+        }
+        if stopped {
             hit_stop = true;
             decode_meter.redraw(tokens_generated);
             break;
         }
-        emit(&piece);
-        emitted = raw.len();
 
         // A debug `[sync]` line is a full stderr row. Close the meter
         // first so that row is not glued onto the bar.
@@ -1318,6 +1402,16 @@ pub(crate) fn run_decode_with_prefix<D: Decoder>(
             last_status = Instant::now();
         }
     }
+    }
+    // Flush an incomplete trailing character (lossy) and text held back as
+    // a possible stop prefix that never completed.
+    if !hit_stop {
+        let tail = utf8_take(&mut pending, true);
+        let (_, stopped) = push_piece(&mut raw, &mut emitted, &tail, stop);
+        hit_stop = stopped;
+        if !hit_stop && emitted < raw.len() {
+            emit(&raw[emitted..]);
+        }
     }
     decode_meter.finish();
     let _ = std::io::stdout().flush();
@@ -2588,6 +2682,94 @@ mod tests {
     use super::*;
 
     // -- stop_hit ------------------------------------------------------------
+
+    fn stream_all(pieces: &[&str], stop: &[String]) -> (String, String, bool) {
+        let mut raw = String::new();
+        let mut emitted = 0usize;
+        let mut streamed = String::new();
+        let mut hit = false;
+        for p in pieces {
+            let (out, stopped) = push_piece(&mut raw, &mut emitted, p, stop);
+            assert!(emitted <= raw.len());
+            streamed.push_str(&out);
+            if stopped {
+                hit = true;
+                break;
+            }
+        }
+        if !hit && emitted < raw.len() {
+            streamed.push_str(&raw[emitted..]);
+        }
+        (streamed, raw, hit)
+    }
+
+    #[test]
+    fn utf8_take_joins_split_multibyte_chars() {
+        let mut pending = Vec::new();
+        let mut out = String::new();
+        // "på 🎉" split at awkward byte boundaries, as BPE tokens do.
+        for chunk in [&b"p\xc3"[..], b"\xa5 \xf0\x9f", b"\x8e", b"\x89!"] {
+            pending.extend_from_slice(chunk);
+            out.push_str(&utf8_take(&mut pending, false));
+        }
+        assert_eq!(out, "på 🎉!");
+        assert!(pending.is_empty());
+        // Invalid bytes become U+FFFD; a dangling lead byte waits, then flushes.
+        pending.extend_from_slice(b"a\xffb\xe2\x82");
+        assert_eq!(utf8_take(&mut pending, false), "a\u{FFFD}b");
+        assert_eq!(pending.len(), 2);
+        assert_eq!(utf8_take(&mut pending, true), "\u{FFFD}");
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn push_piece_stop_spanning_tokens_never_panics() {
+        // The serve panic: '<|im_end|>' split across a speculative round.
+        let stops = with_chat_end_stops(&[]);
+        let (streamed, raw, hit) =
+            stream_all(&["Done", " now", "<|im", "_", "end", "|>", "junk"], &stops);
+        assert!(hit);
+        assert_eq!(streamed, "Done now");
+        assert_eq!(raw, "Done now");
+    }
+
+    #[test]
+    fn push_piece_client_stop_mid_round() {
+        let stops = vec!["END OF".to_string()];
+        let (streamed, _, hit) = stream_all(&["abc E", "ND", " O", "F tail"], &stops);
+        assert!(hit);
+        assert_eq!(streamed, "abc ");
+    }
+
+    #[test]
+    fn push_piece_false_prefix_is_released() {
+        let stops = vec!["<|im_end|>".to_string()];
+        let (streamed, raw, hit) = stream_all(&["a <", "|im", "_start", " b"], &stops);
+        assert!(!hit);
+        assert_eq!(streamed, raw);
+        assert_eq!(streamed, "a <|im_start b");
+    }
+
+    #[test]
+    fn push_piece_multibyte_text_and_stops() {
+        let stops = vec!["åäö🙂".to_string(), "<|im_end|>".to_string()];
+        let (streamed, _, hit) =
+            stream_all(&["Hej på dig ", "😀 ", "å", "ä", "ö", "🙂", "x"], &stops);
+        assert!(hit);
+        assert_eq!(streamed, "Hej på dig 😀 ");
+        let (streamed, raw, hit) = stream_all(&["smörgås ", "å", "🎉", " klart"], &stops);
+        assert!(!hit);
+        assert_eq!(streamed, raw);
+    }
+
+    #[test]
+    fn push_piece_stop_in_first_piece_and_empty_pieces() {
+        let stops = with_chat_end_stops(&[]);
+        let (streamed, raw, hit) = stream_all(&["", "<|endoftext|>"], &stops);
+        assert!(hit);
+        assert_eq!(streamed, "");
+        assert_eq!(raw, "");
+    }
 
     #[test]
     fn stop_hit_prefix_match() {
