@@ -291,13 +291,17 @@ struct VramExpert {
     n_embd: usize,
 }
 
+/// Partition one layer's routed experts into this many contiguous VRAM slabs.
+/// At Qwen4-35B (`n_experts = 256, top_k = 8`), `256 / 4 = 64` slots
+/// (~108 MiB/slab), matching the 40–160 MiB elastic KV doubling step while
+/// cutting ~15,000 per-matrix `cudaMalloc` calls to ~77 slabs and keeping
+/// CUDA's 2 MiB VMM rounding overhead under 1.5%.
+pub(crate) const EXPERT_SLABS_PER_LAYER: usize = 4;
+
 /// Derive the number of expert slots per contiguous VRAM slab from the model
-/// geometry (no magic constants): `(n_experts / 4).max(top_k).max(1)`.
-/// At Qwen4-35B (`n_experts=256, top_k=8`) this is 64 slots (~108 MiB/slab),
-/// cutting ~15,000 `cudaMalloc` calls to ~80 while keeping elastic KV
-/// reclaim granular.
+/// geometry: `(n_experts / EXPERT_SLABS_PER_LAYER).max(top_k).max(1)`.
 pub(crate) fn slab_slot_count(n_experts: usize, top_k: usize) -> usize {
-    (n_experts / 4).max(top_k).max(1)
+    (n_experts / EXPERT_SLABS_PER_LAYER).max(top_k).max(1)
 }
 
 /// LRU cache key: (block_id, expert_id).
