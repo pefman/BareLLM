@@ -738,6 +738,143 @@ extern "C" __global__ void add_cols_sigmoid_f32(
 }
 
 // Extract column col of [rows, nt] into [rows].
+
+// Strided GDN conv1d+silu replay for speculative verify partial-reject rollback.
+// Reads qkv[c * stride + t] for t in 0..nt_valid, updates conv_hist in place,
+// writes out[c * stride + t].
+extern "C" __global__ void ssm_conv1d_silu_replay(
+    const float* __restrict__ qkv,
+    const float* __restrict__ w_conv,
+    float* __restrict__ conv_hist,
+    float* __restrict__ out,
+    int conv_dim,
+    int nt_valid,
+    int stride,
+    int k_conv)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+    int hlen = k_conv - 1;
+    const float* wc = w_conv + (size_t)c * (size_t)k_conv;
+    float* hc = conv_hist + (size_t)c * (size_t)hlen;
+    const float* xc = qkv + (size_t)c * (size_t)stride;
+    float* yc = out + (size_t)c * (size_t)stride;
+
+    float h0 = (hlen > 0) ? hc[0] : 0.0f;
+    float h1 = (hlen > 1) ? hc[1] : 0.0f;
+    float h2 = (hlen > 2) ? hc[2] : 0.0f;
+    float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = (k_conv > 3) ? wc[3] : 0.0f;
+
+    for (int t = 0; t < nt_valid; ++t) {
+        float x = xc[t];
+        float acc = (k_conv == 4)
+            ? (h0 * w0 + h1 * w1 + h2 * w2 + x * w3)
+            : (x * w0);
+        yc[t] = acc / (1.0f + expf(-acc));
+        h0 = h1;
+        h1 = h2;
+        h2 = x;
+    }
+    if (hlen > 0) hc[0] = h0;
+    if (hlen > 1) hc[1] = h1;
+    if (hlen > 2) hc[2] = h2;
+}
+
+// Strided GDN state-only replay for speculative verify partial-reject rollback.
+// Advances state through t in 0..nt_valid with input column stride `stride`.
+extern "C" __global__ void gdn_prefill_replay(
+    float* __restrict__ state,
+    const float* __restrict__ conv_out,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    int num_q_heads,
+    int num_k_heads,
+    int num_v_heads,
+    int nt_valid,
+    int stride,
+    float eps)
+{
+    const int h = blockIdx.x >> 4;
+    const int tile = blockIdx.x & 15;
+    if (h >= num_v_heads) return;
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int j = tile * 8 + warp;
+
+    const int iq1 = h % num_q_heads;
+    const int ik1 = h % num_k_heads;
+    const int q_dim = num_q_heads * 128;
+    const int k_dim = num_k_heads * 128;
+
+    float* row = state + ((size_t)h * 128 + (size_t)j) * 128;
+    float r0 = row[lane];
+    float r1 = row[lane + 32];
+    float r2 = row[lane + 64];
+    float r3 = row[lane + 96];
+
+    __shared__ float k_sh[128];
+
+    const float* k_base = conv_out + (size_t)(q_dim + ik1 * 128) * (size_t)stride;
+    const float* v_row  = conv_out + (size_t)(q_dim + k_dim + h * 128 + j) * (size_t)stride;
+    const float* g_row = g + (size_t)h * (size_t)stride;
+    const float* b_row = beta + (size_t)h * (size_t)stride;
+    (void)iq1;
+
+    for (int t = 0; t < nt_valid; ++t) {
+        if (warp == 0) {
+            float k0 = k_base[(size_t)(lane)      * stride + t];
+            float k1 = k_base[(size_t)(lane + 32) * stride + t];
+            float k2 = k_base[(size_t)(lane + 64) * stride + t];
+            float k3 = k_base[(size_t)(lane + 96) * stride + t];
+            float ss = k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+            float inv = rsqrtf(ss + eps);
+            k_sh[lane]      = k0 * inv;
+            k_sh[lane + 32] = k1 * inv;
+            k_sh[lane + 64] = k2 * inv;
+            k_sh[lane + 96] = k3 * inv;
+        }
+        __syncthreads();
+
+        float gt = g_row[t];
+        float bt = b_row[t];
+        float vt = v_row[t];
+        float dec = expf(gt);
+        r0 *= dec; r1 *= dec; r2 *= dec; r3 *= dec;
+
+        float k0 = k_sh[lane], k1 = k_sh[lane + 32], k2 = k_sh[lane + 64], k3 = k_sh[lane + 96];
+        float kv = r0 * k0 + r1 * k1 + r2 * k2 + r3 * k3;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) kv += __shfl_xor_sync(0xffffffffu, kv, off);
+
+        float d = (vt - kv) * bt;
+        r0 += d * k0; r1 += d * k1; r2 += d * k2; r3 += d * k3;
+        __syncthreads();
+    }
+
+    row[lane]      = r0;
+    row[lane + 32] = r1;
+    row[lane + 64] = r2;
+    row[lane + 96] = r3;
+}
+
+// Transpose [rows, cols] -> [cols, rows] so each column becomes a contiguous row.
+extern "C" __global__ void transpose_rows_cols_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    int rows,
+    int cols)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = rows * cols;
+    if (idx >= total) return;
+    int r = idx / cols;
+    int c = idx % cols;
+    dst[(size_t)c * (size_t)rows + (size_t)r] = src[idx];
+}
+
 extern "C" __global__ void extract_col_f32(
     const float* __restrict__ src,
     float* __restrict__ dst,
@@ -1166,6 +1303,9 @@ pub struct PrefillKernels {
     pub swiglu_vec: Kernel,
     pub add_cols_sigmoid: Kernel,
     pub extract_col: Kernel,
+    pub ssm_conv1d_silu_replay: Kernel,
+    pub gdn_prefill_replay: Kernel,
+    pub transpose_rows_cols: Kernel,
     idx_scratch: RefCell<IdxScratch>,
     nvfp4_act: RefCell<DeviceBuf<u8>>,
 }
@@ -1199,6 +1339,9 @@ impl PrefillKernels {
             swiglu_vec: Kernel::load(PREFILL_KERNELS_SRC, "swiglu_vec_f32", arch)?,
             add_cols_sigmoid: Kernel::load(PREFILL_KERNELS_SRC, "add_cols_sigmoid_f32", arch)?,
             extract_col: Kernel::load(PREFILL_KERNELS_SRC, "extract_col_f32", arch)?,
+            ssm_conv1d_silu_replay: Kernel::load(PREFILL_KERNELS_SRC, "ssm_conv1d_silu_replay", arch)?,
+            gdn_prefill_replay: Kernel::load(PREFILL_KERNELS_SRC, "gdn_prefill_replay", arch)?,
+            transpose_rows_cols: Kernel::load(PREFILL_KERNELS_SRC, "transpose_rows_cols_f32", arch)?,
             idx_scratch: RefCell::new(IdxScratch {
                 q: DeviceBuf::new(1)?,
                 k: DeviceBuf::new(1)?,

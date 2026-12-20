@@ -35,6 +35,8 @@ pub mod kv;
 pub mod moe;
 pub mod moe8_fused;
 pub mod moe_forward;
+pub mod mtp_gpu;
+pub mod verify;
 mod ple_gpu;
 pub mod residency;
 pub mod sys;
@@ -90,4 +92,6 @@ mod tests {
     }
 }
 
+pub use mtp_gpu::{MtpGpu, mtp_expert_mat_nvfp4_bytes, quantize_experts_to_nvfp4_slab};
 pub use prefill::prefill_tokens_gpu;
+pub use verify::{commit_verify_gpu, verify_tokens_gpu, VerifyOutput, VerifyRollback, VerifyScratch, MAX_VERIFY_TOKENS};

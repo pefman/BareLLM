@@ -30,9 +30,9 @@ use crate::moe_forward::ExpertDev;
 use crate::sys::CUdeviceptr;
 
 const PREFILL_CHUNK: usize = barellm_core::model::budget::PREFILL_CHUNK;
-const EXPERT_BATCH_CAP: usize = 256;
+pub(crate) const EXPERT_BATCH_CAP: usize = 256;
 
-fn upload_prefix<T>(buf: &DeviceBuf<T>, host: &[T]) -> std::result::Result<(), CudaError> {
+pub(crate) fn upload_prefix<T>(buf: &DeviceBuf<T>, host: &[T]) -> std::result::Result<(), CudaError> {
     assert!(host.len() <= buf.len(), "upload_prefix: host len exceeds buf len");
     let bytes = host.len() * std::mem::size_of::<T>();
     if bytes == 0 { return Ok(()); }
@@ -50,13 +50,13 @@ fn upload_prefix<T>(buf: &DeviceBuf<T>, host: &[T]) -> std::result::Result<(), C
     Ok(())
 }
 
-fn cuda_err(e: CudaError) -> DecodeError {
+pub(crate) fn cuda_err(e: CudaError) -> DecodeError {
     DecodeError::Cuda(e)
 }
 
 /// Batched hc_mix using cuBLAS BF16 Tensor-Core GEMMs for w_down_inject and w_up.
 #[allow(clippy::too_many_arguments)]
-fn gpu_hc_mix_prefill(
+pub(crate) fn gpu_hc_mix_prefill(
     hc_k: &HcMixKernels,
     pf: &PrefillKernels,
     x: CUdeviceptr,
@@ -151,7 +151,7 @@ fn gpu_hc_mix_prefill(
 /// Token rows are concatenated so `sum(m_e) =` the routed pairs in this batch.
 /// Scatter slots are filled in expert-id order (the batch is already sorted),
 /// which is the f32 add order of the old per-expert atomicAdd loop.
-fn prefill_moe_grouped(
+pub(crate) fn prefill_moe_grouped(
     pf: &PrefillKernels,
     stream: crate::sys::CUDAStream,
     batch: &[(usize, Vec<i32>, Vec<f32>)],
@@ -1084,6 +1084,7 @@ where
         let gx = ((top.vocab_size as u32) + warps_per_block - 1) / warps_per_block;
         gpu.matvec_bf16.launch((gx, 1, 1), (bd, 1, 1), &args, stream).map_err(cuda_err)?;
     }
+    gpu.set_last_residual_dev(d_res_last.as_ptr(), cfg, top.vocab_size)?;
     let mut logits = vec![0.0f32; top.vocab_size];
     gpu.exec.d2h_sync_ptr(d_logits.as_ptr(), top.vocab_size * 4, &mut logits).map_err(cuda_err)?;
     drop(hold);

@@ -88,7 +88,7 @@ fn cuda_err(e: crate::device::CudaError) -> DecodeError {
 
 /// One-token indexer scores on the device. The host still builds the
 /// selection mask (`build_sel_mask`, strict-`<`, lower pool index wins).
-fn indexer_scores_gpu(
+pub(crate) fn indexer_scores_gpu(
     gpu: &DecodeGpu,
     q: &[f32],
     kpool: &[f32],
@@ -644,7 +644,7 @@ fn weight_ptr_held(ctx: &ExecCtx, w: WeightSrc<'_>, hold: &mut StreamHold) -> Re
 }
 
 /// Give `hold`'s slots back. The stream must already be drained.
-fn release_hold(hold: &mut StreamHold, ctx: &ExecCtx) {
+pub(crate) fn release_hold(hold: &mut StreamHold, ctx: &ExecCtx) {
     std::mem::replace(hold, StreamHold::new()).release(ctx);
 }
 
@@ -2631,6 +2631,17 @@ impl DecodeGpu {
         Ok(dev.ssm_states.iter().zip(dev.conv_hists.iter()).map(|(s, h)| (s.as_ptr(), h.as_ptr())).collect())
     }
 
+    /// Return device pointers `(ssm_state, conv_hist)` for all resident GDN layers.
+    pub(crate) fn gdn_dev_ptrs(&self) -> Option<Vec<(CUdeviceptr, CUdeviceptr)>> {
+        self.gdn_dev.borrow().as_ref().map(|g| {
+            g.ssm_states
+                .iter()
+                .zip(g.conv_hists.iter())
+                .map(|(s, h)| (s.as_ptr(), h.as_ptr()))
+                .collect()
+        })
+    }
+
     pub(crate) fn advance_gdn_dev_pos(&self, new_pos: usize) {
         if let Some(dev) = self.gdn_dev.borrow_mut().as_mut() {
             dev.next_pos = new_pos;
@@ -2736,6 +2747,45 @@ impl DecodeGpu {
 
     /// Mark any device-resident PLE conv state stale after the CPU PLE
     /// prefill path advances the host state.
+    /// Device pointer to the post-trunk residual `[n_embd * hc_count]` left
+    /// by the most recent `decode_token_gpu`, `prefill_tokens_gpu`, or
+    /// `verify_tokens_gpu` call. Used as `res_in` for MTP drafting.
+    pub fn last_residual_ptr(&self) -> Option<CUdeviceptr> {
+        self.acts.borrow().as_ref().map(|a| a.res.as_ptr())
+    }
+
+    /// Copy a post-trunk residual `[hc_dim]` from a device pointer into
+    /// `DecodeGpu`'s persistent residual buffer so MTP drafting sees it.
+    pub fn set_last_residual_dev(
+        &self,
+        src: CUdeviceptr,
+        cfg: &ModelConfig,
+        vocab: usize,
+    ) -> Result<()> {
+        let mut slot = self.acts.borrow_mut();
+        let act = match slot.as_mut() {
+            Some(a) if a.fits(cfg, vocab) => a,
+            _ => {
+                *slot = Some(DevActs::alloc(cfg, vocab)?);
+                slot.as_mut().unwrap()
+            }
+        };
+        let bytes = cfg.n_embd * cfg.hc_count * std::mem::size_of::<f32>();
+        let rc = unsafe {
+            crate::sys::cudaMemcpyAsync(
+                act.res.as_ptr() as *mut std::ffi::c_void,
+                src as *const std::ffi::c_void,
+                bytes,
+                crate::sys::MEMCPY_DEVICE_TO_DEVICE,
+                self.exec.stream_handle(),
+            )
+        };
+        if rc != crate::sys::CUDA_SUCCESS {
+            return Err(DecodeError::Cuda(crate::device::CudaError { code: rc, message: format!("cuda error {rc}"), context: "set_last_residual_dev" }));
+        }
+        Ok(())
+    }
+
     pub fn invalidate_ple_dev(&self) {
         self.ple.invalidate_conv_state();
     }

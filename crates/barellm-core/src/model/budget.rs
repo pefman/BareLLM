@@ -745,7 +745,17 @@ pub fn mtp_vram_bytes(cfg: &ModelConfig) -> u64 {
     let exp_blocks = ((cfg.n_ff_expert as u64) * dim) / 64;
     let exp_nvfp4 = (cfg.n_experts as u64) * exp_blocks * 36 * 3;
     let kv_init = (KV_INITIAL_CELLS as u64) * (cfg.n_head_kv as u64) * (cfg.key_length as u64) * 2 * 4;
-    common + qsa + nextn_extra + exp_nvfp4 + kv_init
+    // VerifyScratch: GDN pre-verify snapshots + saved qkv/g/beta + batched scratch for M=8.
+    let n_gdn = (0..cfg.trunk_layers).filter(|&b| cfg.layer_is_linear(b)).count() as u64;
+    let gdn_snap = gdn_state_vram_bytes(cfg);
+    let gdn_saved = n_gdn
+        .saturating_mul(GDN_CONV_DIM as u64 + 2 * (cfg.ssm_dt_rank as u64))
+        .saturating_mul(8)
+        .saturating_mul(4);
+    let verify_scratch = gdn_snap
+        .saturating_add(gdn_saved)
+        .saturating_add(prefill_scratch_vram_bytes(cfg, 8));
+    common + qsa + nextn_extra + exp_nvfp4 + kv_init + verify_scratch
 }
 
 /// Total persistent/working GPU runtime VRAM outside trunk, KV, and experts.
