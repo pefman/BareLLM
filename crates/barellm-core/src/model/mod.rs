@@ -9,4 +9,5 @@ pub mod budget;
 pub mod expert_cache;
 pub mod graph;
 pub mod loader;
+pub mod mtp;
 pub mod qwen4;

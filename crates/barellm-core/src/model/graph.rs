@@ -159,6 +159,33 @@ impl DecodeState {
         }
     }
 
+    /// Truncate every QSA layer's host KV / indexer / kpool caches to `cells`
+    /// tokens (used on speculative verification rollback).
+    pub fn truncate_qsa_to(&mut self, cells: usize, cfg: &ModelConfig) {
+        let kv_row = cfg.n_head_kv * cfg.key_length;
+        let idx_dim = cfg.indexer_key_dim;
+        let mut fa_idx = 0usize;
+        for bid in 0..cfg.trunk_layers {
+            if !cfg.layer_is_full_attention(bid) {
+                continue;
+            }
+            if let Some(qsa) = self.qsa.get_mut(fa_idx) {
+                qsa.k_cache.truncate(cells * kv_row);
+                qsa.v_cache.truncate(cells * kv_row);
+                qsa.index_cache.truncate(cells * idx_dim);
+                let kpool = cfg.compress_ratios.get(bid).copied().unwrap_or(0) as usize;
+                if kpool > 0 {
+                    let n_pool = cells / kpool;
+                    qsa.kpool.truncate(n_pool * idx_dim);
+                    qsa.pool_idxs.truncate(n_pool * kpool);
+                    qsa.n_pool = n_pool;
+                }
+            }
+            fa_idx += 1;
+        }
+        self.position = cells;
+    }
+
     /// Roll the PLE window after processing a token.
     pub fn roll_ple_window(&mut self, token: u32) {
         if self.ple_window.len() > 1 {
@@ -645,7 +672,7 @@ fn gdn_block(
 /// pool completes when its `kpool`-th member (the current token) arrives, and
 /// the pooled key is rotated at its FIRST member's position.
 #[allow(clippy::too_many_arguments)]
-fn qsa_block(
+pub(crate) fn qsa_block(
     cfg: &ModelConfig,
     blk: &BlockWeights,
     bid: usize,
