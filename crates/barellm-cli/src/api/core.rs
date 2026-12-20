@@ -632,9 +632,31 @@ fn load_meter_line(
     for i in 0..METER_WIDTH {
         bar.push(if i < filled { '█' } else { '░' });
     }
-    format!(
-        "{phase:<7} |{bar}| {done}/{total} {unit} ({gib:.2} GiB, {elapsed:.1}s)"
-    )
+    match load_rate(gib, elapsed) {
+        Some(rate) => format!(
+            "{phase:<7} |{bar}| {done}/{total} {unit} ({gib:.2} GiB, {elapsed:.1}s, {rate})"
+        ),
+        None => format!(
+            "{phase:<7} |{bar}| {done}/{total} {unit} ({gib:.2} GiB, {elapsed:.1}s)"
+        ),
+    }
+}
+
+/// Shortest elapsed time a load rate is shown for. Below it the rate is
+/// mostly timer noise (and 0 s would divide by zero).
+const LOAD_RATE_MIN_SECS: f64 = 0.05;
+
+/// Copy throughput for a load row: GiB/s, or MiB/s below 1 GiB/s.
+fn load_rate(gib: f64, elapsed: f64) -> Option<String> {
+    if !(elapsed >= LOAD_RATE_MIN_SECS) || !gib.is_finite() || gib < 0.0 {
+        return None;
+    }
+    let gib_s = gib / elapsed;
+    Some(if gib_s >= 1.0 {
+        format!("{gib_s:.2} GiB/s")
+    } else {
+        format!("{:.0} MiB/s", gib_s * 1024.0)
+    })
 }
 
 /// One startup row (trunk preload, resident VRAM, expert RAM tier, expert
@@ -2830,10 +2852,27 @@ mod tests {
     }
 
     #[test]
+    fn load_rate_formats_and_guards() {
+        assert_eq!(load_rate(11.39, 11.8).as_deref(), Some("988 MiB/s"));
+        assert_eq!(load_rate(4.27, 1.8).as_deref(), Some("2.37 GiB/s"));
+        assert_eq!(load_rate(1.0, 1.0).as_deref(), Some("1.00 GiB/s"));
+        assert_eq!(load_rate(0.5, 1.0).as_deref(), Some("512 MiB/s"));
+        assert_eq!(load_rate(6.93, 0.3).as_deref(), Some("23.10 GiB/s"));
+        assert_eq!(load_rate(1.0, 0.0), None);
+        assert_eq!(load_rate(1.0, 0.01), None);
+        assert_eq!(load_rate(1.0, f64::NAN), None);
+        assert_eq!(load_rate(f64::INFINITY, 1.0), None);
+        let line = load_meter_line("ram", 27, 40, "layers", 11.39, 11.8);
+        assert!(line.ends_with("27/40 layers (11.39 GiB, 11.8s, 988 MiB/s)"), "{line}");
+        let line = load_meter_line("trunk", 0, 40, "blocks", 0.0, 0.0);
+        assert!(line.ends_with("0/40 blocks (0.00 GiB, 0.0s)"), "{line}");
+    }
+
+    #[test]
     fn load_meter_line_stays_off_the_decode_parser() {
         let line = load_meter_line("experts", 64, 4694, "slots", 0.11, 1.2);
         assert!(line.starts_with("experts |"), "{line}");
-        assert!(line.contains("64/4694 slots (0.11 GiB, 1.2s)"), "{line}");
+        assert!(line.contains("64/4694 slots (0.11 GiB, 1.2s, 94 MiB/s)"), "{line}");
         assert!(!line.contains("[progress]"), "{line}");
         assert!(!line.contains("tokens"), "{line}");
         let filled = line.chars().filter(|&c| c == '█').count();
