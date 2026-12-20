@@ -23,7 +23,7 @@
 //! the planner's VRAM slot count grows ~7× at the Qwen4 geometry.
 
 use barellm_core::model::budget::{
-    estimate_trunk_bytes, kv_bytes_per_token, ngram_resident_bytes, resident_vram_bytes, Workload,
+    estimate_trunk_bytes, gpu_runtime_vram_bytes, kv_bytes_per_token, ngram_resident_bytes, resident_vram_bytes, Workload, PREFILL_CHUNK,
 };
 use barellm_core::model::loader::PleRowSource;
 use barellm_core::quant::nvfp4::{NVFP4_BLOCK_BYTES, NVFP4_BLOCK_ELEMS};
@@ -87,6 +87,7 @@ pub(crate) fn build_workload(model: &BarellmLoadedModel) -> Workload {
         experts_per_token: (cfg.trunk_layers * cfg.top_k) as u64,
         bytes_per_context_token: kv_bytes_per_token(cfg),
         context_limit: cfg.context_length as u64,
+        runtime_vram_bytes: gpu_runtime_vram_bytes(cfg, model.ple.ple_layers.len(), model.ple.conv_kernel, PREFILL_CHUNK),
     }
 }
 
@@ -318,6 +319,7 @@ mod tests {
                     experts_per_token: 320,
                     bytes_per_context_token: 47_400,
                     context_limit: 1_048_576,
+                    runtime_vram_bytes: 0,
                 },
                 reserve_vram_bytes: 0,
                 ram_expert_slots_override: None,

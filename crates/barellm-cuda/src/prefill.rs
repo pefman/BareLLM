@@ -29,7 +29,7 @@ use crate::kernels::ARCH_BLACKWELL_5080;
 use crate::moe_forward::ExpertDev;
 use crate::sys::CUdeviceptr;
 
-const PREFILL_CHUNK: usize = 128;
+const PREFILL_CHUNK: usize = barellm_core::model::budget::PREFILL_CHUNK;
 const EXPERT_BATCH_CAP: usize = 256;
 
 fn upload_prefix<T>(buf: &DeviceBuf<T>, host: &[T]) -> std::result::Result<(), CudaError> {

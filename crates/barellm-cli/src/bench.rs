@@ -9,12 +9,17 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(feature = "gpu")]
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+#[cfg(feature = "gpu")]
+use std::time::Instant;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
+#[cfg(feature = "gpu")]
 use crate::api::core::{format_context_window, resolve_context_tokens, DEFAULT_CONTEXT_TOKENS};
+#[cfg(feature = "gpu")]
 use crate::{barellm_loader, chat_template};
 
 const BENCH_USAGE: &str = "\
@@ -36,6 +41,7 @@ Options:
   -h, --help             Show this help
 ";
 
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 struct BenchOpts {
     model_path: String,
     output: Option<PathBuf>,

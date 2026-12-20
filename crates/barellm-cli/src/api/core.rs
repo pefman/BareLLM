@@ -561,6 +561,7 @@ fn load_meter_line(
 
 /// One startup row (trunk preload, resident VRAM, expert RAM tier, expert
 /// VRAM fill). A newline is written when the phase ends.
+#[cfg(feature = "gpu")]
 struct LoadMeter {
     phase: &'static str,
     unit: &'static str,
@@ -570,6 +571,7 @@ struct LoadMeter {
     active: bool,
 }
 
+#[cfg(feature = "gpu")]
 impl LoadMeter {
     fn start(phase: &'static str, total: usize, unit: &'static str) -> Self {
         let mut meter = Self {
@@ -623,6 +625,7 @@ impl LoadMeter {
     }
 }
 
+#[cfg(feature = "gpu")]
 impl Drop for LoadMeter {
     fn drop(&mut self) {
         self.break_line();
@@ -2470,6 +2473,7 @@ mod tests {
             experts_per_token: 320,      // 40 × top_k 8
             bytes_per_context_token: 47_400,
             context_limit: 1_048_576,
+            runtime_vram_bytes: 0,
         }
     }
 

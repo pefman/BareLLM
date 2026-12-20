@@ -269,17 +269,35 @@ impl Drop for RamExpertTier {
 /// `[rows][k]` blocks, 36 bytes per 64 elements; the fused forward's
 /// `matvec_packed_nvfp4` kernel derives the row stride from `k` and
 /// dequantizes in registers).
+/// One contiguous VRAM slab holding `slots` packed NVFP4 experts
+/// (`slots * 3 * per_matrix_bytes` bytes in a single `cudaMalloc`).
+/// Eliminates the ~19% CUDA sub-allocator slab overhead caused by issuing
+/// 3 separate `cudaMalloc` calls per expert, while still allowing tail
+/// slabs to be dropped cleanly when elastic KV reclaim needs VRAM back.
+struct ExpertSlab {
+    buf: DeviceBuf<u8>,
+    slots: usize,
+}
+
+/// Expert weights as VRAM-resident device pointers into an `ExpertSlab`.
+#[derive(Clone, Copy)]
 struct VramExpert {
-    /// Packed gate blob (`[n_ff][n_embd]` NVFP4).
-    gate: DeviceBuf<u8>,
-    /// Packed up blob (`[n_ff][n_embd]` NVFP4).
-    up: DeviceBuf<u8>,
-    /// Packed down blob (`[n_embd][n_ff]` NVFP4).
-    down: DeviceBuf<u8>,
-    /// Rows of gate/up (`n_ff`).
+    slab_idx: usize,
+    gate: usize,
+    up: usize,
+    down: usize,
+    per_matrix_bytes: usize,
     n_ff: usize,
-    /// Columns of gate/up / rows of down (`n_embd`).
     n_embd: usize,
+}
+
+/// Derive the number of expert slots per contiguous VRAM slab from the model
+/// geometry (no magic constants): `(n_experts / 4).max(top_k).max(1)`.
+/// At Qwen4-35B (`n_experts=256, top_k=8`) this is 64 slots (~108 MiB/slab),
+/// cutting ~15,000 `cudaMalloc` calls to ~80 while keeping elastic KV
+/// reclaim granular.
+pub(crate) fn slab_slot_count(n_experts: usize, top_k: usize) -> usize {
+    (n_experts / 4).max(top_k).max(1)
 }
 
 /// LRU cache key: (block_id, expert_id).
@@ -291,6 +309,7 @@ type ExpertKey = (usize, usize);
 /// capacity is `current_cap - want`, floored at `min_cap.min(current_cap)`
 /// (the expert cache never collapses below the floor); `slots_to_free` is
 /// the saturated difference (the caller actually frees that many slots).
+#[cfg(test)]
 pub(crate) fn slots_to_release(
     bytes: usize,
     slot_bytes: usize,
@@ -454,10 +473,14 @@ pub struct BarellmExpertProvider {
     /// Expert FFN dimension (from metadata or hardcoded for Qwen4-35B).
     expert_ffn: usize,
 
+    /// Contiguous VRAM slabs backing all cached/free expert slots.
+    slabs: Vec<ExpertSlab>,
+    /// Slots per contiguous slab (`slab_slot_count(cfg.n_experts, cfg.top_k)`).
+    slab_slots: usize,
     /// VRAM-resident experts (LRU cache).
     vram_cache: HashMap<ExpertKey, VramExpert>,
-    /// Recycled VRAM slots from evicted experts (Stage 2a: zero cudaMalloc/cudaFree
-    /// after warmup).
+    /// Recycled VRAM slots from evicted experts (zero cudaMalloc/cudaFree on
+    /// eviction/reuse).
     free_slots: Vec<VramExpert>,
     /// Lazily initialized pinned staging buffer + async H2D stream.
     upload_ctx: Option<ExpertUploadCtx>,
@@ -509,11 +532,14 @@ impl BarellmExpertProvider {
         tier: Option<RamExpertTier>,
     ) -> Self {
         let io_expert_bytes = AtomicU64::new(tier.as_ref().map_or(0, RamExpertTier::bytes_read));
+        let slab_slots = slab_slot_count(cfg.n_experts, cfg.top_k);
         Self {
             file,
             tensor_info,
             cfg,
             expert_ffn,
+            slabs: Vec::new(),
+            slab_slots,
             vram_cache: HashMap::new(),
             free_slots: Vec::new(),
             upload_ctx: None,
@@ -553,13 +579,13 @@ impl BarellmExpertProvider {
     /// admission check, serve OOM fix F1): the slots above the `top_k`
     /// floor (live cache entries + recycled free slots, which hold live
     /// DeviceBufs), at slot granularity.
+    fn allocated_slots(&self) -> usize {
+        self.slabs.iter().map(|s| s.slots).sum()
+    }
+
     pub fn reclaimable_vram_bytes(&self) -> usize {
-        let floor = self.cfg.top_k.max(1);
-        self.vram_cache
-            .len()
-            .saturating_add(self.free_slots.len())
-            .saturating_sub(floor)
-            .saturating_mul(self.slot_vram_bytes())
+        // Tail slabs beyond slab 0 can be dropped to return real VRAM to CUDA.
+        self.slabs.iter().skip(1).map(|s| s.buf.len()).sum()
     }
 
     /// Expert-cache pressure for KV admission, in bytes: `(held, limit, floor)`.
@@ -571,12 +597,16 @@ impl BarellmExpertProvider {
     /// will not go under.
     pub fn cache_pressure_bytes(&self) -> (usize, usize, usize) {
         let slot = self.slot_vram_bytes().max(1);
-        let floor_slots = self.cfg.top_k.max(1).min(self.vram_capacity);
-        let held_slots = self.vram_cache.len() + self.free_slots.len();
+        let floor_bytes = self
+            .slabs
+            .first()
+            .map(|s| s.buf.len())
+            .unwrap_or_else(|| self.cfg.top_k.max(1).min(self.vram_capacity).saturating_mul(slot));
+        let held_bytes: usize = self.slabs.iter().map(|s| s.buf.len()).sum();
         (
-            held_slots.saturating_mul(slot),
+            held_bytes,
             self.vram_capacity.saturating_mul(slot),
-            floor_slots.saturating_mul(slot),
+            floor_bytes,
         )
     }
 
@@ -768,43 +798,70 @@ impl BarellmExpertProvider {
         n_embd: usize,
         protect: &HashSet<ExpertKey>,
     ) -> Result<VramExpert> {
-        // Recycle a freed slot when its geometry matches (Stage 2a: zero
-        // cudaMalloc/cudaFree after warmup).
+        debug_assert_eq!(g_len, u_len);
+        debug_assert_eq!(g_len, d_len);
+        let per = g_len;
+        let slot_bytes = per * 3;
+        // Recycle a freed slot from an existing contiguous slab (O(1), zero cudaMalloc).
         if let Some(s) = self.free_slots.pop() {
-            if s.gate.len() == g_len && s.up.len() == u_len && s.down.len() == d_len {
+            if s.per_matrix_bytes == per {
                 return Ok(s);
             }
         }
-        // Allocate fresh — no driver queries. Partial failures drop the
-        // already-allocated bufs via DeviceBuf's RAII.
-        let alloc: std::result::Result<
-            (DeviceBuf<u8>, DeviceBuf<u8>, DeviceBuf<u8>),
-            CudaError,
-        > = DeviceBuf::new(g_len)
-            .and_then(|gate| DeviceBuf::new(u_len).map(|up| (gate, up)))
-            .and_then(|(gate, up)| DeviceBuf::new(d_len).map(|down| (gate, up, down)));
-        match alloc {
-            Ok((gate, up, down)) => Ok(VramExpert { gate, up, down, n_ff, n_embd }),
-            Err(e) => {
-                // Non-OOM error: surface it — no swallowing, no retry.
-                if !crate::device::clear_cuda_oom(&e) {
-                    return Err(cuda_err(e));
-                }
-                // Confirmed OOM: stop growing past the live cache — clamp
-                // the capacity (floor: top_k), evict one non-protected
-                // slot, and retry the recycle.
-                let floor = self.cfg.top_k.max(1);
-                self.vram_capacity = self.vram_cache.len().max(floor);
-                self.evict_lru_for(1, protect);
-                if let Some(s) = self.free_slots.pop() {
-                    if s.gate.len() == g_len && s.up.len() == u_len && s.down.len() == d_len {
-                        return Ok(s);
+        // Grow by one contiguous slab up to remaining capacity. On confirmed
+        // OOM for a full slab, halve down to 1 slot before clamping capacity.
+        let remaining = self.vram_capacity.saturating_sub(self.allocated_slots()).max(1);
+        let mut try_slots = self.slab_slots.min(remaining).max(1);
+        let mut last_err: Option<CudaError> = None;
+        while try_slots >= 1 {
+            match DeviceBuf::<u8>::new(try_slots * slot_bytes) {
+                Ok(buf) => {
+                    let slab_idx = self.slabs.len();
+                    let base = buf.as_ptr();
+                    self.slabs.push(ExpertSlab { buf, slots: try_slots });
+                    for local in (1..try_slots).rev() {
+                        let off = base + local * slot_bytes;
+                        self.free_slots.push(VramExpert {
+                            slab_idx,
+                            gate: off,
+                            up: off + per,
+                            down: off + 2 * per,
+                            per_matrix_bytes: per,
+                            n_ff,
+                            n_embd,
+                        });
                     }
+                    return Ok(VramExpert {
+                        slab_idx,
+                        gate: base,
+                        up: base + per,
+                        down: base + 2 * per,
+                        per_matrix_bytes: per,
+                        n_ff,
+                        n_embd,
+                    });
                 }
-                // Truly empty (or fully protected) cache: the OOM surfaces.
-                Err(cuda_err(e))
+                Err(e) => {
+                    if !crate::device::clear_cuda_oom(&e) {
+                        return Err(cuda_err(e));
+                    }
+                    last_err = Some(e);
+                    if try_slots == 1 {
+                        break;
+                    }
+                    try_slots /= 2;
+                }
             }
         }
+        let floor = self.cfg.top_k.max(1);
+        self.vram_capacity = self.vram_cache.len().max(floor);
+        self.evict_lru_for(1, protect);
+        if let Some(s) = self.free_slots.pop() {
+            if s.per_matrix_bytes == per {
+                return Ok(s);
+            }
+        }
+        Err(cuda_err(last_err.expect("OOM recorded")))
     }
 
     /// Render the single-line VRAM cache progress bar (carriage-return, no
@@ -1067,9 +1124,9 @@ impl BarellmExpertProvider {
             let upload_start = Instant::now();
             let slot = self.acquire_vram_slot(g_len, u_len, d_len, n_ff, n_embd, &protect)?;
             let uctx = self.upload_ctx.as_ref().expect("upload_ctx initialized");
-            uctx.h2d_async(slot.gate.as_ptr(), src_gate, g_len).map_err(cuda_err)?;
-            uctx.h2d_async(slot.up.as_ptr(), src_up, u_len).map_err(cuda_err)?;
-            uctx.h2d_async(slot.down.as_ptr(), src_down, d_len).map_err(cuda_err)?;
+            uctx.h2d_async(slot.gate, src_gate, g_len).map_err(cuda_err)?;
+            uctx.h2d_async(slot.up, src_up, u_len).map_err(cuda_err)?;
+            uctx.h2d_async(slot.down, src_down, d_len).map_err(cuda_err)?;
             let upload_ms = upload_start.elapsed().as_secs_f64() * 1000.0;
 
             let key = (bid, eid);
@@ -1137,9 +1194,9 @@ impl ExpertProvider for BarellmExpertProvider {
                 DecodeError::Other(format!("expert {bid}/{eid} missing after ensure_vram"))
             })?;
             dev_experts[eid] = Some(ExpertDev::Packed {
-                gate: expert.gate.as_ptr(),
-                up: expert.up.as_ptr(),
-                down: expert.down.as_ptr(),
+                gate: expert.gate,
+                up: expert.up,
+                down: expert.down,
                 n_ff: expert.n_ff,
                 n_embd: expert.n_embd,
             });
@@ -1195,9 +1252,9 @@ impl ExpertProvider for BarellmExpertProvider {
                 DecodeError::Other(format!("prefill expert {bid}/{eid} missing after ensure_vram"))
             })?;
             dev_experts[eid] = Some(ExpertDev::Packed {
-                gate: expert.gate.as_ptr(),
-                up: expert.up.as_ptr(),
-                down: expert.down.as_ptr(),
+                gate: expert.gate,
+                up: expert.up,
+                down: expert.down,
                 n_ff: expert.n_ff,
                 n_embd: expert.n_embd,
             });
@@ -1238,62 +1295,36 @@ impl ExpertProvider for BarellmExpertProvider {
     /// actually freed (`freed × slot_vram_bytes`, approximate).
     fn release_vram_bytes(&mut self, bytes: usize) -> usize {
         let floor = self.cfg.top_k.max(1);
-        if bytes == 0 || self.vram_capacity <= floor {
+        if bytes == 0 || self.slabs.len() <= 1 {
             return 0;
         }
-        let slot_bytes = self.slot_vram_bytes();
-        let (_, new_cap) = slots_to_release(bytes, slot_bytes, self.vram_capacity, floor);
-        self.vram_capacity = new_cap;
-        let mut freed = 0usize;
-        // Recycled slots first: pop and drop (DeviceBufs RAII-free).
-        while self.vram_cache.len() + self.free_slots.len() > self.vram_capacity {
-            if self.free_slots.pop().is_none() {
-                break;
-            }
-            freed += 1;
-        }
-        // Then evict the oldest LRU cache entries down to capacity — freed
-        // outright (no free_slots push: this reclaim must hand the bytes
-        // back to the allocator immediately).
+        let mut freed_bytes = 0usize;
         let mut evicted_from_cache = false;
-        while self.vram_cache.len() > self.vram_capacity {
-            // Victim from lru_heap (O(k log N)): skip entries whose key is
-            // gone from the cache or whose tick was superseded by a later
-            // touch (stale heap copies).
-            let mut victim = None;
-            while let Some(Reverse((tick, key))) = self.lru_heap.pop() {
-                if !self.vram_cache.contains_key(&key) {
-                    continue;
+        while freed_bytes < bytes && self.slabs.len() > 1 {
+            let tail_idx = self.slabs.len() - 1;
+            self.free_slots.retain(|s| s.slab_idx != tail_idx);
+            let before = self.vram_cache.len();
+            self.vram_cache.retain(|k, v| {
+                let keep = v.slab_idx != tail_idx;
+                if !keep {
+                    self.hit_meta.remove(k);
                 }
-                if self.hit_meta.get(&key).map(|m| m.1).unwrap_or(0) != tick {
-                    continue;
-                }
-                victim = Some(key);
-                break;
-            }
-            // Heap exhausted (or never populated): linear-scan fallback.
-            let victim = victim.or_else(|| {
-                self.vram_cache
-                    .keys()
-                    .min_by_key(|k| self.hit_meta.get(*k).map(|m| m.1).unwrap_or(0))
-                    .copied()
+                keep
             });
-            match victim {
-                Some(key) => {
-                    self.vram_cache.remove(&key);
-                    freed += 1;
-                    evicted_from_cache = true;
-                    self.vram_used_mib =
-                        self.vram_used_mib.saturating_sub(slot_bytes / 1_048_576);
-                }
-                None => break,
+            if self.vram_cache.len() < before {
+                evicted_from_cache = true;
+            }
+            if let Some(slab) = self.slabs.pop() {
+                let b = slab.buf.len();
+                freed_bytes += b;
+                self.vram_used_mib = self.vram_used_mib.saturating_sub(b / 1_048_576);
             }
         }
         if evicted_from_cache {
-            // Keep lru_order consistent with the shrunk cache.
             self.lru_order.retain(|k| self.vram_cache.contains_key(k));
         }
-        freed * slot_bytes
+        self.vram_capacity = self.allocated_slots().max(floor).min(self.vram_capacity);
+        freed_bytes
     }
 }
 
@@ -1305,6 +1336,14 @@ mod tests {
     /// request, the new capacity clamped to `[min_cap.min(current_cap),
     /// current_cap]`, and the slot count actually freed. The min cap keeps
     /// the expert cache from collapsing to zero mid-request.
+    #[test]
+    fn slab_slot_count_derives_from_model_geometry() {
+        assert_eq!(slab_slot_count(256, 8), 64);
+        assert_eq!(slab_slot_count(16, 8), 8);
+        assert_eq!(slab_slot_count(4, 2), 2);
+        assert_eq!(slab_slot_count(0, 0), 1);
+    }
+
     #[test]
     fn slots_to_release_respects_min_cap() {
         // 1 slot to free, cap 10 → new_cap 9 (> min 8), freed 1.
@@ -1723,9 +1762,9 @@ mod tests {
         // Each slot holds the file's packed bytes verbatim.
         for eid in 0..n_experts {
             let v = provider.vram_cache.get(&(0, eid)).expect("resident");
-            assert_eq!(v.gate.len(), per_bytes, "gate blob eid {eid}");
-            assert_eq!(v.up.len(), per_bytes, "up blob eid {eid}");
-            assert_eq!(v.down.len(), per_bytes, "down blob eid {eid}");
+            assert_eq!(v.per_matrix_bytes, per_bytes, "blob size eid {eid}");
+            assert_eq!(v.up, v.gate + per_bytes, "contiguous up eid {eid}");
+            assert_eq!(v.down, v.up + per_bytes, "contiguous down eid {eid}");
         }
         // moe_ready → the packed variant, dimensions carried.
         match provider.moe_ready(0, &[0, 1, 2, 3]).expect("moe_ready") {

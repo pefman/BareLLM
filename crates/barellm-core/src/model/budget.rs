@@ -149,6 +149,10 @@ pub struct Workload {
     pub bytes_per_context_token: u64,
     /// Model's own context limit. The plan never exceeds it.
     pub context_limit: u64,
+    /// Persistent GPU runtime allocations outside trunk/KV/experts: PLE GPU
+    /// weights + workspace, GDN device recurrent state, and prefill chunk
+    /// scratch (`gpu_runtime_vram_bytes`). Ignored on the CPU consumer.
+    pub runtime_vram_bytes: u64,
 }
 
 /// Inputs to [`plan`]. Overrides replace a computed slot count; they do not
@@ -454,7 +458,12 @@ pub fn plan(input: &PlanInput<'_>) -> Result<MemoryPlan, BudgetError> {
     } else {
         0
     };
-    vram = vram.saturating_sub(kv_vram);
+    let runtime_vram = if input.consumer == Consumer::Gpu {
+        w.runtime_vram_bytes
+    } else {
+        0
+    };
+    vram = vram.saturating_sub(kv_vram).saturating_sub(runtime_vram);
     let vram_expert_slots = (vram / w.expert_bytes).min(w.expert_count);
     let max_by_ram = ram / tier_bytes;
     let fast_slots = w.experts_per_token.min(max_by_ram);
@@ -634,6 +643,97 @@ pub fn resident_vram_bytes(cfg: &ModelConfig, top: &TopWeights) -> u64 {
     bytes as u64
 }
 
+/// Token chunk size for batched GPU prefill (shared with barellm-cuda prefill.rs).
+pub const PREFILL_CHUNK: usize = 128;
+
+/// Device VRAM bytes for GPU PLE weights + workspace + conv states.
+pub fn ple_vram_bytes(cfg: &ModelConfig, ple_layers: usize, ple_conv_kernel: usize) -> u64 {
+    if ple_layers == 0 {
+        return 0;
+    }
+    let dim = cfg.n_embd as u64;
+    let hc = cfg.hc_count as u64;
+    let hc_dim = dim.saturating_mul(hc);
+    let k_conv = ple_conv_kernel as u64;
+    let per_layer_bf16 = hc_dim.saturating_mul(dim).saturating_mul(2).saturating_mul(2);
+    let per_layer_f32 = (hc_dim.saturating_mul(3)
+        + hc_dim.saturating_mul(k_conv)
+        + hc_dim.saturating_mul(k_conv.saturating_sub(1)))
+    .saturating_mul(4);
+    let ws_f32 = (dim.saturating_mul(2) + hc_dim.saturating_mul(6) + hc).saturating_mul(4);
+    (ple_layers as u64)
+        .saturating_mul(per_layer_bf16.saturating_add(per_layer_f32))
+        .saturating_add(ws_f32)
+}
+
+/// Device VRAM bytes for GdnDevState: one persistent conv + SSM state per linear layer.
+pub fn gdn_state_vram_bytes(cfg: &ModelConfig) -> u64 {
+    let n_gdn = (0..cfg.trunk_layers)
+        .filter(|&bid| cfg.layer_is_linear(bid))
+        .count() as u64;
+    let k_conv = (cfg.ssm_conv_kernel as u64).saturating_sub(1);
+    let conv_elems = (GDN_CONV_DIM as u64).saturating_mul(k_conv);
+    let ssm_elems = (cfg.ssm_dt_rank as u64)
+        .saturating_mul(cfg.ssm_state as u64)
+        .saturating_mul(cfg.ssm_state as u64);
+    n_gdn
+        .saturating_mul(conv_elems.saturating_add(ssm_elems))
+        .saturating_mul(4)
+}
+
+/// Device VRAM bytes for one batched prefill chunk at max_nt = prefill_chunk.
+pub fn prefill_scratch_vram_bytes(cfg: &ModelConfig, prefill_chunk: usize) -> u64 {
+    let nt = prefill_chunk as u64;
+    let dim = cfg.n_embd as u64;
+    let hc = cfg.hc_count as u64;
+    let hc_dim = dim.saturating_mul(hc);
+    let hc_lr = cfg.hc_lowrank as u64;
+    let gdn_conv = GDN_CONV_DIM as u64;
+    let gdn_v = GDN_VALUE_DIM as u64;
+    let n_v = cfg.ssm_dt_rank as u64;
+    let n_head = cfg.n_head as u64;
+    let n_kv = cfg.n_head_kv as u64;
+    let hd = cfg.key_length as u64;
+    let idx_h = cfg.indexer_heads as u64;
+    let idx_d = cfg.indexer_key_dim as u64;
+    let routed = nt.saturating_mul(cfg.top_k as u64);
+    let d_ff = cfg.n_ff_expert as u64;
+    let d_ff_sh = cfg.n_ff_shared as u64;
+
+    let f32_elems = hc_dim * nt * 4
+        + dim * nt * 3
+        + (hc_lr + hc) * nt
+        + hc_lr * nt
+        + hc * nt
+        + (gdn_conv + gdn_v) * nt
+        + n_v * nt * 4
+        + gdn_conv * nt
+        + gdn_v * nt
+        + idx_d * nt
+        + idx_h * idx_d * nt * 2
+        + n_head * hd * nt * 6
+        + n_kv * hd * nt * 4
+        + (cfg.n_experts as u64) * nt
+        + routed * dim * 2
+        + routed * d_ff * 2
+        + d_ff_sh * nt * 2;
+    let max_k = hc_dim.max(gdn_v).max(n_head * hd).max(d_ff);
+    let bf16_bytes = max_k.saturating_mul(nt).saturating_mul(2);
+    f32_elems.saturating_mul(4).saturating_add(bf16_bytes)
+}
+
+/// Total persistent/working GPU runtime VRAM outside trunk, KV, and experts.
+pub fn gpu_runtime_vram_bytes(
+    cfg: &ModelConfig,
+    ple_layers: usize,
+    ple_conv_kernel: usize,
+    prefill_chunk: usize,
+) -> u64 {
+    ple_vram_bytes(cfg, ple_layers, ple_conv_kernel)
+        .saturating_add(gdn_state_vram_bytes(cfg))
+        .saturating_add(prefill_scratch_vram_bytes(cfg, prefill_chunk))
+}
+
 /// Host bytes added per token by the QSA caches (K, V, indexer key, and the
 /// amortized pooled key / pool index). GDN state is fixed-size and is not
 /// included. Charged entirely to host RAM: the decode state lives on the host.
@@ -749,6 +849,7 @@ mod tests {
             experts_per_token: 8,
             bytes_per_context_token: 10,
             context_limit: 1_000_000,
+            runtime_vram_bytes: 0,
         }
     }
 
