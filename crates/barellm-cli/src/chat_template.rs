@@ -909,6 +909,14 @@ pub struct ToolCallScanner {
 }
 
 impl ToolCallScanner {
+    /// Scanner for a reply whose prompt already opened '<think>'
+    /// (the chat template prefills it): text starts as reasoning.
+    pub fn in_think() -> Self {
+        let mut s = Self::new();
+        s.in_think = true;
+        s
+    }
+
     pub fn new() -> Self {
         Self {
             in_think: false,
@@ -1499,5 +1507,30 @@ mod tests {
             assert_eq!((r2, c2), (b_reasoning, b_rest), "streamed mismatch for {text:?}");
             assert_eq!(calls_from_pieces(&streamed), b_calls, "streamed calls mismatch for {text:?}");
         }
+    }
+
+    #[test]
+    fn prefilled_think_splits_reasoning_from_answer() {
+        let text = "\nThe user said hi.\n</think>\n\nHi! How can I help?";
+        let (r, c) = split_thinking(&format!("<think>{text}"));
+        assert_eq!(r.trim(), "The user said hi.");
+        assert_eq!(c.trim(), "Hi! How can I help?");
+        let mut sc = ToolCallScanner::in_think();
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        for ch in text.chars() {
+            for p in sc.feed(&ch.to_string()) {
+                match p {
+                    StreamPiece::ReasoningDelta(t) => reasoning.push_str(&t),
+                    StreamPiece::ContentDelta(t) => content.push_str(&t),
+                    _ => {}
+                }
+            }
+        }
+        for p in sc.finish() {
+            if let StreamPiece::ContentDelta(t) = p { content.push_str(&t) }
+        }
+        assert_eq!(reasoning.trim(), "The user said hi.");
+        assert_eq!(content.trim(), "Hi! How can I help?");
     }
 }

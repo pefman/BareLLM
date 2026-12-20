@@ -674,12 +674,51 @@ impl Vocab {
             return vec![id];
         }
         
-        // Otherwise, use the standard BPE encoding.
+        // Special (CONTROL) tokens such as <|im_start|>, <think>,
+        // <tool_call> are matched as single ids anywhere in the text;
+        // the text between them goes through BPE.
+        let mut specials: Vec<(&str, i32)> = self
+            .id_to_token
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| {
+                self.id_to_attr.get(*i).is_some_and(|a| a & attr::CONTROL != 0)
+                    && t.starts_with('<')
+                    && t.len() > 1
+            })
+            .map(|(i, t)| (t.as_str(), i as i32))
+            .collect();
+        specials.sort_by_key(|(t, _)| std::cmp::Reverse(t.len()));
         let mut out = Vec::new();
+        let mut seg_start = 0;
+        let mut pos = 0;
+        let bytes = text.as_bytes();
+        while pos < bytes.len() {
+            let hit = if bytes[pos] == b'<' {
+                specials.iter().find(|(t, _)| text[pos..].starts_with(t))
+            } else {
+                None
+            };
+            if let Some(&(t, id)) = hit {
+                self.encode_plain(&text[seg_start..pos], &mut out);
+                out.push(id);
+                pos += t.len();
+                seg_start = pos;
+            } else {
+                pos += 1;
+            }
+        }
+        self.encode_plain(&text[seg_start..], &mut out);
+        out
+    }
+
+    fn encode_plain(&self, text: &str, out: &mut Vec<i32>) {
+        if text.is_empty() {
+            return;
+        }
         for word in split_byte_encoded(text.as_bytes()) {
             out.extend(self.bpe_encode_word(true, word.as_bytes()));
         }
-        out
     }
 
     /// Byte-level decode matching tiktoken's `Encoding.decode`
@@ -717,6 +756,34 @@ impl Vocab {
             }
         }
         bytes
+    }
+
+    /// Put a special (added) token at 'id', growing the vocab if needed.
+    /// Used to repair vocabs converted without tokenizer.json's
+    /// 'added_tokens' (chat markers, end-of-turn, tool and think tags).
+    pub fn set_special(&mut self, id: usize, content: &str) {
+        while self.id_to_token.len() <= id {
+            let i = self.id_to_token.len();
+            self.id_to_token.push(format!("[EMPTY_{i}]"));
+            self.id_to_attr.push(attr::NORMAL);
+        }
+        let old = std::mem::replace(&mut self.id_to_token[id], content.to_string());
+        if self.token_to_id.get(&old) == Some(&(id as i32)) {
+            self.token_to_id.remove(&old);
+        }
+        self.token_to_id.insert(content.to_string(), id as i32);
+        self.id_to_attr[id] = attr::CONTROL;
+    }
+
+    /// Token ids that end the assistant turn, whatever text they decode to.
+    pub fn end_of_turn_ids(&self) -> Vec<i32> {
+        let mut ids: Vec<i32> = ["<|im_end|>", "<|endoftext|>"]
+            .iter()
+            .filter_map(|t| self.token_to_id.get(*t).copied())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
 
     pub fn n_tokens(&self) -> usize {
@@ -955,5 +1022,33 @@ mod tests {
         // 0x9F/0x9A/0x80 → U+0141/U+013C/U+0122); inversion round-trips.
         let vv4 = v(&["ðŁļĢ"], &[]);
         assert_eq!(vv4.decode(&[0]), "🚀");
+    }
+
+    #[test]
+    fn set_special_adds_end_of_turn_ids() {
+        let mut v = from_parts(vec!["a".into(), "b".into()], vec![1, 1], vec![]).unwrap();
+        assert!(v.end_of_turn_ids().is_empty());
+        v.set_special(5, "<|im_end|>");
+        v.set_special(3, "<|endoftext|>");
+        assert_eq!(v.n_tokens(), 6);
+        assert_eq!(v.end_of_turn_ids(), vec![3, 5]);
+        assert_eq!(v.decode(&[5]), "<|im_end|>");
+        assert_eq!(v.id_to_attr[5], attr::CONTROL);
+        assert_eq!(v.token_to_id.get("<|im_end|>"), Some(&5));
+    }
+
+    #[test]
+    fn encode_matches_special_tokens_inside_text() {
+        let mut v = from_parts(vec!["a".into(), "b".into()], vec![1, 1], vec![]).unwrap();
+        v.set_special(2, "<|im_start|>");
+        v.set_special(3, "<|im_end|>");
+        v.set_special(4, "<think>");
+        assert_eq!(v.encode("<|im_start|>ab<|im_end|><think>"), {
+            let mut e = vec![2];
+            e.extend(v.encode("ab"));
+            e.extend([3, 4]);
+            e
+        });
+        assert!(!v.encode("ab<x").contains(&4));
     }
 }

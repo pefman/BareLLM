@@ -1276,6 +1276,9 @@ pub(crate) fn run_decode_with_prefix<D: Decoder>(
     // generated. The prefix cache indexes checkpoints by this stream.
     let mut fed_tokens = pf_tokens;
 
+    // End-of-turn by token id, whatever text the token decodes to.
+    let eot_ids = vocab.end_of_turn_ids();
+    let id_stopped = std::cell::Cell::new(false);
     let use_spec = temp == 0.0 && decoder.spec_k() > 0 && max_tokens > 1;
     let mut spec_stats = barellm_core::model::mtp::SpecStats::default();
     if use_spec {
@@ -1287,6 +1290,12 @@ pub(crate) fn run_decode_with_prefix<D: Decoder>(
                             tokens_generated: &mut usize,
                             hit_stop: &mut bool|
          -> bool {
+            if eot_ids.contains(&(tok as i32)) {
+                *tokens_generated += 1;
+                id_stopped.set(true);
+                *hit_stop = true;
+                return false;
+            }
             pending.extend_from_slice(&vocab.decode_bytes(&[tok as i32]));
             let piece = utf8_take(pending, false);
             *tokens_generated += 1;
@@ -1361,6 +1370,13 @@ pub(crate) fn run_decode_with_prefix<D: Decoder>(
     } else {
     for _ in 0..max_tokens {
         let next = sample_next(&last_logits, temp, &mut rng);
+        if eot_ids.contains(&(next as i32)) {
+            tokens_generated += 1;
+            id_stopped.set(true);
+            hit_stop = true;
+            decode_meter.redraw(tokens_generated);
+            break;
+        }
         // Decode this token to text; accumulate RAW (think markers included —
         // stop sequences are checked against exactly this text).
         pending.extend_from_slice(&vocab.decode_bytes(&[next as i32]));
@@ -1427,11 +1443,11 @@ pub(crate) fn run_decode_with_prefix<D: Decoder>(
     }
     // Flush an incomplete trailing character (lossy) and text held back as
     // a possible stop prefix that never completed.
-    if !hit_stop {
+    if !hit_stop || id_stopped.get() {
         let tail = utf8_take(&mut pending, true);
         let (_, stopped) = push_piece(&mut raw, &mut emitted, &tail, stop);
-        hit_stop = stopped;
-        if !hit_stop && emitted < raw.len() {
+        hit_stop = stopped || id_stopped.get();
+        if !stopped && emitted < raw.len() {
             emit(&raw[emitted..]);
         }
     }
@@ -2650,7 +2666,11 @@ impl Engine {
         req: &ApiRequest,
         on_event: &mut dyn FnMut(StreamPiece),
     ) -> Result<ApiResponse, ApiError> {
-        let mut scanner = ToolCallScanner::new();
+        let mut scanner = if self.prompt_opens_think(prompt_ids) {
+            ToolCallScanner::in_think()
+        } else {
+            ToolCallScanner::new()
+        };
         let feed = |piece: &str| {
             for sp in scanner.feed(piece) {
                 on_event(sp);
@@ -2666,6 +2686,23 @@ impl Engine {
         Ok(self.finalize(prompt_ids, req, outcome))
     }
 
+    /// True when the prompt ends inside an open '<think>' (optionally
+    /// followed by newlines), i.e. the reply starts as reasoning.
+    fn prompt_opens_think(&self, prompt_ids: &[i32]) -> bool {
+        let Some(&think) = self.vocab.token_to_id.get("<think>") else {
+            return false;
+        };
+        for &id in prompt_ids.iter().rev().take(4) {
+            if id == think {
+                return true;
+            }
+            if !self.vocab.decode(&[id]).chars().all(|c| c == '\n') {
+                return false;
+            }
+        }
+        false
+    }
+
     /// Build the [`ApiResponse`] from a finished decode: think split +
     /// tool-call parse on the generated text (Task 1 composition), then
     /// the pinned `finish_reason` matrix.
@@ -2675,7 +2712,13 @@ impl Engine {
         req: &ApiRequest,
         outcome: DecodeOutcome,
     ) -> ApiResponse {
-        let (reasoning, content) = split_thinking(&outcome.text);
+        // The template prefills '<think>' in the prompt, so the reply has
+        // only the closer; put the opener back before splitting.
+        let (reasoning, content) = if self.prompt_opens_think(prompt_ids) {
+            split_thinking(&format!("<think>{}", outcome.text))
+        } else {
+            split_thinking(&outcome.text)
+        };
         let (text, tool_calls) = parse_tool_calls(&content);
         let n_calls = tool_calls.len();
         // Hitting either the request's max_tokens or the context window is

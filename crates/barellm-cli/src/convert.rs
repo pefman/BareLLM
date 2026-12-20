@@ -1003,6 +1003,20 @@ fn extract_tokenizer(input_dir: &Path) -> Result<barellm_container::metadata::To
         let id = v.as_u64().ok_or("vocab.json: non-u64 id")? as usize;
         if id > max_id { max_id = id; }
     }
+    // Read tokenizer.json early: its added_tokens (chat/tool/think
+    // markers) sit past vocab.json's last id and must be in the vocab.
+    let tok_json_path = tok_dir.join("tokenizer.json");
+    let tok_json_str = std::fs::read_to_string(&tok_json_path)
+        .map_err(|e| format!("read {}: {e}", tok_json_path.display()))?;
+    let tok_json: serde_json::Value = serde_json::from_str(&tok_json_str)
+        .map_err(|e| format!("parse tokenizer.json: {e}"))?;
+    if let Some(added) = tok_json.get("added_tokens").and_then(|v| v.as_array()) {
+        for at in added {
+            if let Some(id) = at.get("id").and_then(|v| v.as_u64()) {
+                max_id = max_id.max(id as usize);
+            }
+        }
+    }
     let n_tokens = max_id + 1;
 
     let mut tokens: Vec<String> = vec![String::new(); n_tokens];
@@ -1013,12 +1027,6 @@ fn extract_tokenizer(input_dir: &Path) -> Result<barellm_container::metadata::To
         }
     }
 
-    // Read tokenizer.json for merges and added_tokens.
-    let tok_json_path = tok_dir.join("tokenizer.json");
-    let tok_json_str = std::fs::read_to_string(&tok_json_path)
-        .map_err(|e| format!("read {}: {e}", tok_json_path.display()))?;
-    let tok_json: serde_json::Value = serde_json::from_str(&tok_json_str)
-        .map_err(|e| format!("parse tokenizer.json: {e}"))?;
 
     let merges: Vec<String> = tok_json
         .get("model")
@@ -1049,6 +1057,7 @@ fn extract_tokenizer(input_dir: &Path) -> Result<barellm_container::metadata::To
                 if id < n_tokens {
                     // Only override if this matches a vocab entry.
                     if tokens.get(id).map(|t| t.is_empty() || t == &token_str).unwrap_or(false) {
+                        tokens[id] = token_str.clone();
                         token_types[id] = 3; // CONTROL
                     }
                 }

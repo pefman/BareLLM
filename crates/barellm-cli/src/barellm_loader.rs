@@ -1305,7 +1305,88 @@ pub fn load_vocab_from_barellm<P: AsRef<Path>>(
         });
     }
 
-    barellm_tok::vocab::from_parts(tok_info.tokens, tok_info.token_types, tok_info.merges)
+    let mut vocab =
+        barellm_tok::vocab::from_parts(tok_info.tokens, tok_info.token_types, tok_info.merges)?;
+    repair_added_tokens(&mut vocab, path);
+    Ok(vocab)
+}
+
+/// Older converts dropped tokenizer.json's 'added_tokens' (<|im_start|>,
+/// <|im_end|>, <tool_call>, <think> ...). Without them chat prompts are
+/// tokenized as plain text and end-of-turn tokens decode to nothing, so
+/// generation never stops. Fill them in from a tokenizer.json found via
+/// BARELLM_TOKENIZER or next to the model (up to two folders deep).
+fn repair_added_tokens(vocab: &mut barellm_tok::vocab::Vocab, model: &Path) {
+    if vocab.token_to_id.contains_key("<|im_end|>") {
+        return;
+    }
+    let Some(tj) = find_tokenizer_json(model) else {
+        crate::status_log::status(
+            "barellm: warning: vocab has no chat special tokens and no tokenizer.json was found \
+             (set BARELLM_TOKENIZER=/path/to/tokenizer.json or re-convert the model)",
+        );
+        return;
+    };
+    let added = std::fs::read_to_string(&tj)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("added_tokens").cloned());
+    let n = apply_added_tokens(vocab, added.as_ref());
+    crate::status_log::status(&format!(
+        "barellm: added {n} special tokens from {}",
+        tj.display()
+    ));
+}
+
+pub(crate) fn apply_added_tokens(
+    vocab: &mut barellm_tok::vocab::Vocab,
+    added: Option<&serde_json::Value>,
+) -> usize {
+    let mut n = 0;
+    for at in added.and_then(|v| v.as_array()).into_iter().flatten() {
+        if let (Some(c), Some(id)) = (
+            at.get("content").and_then(|v| v.as_str()),
+            at.get("id").and_then(|v| v.as_u64()),
+        ) {
+            if !c.is_empty() {
+                vocab.set_special(id as usize, c);
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+fn find_tokenizer_json(model: &Path) -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("BARELLM_TOKENIZER") {
+        let p = std::path::PathBuf::from(p);
+        let p = if p.is_dir() { p.join("tokenizer.json") } else { p };
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let dir = model.parent()?;
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let mut level = vec![dir.to_path_buf()];
+    for _ in 0..3 {
+        let mut next = Vec::new();
+        level.sort();
+        for d in &level {
+            let c = d.join("tokenizer.json");
+            if c.is_file() {
+                return Some(c);
+            }
+            if let Ok(rd) = std::fs::read_dir(d) {
+                for e in rd.flatten() {
+                    if e.path().is_dir() {
+                        next.push(e.path());
+                    }
+                }
+            }
+        }
+        level = next;
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
